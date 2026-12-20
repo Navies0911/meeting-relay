@@ -1,0 +1,452 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { encodeWavPcm16 } from '../pipeline/wav-chunker'
+import {
+  ConfigStore,
+  CorpusService,
+  MeetingDatabase,
+  MeetingRepo,
+  SecretStore,
+  TemplateService,
+  buildMeetingDirPath,
+  computeWavPeaks,
+  resolveDefaultStorageRoot,
+  resolveStorageRoot,
+  slugifyForPath,
+  type SafeStorageAdapter
+} from './index'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'meeting-relay-storage-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Best-effort temp cleanup
+    }
+  }
+})
+
+describe('Storage paths & ConfigStore', () => {
+  it('resolves OS defaults and honors MEETING_RELAY_DATA_DIR and configured storageRoot', () => {
+    expect(
+      resolveDefaultStorageRoot({
+        platform: 'win32',
+        env: { APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming' },
+        homeDir: 'C:\\Users\\Alice'
+      })
+    ).toContain('MeetingRelay')
+
+    expect(
+      resolveDefaultStorageRoot({
+        platform: 'linux',
+        env: {},
+        homeDir: '/home/alice'
+      }).replace(/\\/g, '/')
+    ).toBe('/home/alice/.local/share/meeting-relay')
+
+    const envRoot = resolveDefaultStorageRoot({
+      platform: 'linux',
+      env: { MEETING_RELAY_DATA_DIR: '/custom/mr-data' },
+      homeDir: '/home/alice'
+    })
+    expect(envRoot.replace(/\\/g, '/')).toContain('/custom/mr-data')
+
+    const savedRoot = resolveStorageRoot('/saved/mr-root', {
+      platform: 'linux',
+      env: {},
+      homeDir: '/home/alice'
+    })
+    expect(savedRoot.replace(/\\/g, '/')).toContain('/saved/mr-root')
+
+    expect(slugifyForPath('飞书：客户/报价*讨论?')).toBe('飞书-客户-报价-讨论')
+    expect(slugifyForPath('CON')).toBe('meeting')
+
+    const dirPath = buildMeetingDirPath('/data', '2026-12-20T09:05:00', 'feishu', 'a1b2c3d4-9999')
+    expect(dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/2026\/12\/20-0905-feishu-a1b2c3d4$/)
+  })
+
+  it('persists config.json atomically with deep merge, numeric clamps, and reset', () => {
+    const root = makeTempDir()
+    const store = new ConfigStore({ dataRoot: root })
+
+    const updated = store.update({
+      recordingMode: 'auto',
+      detection: {
+        stopDebounceSec: 999, // clamps to 120
+        silenceAutoStopMinutes: 1, // clamps to 3
+        appRules: {
+          wechat: { action: 'auto' }
+        },
+        customProcessNames: ['slack.exe', 'SLACK.EXE', '  discord.exe  ']
+      },
+      asr: {
+        chunkSeconds: 10, // clamps to 30
+        customHeaders: { 'X-Org': 'acme', '  ': 'bad' }
+      },
+      ai: {
+        temperature: 5, // clamps to 2
+        maxTokens: 100 // clamps to 256
+      }
+    })
+
+    expect(updated.recordingMode).toBe('auto')
+    expect(updated.detection.stopDebounceSec).toBe(120)
+    expect(updated.detection.silenceAutoStopMinutes).toBe(3)
+    expect(updated.detection.appRules.wechat.action).toBe('auto')
+    expect(updated.detection.appRules.feishu.enabled).toBe(true)
+    expect(updated.detection.customProcessNames).toEqual(['slack.exe', 'discord.exe'])
+    expect(updated.asr.chunkSeconds).toBe(30)
+    expect(updated.asr.customHeaders).toEqual({ 'X-Org': 'acme' })
+    expect(updated.ai.temperature).toBe(2)
+    expect(updated.ai.maxTokens).toBe(256)
+
+    // Allow disabling silence auto-stop with 0
+    const zeroSilence = store.update({ detection: { silenceAutoStopMinutes: 0 } })
+    expect(zeroSilence.detection.silenceAutoStopMinutes).toBe(0)
+
+    // Reload from disk verifies persistence
+    const reloaded = new ConfigStore({ dataRoot: root }).get()
+    expect(reloaded.recordingMode).toBe('auto')
+    expect(reloaded.detection.silenceAutoStopMinutes).toBe(0)
+
+    // Reset restores factory defaults
+    const resetCfg = store.reset()
+    expect(resetCfg.recordingMode).toBe('ask')
+    expect(resetCfg.asr.chunkSeconds).toBe(120)
+  })
+})
+
+describe('SecretStore', () => {
+  it('encrypts/decrypts secrets via AES-256-GCM fallback and never writes plaintext to disk', () => {
+    const root = makeTempDir()
+    const secrets = new SecretStore({ dataRoot: root, safeStorage: null })
+
+    expect(secrets.getStatus()).toEqual({
+      hasAsrApiKey: false,
+      hasAiApiKey: false,
+      storageBackend: 'encryptedFile'
+    })
+
+    secrets.set('asrApiKey', 'sk-test-asr-secret-12345')
+    secrets.set('aiApiKey', 'sk-ant-test-secret-67890')
+
+    expect(secrets.getStatus()).toEqual({
+      hasAsrApiKey: true,
+      hasAiApiKey: true,
+      storageBackend: 'encryptedFile'
+    })
+
+    const rawFile = readFileSync(secrets.getSecretsPath(), 'utf8')
+    expect(rawFile).not.toContain('sk-test-asr-secret-12345')
+    expect(rawFile).not.toContain('sk-ant-test-secret-67890')
+
+    // Reload fresh instance from disk
+    const reloaded = new SecretStore({ dataRoot: root, safeStorage: null })
+    expect(reloaded.get('asrApiKey')).toBe('sk-test-asr-secret-12345')
+    expect(reloaded.get('aiApiKey')).toBe('sk-ant-test-secret-67890')
+
+    // Tampering / swapping encrypted payload across keys fails GCM AAD verification safely
+    const parsed = JSON.parse(readFileSync(secrets.getSecretsPath(), 'utf8')) as {
+      version: 1
+      entries: { asrApiKey: unknown; aiApiKey: unknown }
+    }
+    parsed.entries.asrApiKey = parsed.entries.aiApiKey
+    writeFileSync(secrets.getSecretsPath(), JSON.stringify(parsed))
+    const tampered = new SecretStore({ dataRoot: root, safeStorage: null })
+    expect(tampered.get('asrApiKey')).toBeNull()
+    expect(tampered.get('aiApiKey')).toBe('sk-ant-test-secret-67890')
+
+    // Deleting works and setting empty string deletes
+    reloaded.delete('asrApiKey')
+    expect(reloaded.get('asrApiKey')).toBeNull()
+    reloaded.set('aiApiKey', '   ')
+    expect(reloaded.get('aiApiKey')).toBeNull()
+  })
+
+  it('uses Electron safeStorage adapter when encryption is available', () => {
+    const root = makeTempDir()
+    const mockAdapter: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text) => Buffer.from(`ENC:${text}`, 'utf8'),
+      decryptString: (buf) => buf.toString('utf8').replace(/^ENC:/, '')
+    }
+
+    const secrets = new SecretStore({ dataRoot: root, safeStorage: mockAdapter })
+    expect(secrets.getStorageBackend()).toBe('safeStorage')
+    secrets.set('asrApiKey', 'sk-safe-key')
+    expect(secrets.getStatus().storageBackend).toBe('safeStorage')
+    expect(secrets.get('asrApiKey')).toBe('sk-safe-key')
+  })
+})
+
+describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => {
+  it('supports 1-char, 2-char, and 3+-char Chinese & English full-text search across title/transcript/summary/notes', () => {
+    const root = makeTempDir()
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+
+    const m1 = repo.createMeeting({
+      title: '飞书商务客户对接会',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'recorded'
+    })
+    repo.saveTranscript(m1.id, [
+      {
+        id: 'seg-1',
+        startSec: 12.5,
+        endSec: 18.0,
+        track: 'system',
+        speaker: '对方',
+        text: '我们关注年度报价与私有化部署方案，特别是 Kubernetes 集群高可用。',
+        rawText: '我们关注年度报价与私有化部署方案，特别是 Kubernetes 集群高可用。'
+      }
+    ])
+    repo.saveSummary(m1.id, '## 摘要\n客户确认需要私有化部署与 SLA 保障。')
+    repo.update(m1.id, { notesMarkdown: '重点跟进：张总下周复审合同。' })
+
+    const m2 = repo.createMeeting({
+      title: 'Zoom Quarterly Sync',
+      appId: 'zoom',
+      appName: 'Zoom',
+      status: 'recorded'
+    })
+    repo.saveTranscript(m2.id, [
+      {
+        id: 'seg-1',
+        startSec: 5,
+        endSec: 9,
+        track: 'mic',
+        speaker: 'Me',
+        text: 'Let us finalize Ubuntu 22.04 deployment milestones.',
+        rawText: 'Let us finalize Ubuntu 22.04 deployment milestones.'
+      }
+    ])
+
+    // 1-char Chinese search (LIKE fallback)
+    const hit1 = repo.search('张')
+    expect(hit1).toHaveLength(1)
+    expect(hit1[0].meetingId).toBe(m1.id)
+    expect(hit1[0].matchSource).toBe('notes')
+
+    // 2-char Chinese search (LIKE fallback)
+    const hit2 = repo.search('飞书')
+    expect(hit2).toHaveLength(1)
+    expect(hit2[0].meetingId).toBe(m1.id)
+    expect(hit2[0].matchSource).toBe('title')
+
+    const hitQuote = repo.search('报价')
+    expect(hitQuote).toHaveLength(1)
+    expect(hitQuote[0].matchSource).toBe('transcript')
+    expect(hitQuote[0].segmentId).toBe('seg-1')
+    expect(hitQuote[0].startSec).toBe(12.5)
+
+    // 3+-char Chinese search (FTS5 trigram)
+    const hit3 = repo.search('私有化部署')
+    expect(hit3).toHaveLength(1)
+    expect(hit3[0].meetingId).toBe(m1.id)
+
+    // English search with special chars (FTS5 safe quoting)
+    const hitEn = repo.search('Ubuntu 22.04')
+    expect(hitEn).toHaveLength(1)
+    expect(hitEn[0].meetingId).toBe(m2.id)
+
+    // FTS5 special syntax / SQL LIKE metacharacters must never crash
+    expect(() => repo.search('"quoted" (OR) -test*')).not.toThrow()
+    expect(() => repo.search('%_\\')).not.toThrow()
+
+    // Search snippets strip light Markdown and keep late matches near the front (~16 chars before)
+    const mMd = repo.createMeeting({
+      title: '数据库架构评审',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'completed'
+    })
+    repo.saveSummary(
+      mMd.id,
+      [
+        '## 一、会议摘要',
+        '本次会议充分讨论了核心交易系统的国产化替代路径、双活容灾架构、历史数据迁移窗口与成本预算。',
+        '## 二、关键决策',
+        '| 事项 | 负责人 | 截止时间 |',
+        '| --- | --- | --- |',
+        '| 完成 **OceanBase** `4.x` 集群压测与报价 | 张三 | 下周五 |'
+      ].join('\n')
+    )
+    const obHits = repo.search('OceanBase')
+    expect(obHits).toHaveLength(1)
+    expect(obHits[0].snippet).toContain('OceanBase')
+    expect(obHits[0].snippet).not.toMatch(/(\*\*|__|`|##|\|)/)
+    expect(obHits[0].snippet.indexOf('OceanBase')).toBeLessThanOrEqual(24)
+    repo.delete(mMd.id)
+
+    // Non-WAV import & fallback peaks
+    const srcMp3 = join(root, 'voice-memo.mp3')
+    writeFileSync(srcMp3, Buffer.alloc(32000, 0xaa))
+    const importedMp3 = repo.importAudio({ filePath: srcMp3, title: '客户语音备忘' })
+    expect(importedMp3.hasSystemAudio).toBe(true)
+    expect(importedMp3.durationSec).toBeGreaterThan(0)
+    const mp3Peaks = repo.getAudioPeaks(importedMp3.id, 'system', 24)
+    expect(mp3Peaks).toHaveLength(24)
+    expect(mp3Peaks.every((p) => p >= 0 && p <= 1)).toBe(true)
+    repo.delete(importedMp3.id)
+
+    // Export Markdown & deleteAudio preserve text while removing audio
+    const wavSamples = new Float32Array(16000)
+    for (let i = 0; i < wavSamples.length; i++) {
+      wavSamples[i] = Math.sin((2 * Math.PI * 440 * i) / 16000) * 0.5
+    }
+    const micPath = join(m1.dirPath, 'mic.wav')
+    writeFileSync(micPath, encodeWavPcm16(wavSamples, 16000, 1))
+    repo.refreshAudioMetadata(m1.id)
+
+    const peaks = computeWavPeaks(micPath, 32)
+    expect(peaks).toHaveLength(32)
+    expect(Math.max(...peaks)).toBeGreaterThan(0.9)
+
+    const exportOut = join(root, 'export.md')
+    const expRes = repo.exportMarkdown({ meetingId: m1.id, outputPath: exportOut })
+    expect(expRes.ok).toBe(true)
+    const md = readFileSync(exportOut, 'utf8')
+    expect(md).toContain('# 飞书商务客户对接会')
+    expect(md).toContain('[00:12] **对方**')
+    expect(md).toContain('私有化部署与 SLA 保障')
+
+    const afterAudioDelete = repo.deleteAudio(m1.id)
+    expect(afterAudioDelete.hasMicAudio).toBe(false)
+    expect(afterAudioDelete.segments).toHaveLength(1)
+    expect(afterAudioDelete.summaryMarkdown).toContain('SLA 保障')
+    expect(existsSync(micPath)).toBe(false)
+
+    // Import audio (WAV + non-WAV fallback peaks)
+    const srcWav = join(root, 'external-call.wav')
+    writeFileSync(srcWav, encodeWavPcm16(wavSamples, 16000, 1))
+    const imported = repo.importAudio({ filePath: srcWav })
+    expect(imported.hasSystemAudio).toBe(true)
+    expect(imported.durationSec).toBeCloseTo(1.0, 1)
+
+    // Retention cleanup removes old audio only
+    repo.updateState(imported.id, {
+      startedAt: '2020-01-01T00:00:00.000Z',
+      endedAt: '2020-01-01T00:01:00.000Z'
+    } as never)
+    db.connection
+      .prepare('UPDATE meetings SET started_at = ?, ended_at = ? WHERE id = ?')
+      .run('2020-01-01T00:00:00.000Z', '2020-01-01T00:01:00.000Z', imported.id)
+
+    const statsBefore = repo.getStorageStats()
+    expect(statsBefore.totalAudioBytes).toBeGreaterThan(0)
+
+    const retention = repo.runAudioRetention(30)
+    expect(retention.cleanedMeetings).toBe(1)
+    expect(retention.freedBytes).toBeGreaterThan(0)
+
+    // Full meeting delete removes folder & DB row
+    repo.delete(m2.id)
+    expect(repo.get(m2.id)).toBeNull()
+    expect(existsSync(m2.dirPath)).toBe(false)
+
+    db.close()
+  })
+
+  it('handles CorpusService CRUD, bulk import (text/CSV/JSON), export & injection preview', () => {
+    const db = new MeetingDatabase(':memory:')
+    const corpus = new CorpusService(db)
+
+    const textRes = corpus.bulkImport({
+      format: 'text',
+      content: [
+        '# Comment line',
+        'Kubernetes | k8s, K8S, 库伯内特斯 | 容器编排平台 | 技术术语',
+        '飞书 | 飞鼠, 非书 | 字节跳动协作办公平台 | 客户与工具',
+        '单行词条'
+      ].join('\n')
+    })
+    expect(textRes.added).toBe(3)
+    expect(textRes.errors).toHaveLength(0)
+
+    const csvRes = corpus.bulkImport({
+      format: 'csv',
+      content: [
+        'term,aliases,description,category,enabled',
+        'Kubernetes,"kube, k8s","Updated container platform",技术术语,true',
+        'DeepSeek,"深度求索, deep seek","大模型服务商",AI,true'
+      ].join('\n')
+    })
+    expect(csvRes.added).toBe(1)
+    expect(csvRes.updated).toBe(1)
+
+    const jsonRes = corpus.bulkImport({
+      format: 'json',
+      content: JSON.stringify([
+        { term: 'LokalBot', aliases: ['local bot'], description: '灵感参考项目', category: '开源', enabled: false }
+      ])
+    })
+    expect(jsonRes.added).toBe(1)
+
+    const preview = corpus.previewInjection()
+    expect(preview.enabledCount).toBe(4)
+    expect(preview.asrPrompt.length).toBeLessThanOrEqual(480)
+    expect(preview.asrPrompt).toContain('Kubernetes')
+    expect(preview.asrPrompt).not.toContain('LokalBot')
+    expect(preview.aiGlossary).toContain('- **Kubernetes** (常见误识:')
+    expect(preview.aliasMap['飞鼠']).toBe('飞书')
+    expect(preview.aliasMap['kube']).toBe('Kubernetes')
+
+    const exportedCsv = corpus.exportContent('csv')
+    expect(exportedCsv).toContain('term,aliases,description,category,enabled')
+    expect(exportedCsv).toContain('DeepSeek')
+
+    db.close()
+  })
+
+  it('seeds built-in summary templates, blocks deleting built-ins, and supports resetBuiltIns', () => {
+    const db = new MeetingDatabase(':memory:')
+    const templates = new TemplateService(db)
+
+    const seeded = templates.list()
+    expect(seeded).toHaveLength(4)
+    expect(seeded[0].id).toBe('business-client')
+    expect(seeded.every((t) => t.isBuiltIn)).toBe(true)
+
+    expect(() => templates.delete('business-client')).toThrow(/built-in/i)
+
+    const custom = templates.save({
+      name: '技术周会模板',
+      description: '研发例会专用',
+      systemPrompt: '你是技术总监',
+      userPromptTemplate: '整理：\n{{transcript}}'
+    })
+    expect(custom.isBuiltIn).toBe(false)
+    expect(templates.list()).toHaveLength(5)
+
+    // Modify a built-in template then reset
+    templates.save({
+      id: 'business-client',
+      name: 'Modified Name',
+      description: 'Modified',
+      systemPrompt: 'Modified',
+      userPromptTemplate: '{{transcript}}'
+    })
+    expect(templates.get('business-client')?.name).toBe('Modified Name')
+
+    const reset = templates.resetBuiltIns()
+    expect(reset.find((t) => t.id === 'business-client')?.name).toContain('商务客户沟通纪要')
+
+    templates.delete(custom.id)
+    expect(templates.get(custom.id)).toBeNull()
+
+    db.close()
+  })
+})

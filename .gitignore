@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+out/
+dist/
+release/
+build/
+*.tsbuildinfo
+
+# Native Windows helper build outputs
+native/win-helper/build/
+native/win-helper/out/
+native/win-helper/dist/
+
+# Local runtime & database files
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+secrets.enc
+
+# Test & Playwright artifacts
+coverage/
+test-results/
+playwright-report/
+blob-report/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*

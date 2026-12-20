@@ -1,0 +1,46 @@
+{
+  "name": "meeting-relay",
+  "version": "0.1.0",
+  "description": "Local-first cross-platform business meeting recorder, auto-detector, ASR transcriber, and AI summarizer",
+  "author": "Navies0911",
+  "license": "MIT",
+  "homepage": "https://github.com/Navies0911/meeting-relay",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Navies0911/meeting-relay.git"
+  },
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "icons": "node scripts/generate-icons.mjs",
+    "package:dir": "npm run build && electron-builder --dir",
+    "package:win": "npm run build && electron-builder --win --x64",
+    "package:linux": "npm run build && electron-builder --linux deb AppImage --x64"
+  },
+  "dependencies": {
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^5.0.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^5.1.2"
+  }
+}

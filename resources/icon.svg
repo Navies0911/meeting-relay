@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A5F" />
+      <stop offset="55%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    <linearGradient id="waveA" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#DBEAFE" />
+    </linearGradient>
+    <linearGradient id="waveB" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#99F6E4" />
+      <stop offset="100%" stop-color="#5EEAD4" />
+    </linearGradient>
+  </defs>
+  <!-- Rounded squircle tile -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)" />
+  <!-- Subtle inner border -->
+  <rect x="34" y="34" width="444" height="444" rx="102" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="4" />
+  <!-- Relay arc linking dual tracks -->
+  <path d="M 116 184 C 172 96, 340 96, 396 184" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="14" stroke-linecap="round" />
+  <path d="M 116 328 C 172 416, 340 416, 396 328" fill="none" stroke="rgba(153,246,228,0.42)" stroke-width="14" stroke-linecap="round" />
+  <!-- Dual-track audio bars (Left: Mic / Me, Right: System / Remote) -->
+  <rect x="114" y="218" width="28" height="76" rx="14" fill="url(#waveA)" />
+  <rect x="164" y="168" width="28" height="176" rx="14" fill="url(#waveA)" />
+  <rect x="214" y="138" width="28" height="236" rx="14" fill="url(#waveA)" />
+  <rect x="270" y="156" width="28" height="200" rx="14" fill="url(#waveB)" />
+  <rect x="320" y="190" width="28" height="132" rx="14" fill="url(#waveB)" />
+  <rect x="370" y="220" width="28" height="72" rx="14" fill="url(#waveB)" />
+</svg>

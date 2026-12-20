@@ -1,0 +1,126 @@
+appId: com.meetingrelay.app
+productName: Meeting Relay
+copyright: Copyright © 2026 Meeting Relay Contributors
+
+directories:
+  buildResources: resources
+  output: dist
+
+asar: true
+npmRebuild: false
+
+files:
+  - out/**/*
+  - package.json
+  - '!native/win-helper/build/**'
+  - '!native/win-helper/src/**'
+  - '!**/*.test.ts'
+  - '!**/*.test.tsx'
+  - '!**/*.spec.ts'
+  - '!tests/**'
+  - '!docs/**'
+  - '!scripts/**'
+  - '!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}'
+  - '!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}'
+  - '!**/node_modules/**/*.d.ts'
+  - '!**/*.map'
+
+extraResources:
+  - from: resources/tray-idle.png
+    to: resources/tray-idle.png
+  - from: resources/tray-recording.png
+    to: resources/tray-recording.png
+  - from: resources/icon.png
+    to: resources/icon.png
+  - from: LICENSE
+    to: LICENSE
+  - from: NOTICE.md
+    to: NOTICE.md
+
+win:
+  icon: resources/icon.ico
+  executableName: meeting-relay
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  extraResources:
+    - from: native/win-helper/dist
+      to: bin
+      filter:
+        - meeting-relay-win-helper.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Meeting Relay
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+  installerHeaderIcon: resources/icon.ico
+  uninstallDisplayName: Meeting Relay
+  unicode: true
+  multiLanguageInstaller: true
+  installerLanguages:
+    - zh_CN
+    - en_US
+  artifactName: Meeting-Relay-Setup-${version}-x64.${ext}
+
+portable:
+  artifactName: Meeting-Relay-Portable-${version}-x64.${ext}
+
+linux:
+  icon: resources/icon.png
+  executableName: meeting-relay
+  maintainer: Navies0911 <Navies0911@users.noreply.github.com>
+  category: Utility;AudioVideo;Office
+  synopsis: Local-first business meeting recorder, transcriber, and AI summarizer
+  description: >-
+    Local-first cross-platform business meeting recorder, auto-detector,
+    ASR transcriber, domain corpus manager, and AI summarizer.
+  desktop:
+    entry:
+      Name: Meeting Relay
+      GenericName: Meeting Recorder & AI Summarizer
+      Comment: Local-first business meeting recorder, transcriber, and AI summarizer
+      Categories: Utility;AudioVideo;Office;
+      Icon: meeting-relay
+      Keywords: meeting;recorder;audio;transcription;summary;会议;录音;纪要;
+      StartupNotify: 'true'
+  target:
+    - target: deb
+      arch:
+        - x64
+    - target: AppImage
+      arch:
+        - x64
+
+deb:
+  packageName: meeting-relay
+  vendor: Meeting Relay Contributors
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+    - pulseaudio-utils
+  artifactName: meeting-relay_${version}_amd64.${ext}
+
+appImage:
+  artifactName: Meeting-Relay-${version}-x86_64.${ext}
+
+publish:
+  provider: github
+  owner: Navies0911
+  repo: meeting-relay

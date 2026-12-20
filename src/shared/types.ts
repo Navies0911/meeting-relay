@@ -1,0 +1,545 @@
+/**
+ * Locked shared TypeScript domain types for Meeting Relay.
+ * Used across Electron Main, Preload, Renderer, and Vitest suites.
+ */
+
+export type ThemeMode = 'light' | 'dark' | 'system'
+export type LocaleCode = 'zh-CN' | 'en-US'
+export type RecordingMode = 'auto' | 'ask' | 'manual'
+export type AppRuleAction = 'inherit' | 'auto' | 'ask' | 'ignore'
+export type AudioScope = 'auto' | 'app' | 'system'
+export type AudioTrackType = 'mic' | 'system'
+export type AudioRetentionMode = 'keep' | 'auto-delete'
+
+export type MeetingAppCategory = 'dedicated' | 'im' | 'wechat' | 'browser' | 'custom'
+
+export type AsrProviderId =
+  | 'openai-whisper'
+  | 'openai-gpt4o-transcribe'
+  | 'groq-whisper'
+  | 'siliconflow-sensevoice'
+  | 'local-whisper'
+  | 'custom'
+
+export type AiProviderType = 'openai' | 'anthropic'
+
+export type AiPresetId =
+  | 'deepseek'
+  | 'qwen'
+  | 'zhipu'
+  | 'moonshot'
+  | 'openai'
+  | 'anthropic'
+  | 'openrouter'
+  | 'ollama'
+  | 'custom'
+
+export type MeetingStatus =
+  | 'recording'
+  | 'recorded'
+  | 'transcribing'
+  | 'transcribed'
+  | 'summarizing'
+  | 'completed'
+  | 'error'
+
+export type SecretKeyName = 'asrApiKey' | 'aiApiKey'
+
+export interface SecretStatus {
+  hasAsrApiKey: boolean
+  hasAiApiKey: boolean
+  storageBackend: 'safeStorage' | 'encryptedFile'
+}
+
+export interface AppRule {
+  appId: string
+  enabled: boolean
+  action: AppRuleAction
+}
+
+export interface DetectionConfig {
+  enabled: boolean
+  pollIntervalMs: number
+  /** Seconds of continuous audio/meeting activity before triggering dedicated meeting apps (e.g. Zoom, Tencent Meeting). */
+  dedicatedStartGateSec: number
+  /** Seconds of continuous activity before triggering IM apps (e.g. Feishu, WeCom, DingTalk). */
+  imStartGateSec: number
+  /** Seconds of duplex (mic + render) or call-window activity before triggering WeChat. */
+  wechatStartGateSec: number
+  /** Seconds of activity before triggering browser meeting tabs. */
+  browserStartGateSec: number
+  /** Seconds to wait after meeting audio stops before auto-stopping recording. */
+  stopDebounceSec: number
+  /** Automatically stop recording after N minutes of continuous silence (0 disables). */
+  silenceAutoStopMinutes: number
+  /** Allow detecting meetings joined with mic muted (render audio + call window/title). */
+  detectMutedJoin: boolean
+  /** Minutes to suppress re-prompting for the same app after user dismisses an Ask prompt. */
+  cooldownMinutes: number
+  /** Minimum free disk space in MB required before starting a recording. */
+  minFreeDiskMb: number
+  /** Per-app rule overrides keyed by MeetingAppPreset.id (feishu, wechat, tencent-meeting, wecom, dingtalk, zoom, teams, browser). */
+  appRules: Record<string, AppRule>
+  /** Additional user-configured process executable names (e.g. "slack.exe", "skype"). */
+  customProcessNames: string[]
+}
+
+export interface AudioConfig {
+  /** Microphone device ID or "default". */
+  micDeviceId: string
+  /** Output/render device ID or "default". */
+  outputDeviceId: string
+  /** Target capture scope: auto (prefer per-app loopback), app, or whole system output. */
+  scope: AudioScope
+  /** Whether to keep original WAV files forever or auto-clean after retentionDays. */
+  retentionMode: AudioRetentionMode
+  /** Days to retain original WAV files when retentionMode === 'auto-delete'. */
+  retentionDays: number
+  /** Minimum duration in seconds for a meeting to trigger auto-transcription. */
+  minAutoTranscribeSec: number
+}
+
+export interface AsrConfig {
+  provider: AsrProviderId
+  baseUrl: string
+  model: string
+  language: string
+  /** Target semantic VAD chunk duration in seconds (recommended 60-150). */
+  chunkSeconds: number
+  customHeaders: Record<string, string>
+  autoTranscribe: boolean
+  /** Inject enabled domain corpus terms into ASR prompt (with PromptEcho guard). */
+  enableCorpusPrompt: boolean
+  /** Apply deterministic alias -> canonical term replacement after ASR. */
+  enablePostCorrection: boolean
+  /** Suppress acoustic bleed / cross-track echo duplicates between mic and system tracks. */
+  enableCrossTrackDedup: boolean
+  /** Request verbose_json timestamps first and gracefully fall back to json. */
+  requestVerboseJson: boolean
+}
+
+export interface AiSummaryConfig {
+  presetId: AiPresetId
+  provider: AiProviderType
+  baseUrl: string
+  model: string
+  temperature: number
+  maxTokens: number
+  language: string
+  defaultTemplateId: string
+  autoSummarize: boolean
+  customHeaders: Record<string, string>
+  /** Inject enabled domain corpus glossary into AI summarization system prompt. */
+  enableCorpusGlossary: boolean
+}
+
+export interface AppConfig {
+  version: number
+  recordingMode: RecordingMode
+  detection: DetectionConfig
+  audio: AudioConfig
+  asr: AsrConfig
+  ai: AiSummaryConfig
+  /** Custom data directory path; empty string uses OS default data directory. */
+  storageRoot: string
+  theme: ThemeMode
+  locale: LocaleCode
+  launchAtLogin: boolean
+  minimizeToTray: boolean
+  showAskNotification: boolean
+}
+
+export type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends Record<string, unknown> ? DeepPartial<T[K]> : T[K]
+}
+
+// --- Meeting, Transcript, Audio, Corpus & Template Models ---
+
+export interface TermCorrection {
+  from: string
+  to: string
+  corpusEntryId?: string
+}
+
+export interface TranscriptSegment {
+  id: string
+  startSec: number
+  endSec: number
+  track: AudioTrackType
+  speaker: string
+  text: string
+  rawText: string
+  confidence?: number
+  corrections?: TermCorrection[]
+}
+
+/** Maps track or speaker keys (e.g. "mic", "system") to display names (e.g. "我", "张总"). */
+export type SpeakerAliasMap = Record<string, string>
+
+export interface AudioFileInfo {
+  track: AudioTrackType
+  exists: boolean
+  filePath: string
+  sizeBytes: number
+  durationSec: number
+  sampleRate: number
+  channels: number
+}
+
+export interface MeetingRecord {
+  id: string
+  title: string
+  appId: string
+  appName: string
+  status: MeetingStatus
+  startedAt: string
+  endedAt?: string
+  durationSec: number
+  dirPath: string
+  hasMicAudio: boolean
+  hasSystemAudio: boolean
+  hasTranscript: boolean
+  hasSummary: boolean
+  segmentCount: number
+  summaryTemplateId?: string
+  errorMessage?: string
+  tags?: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface MeetingDetail extends MeetingRecord {
+  segments: TranscriptSegment[]
+  speakerAliases: SpeakerAliasMap
+  summaryMarkdown: string
+  notesMarkdown: string
+  audioFiles: {
+    mic: AudioFileInfo | null
+    system: AudioFileInfo | null
+  }
+  vocabularySnapshot?: CorpusEntry[]
+}
+
+export interface MeetingUpdatePatch {
+  title?: string
+  notesMarkdown?: string
+  summaryMarkdown?: string
+  speakerAliases?: SpeakerAliasMap
+  segments?: TranscriptSegment[]
+  tags?: string[]
+}
+
+export interface CorpusEntry {
+  id: string
+  term: string
+  aliases: string[]
+  description: string
+  category: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CorpusEntryInput {
+  term: string
+  aliases: string[]
+  description: string
+  category: string
+  enabled: boolean
+}
+
+export interface CorpusBulkImportRequest {
+  format: 'text' | 'json' | 'csv'
+  content: string
+  defaultCategory?: string
+}
+
+export interface CorpusImportResult {
+  added: number
+  updated: number
+  skipped: number
+  errors: string[]
+}
+
+export interface CorpusInjectionPreview {
+  asrPrompt: string
+  aiGlossary: string
+  enabledCount: number
+}
+
+export interface SummaryTemplate {
+  id: string
+  name: string
+  description: string
+  systemPrompt: string
+  userPromptTemplate: string
+  isBuiltIn: boolean
+  updatedAt: string
+}
+
+export interface SummaryTemplateInput {
+  id?: string
+  name: string
+  description: string
+  systemPrompt: string
+  userPromptTemplate: string
+}
+
+// --- Detection, Audio Devices & Recording Telemetry ---
+
+export interface AudioDeviceInfo {
+  id: string
+  name: string
+  isDefault: boolean
+}
+
+export interface AudioDeviceList {
+  platform: 'win32' | 'linux' | 'darwin'
+  osBuild?: number
+  supportsProcessLoopback: boolean
+  audioBackend: 'wasapi' | 'pulseaudio' | 'pipewire' | 'unknown'
+  microphones: AudioDeviceInfo[]
+  outputs: AudioDeviceInfo[]
+  error?: string
+}
+
+export interface DetectedMeetingCandidate {
+  candidateId: string
+  appId: string
+  appName: string
+  category: MeetingAppCategory
+  pid: number
+  processName: string
+  windowTitle?: string
+  hasMicActive: boolean
+  hasRenderActive: boolean
+  isMutedJoin: boolean
+  confidence: 'high' | 'medium'
+  detectedAt: string
+  action: 'auto' | 'ask'
+}
+
+export type DetectorStateKind =
+  | 'disabled'
+  | 'idle'
+  | 'candidate'
+  | 'prompting'
+  | 'recording'
+  | 'cooldown'
+  | 'error'
+
+export interface DetectorStatus {
+  state: DetectorStateKind
+  platform: string
+  helperAvailable: boolean
+  activeCandidate: DetectedMeetingCandidate | null
+  lastPollAt?: string
+  error?: string
+}
+
+export type PromptResponseAction = 'accept' | 'dismiss' | 'ignore-app'
+
+export interface RecordingWarning {
+  code: string
+  message: string
+  timestamp: string
+}
+
+export interface RecordingState {
+  isRecording: boolean
+  meetingId: string | null
+  appId: string | null
+  appName: string | null
+  scope: 'app' | 'system' | null
+  durationMs: number
+  /** Normalized RMS audio level 0.0 - 1.0 for microphone track. */
+  micLevel: number
+  /** Normalized RMS audio level 0.0 - 1.0 for system/remote track. */
+  sysLevel: number
+  micPeak?: number
+  sysPeak?: number
+  micActive?: boolean
+  sysActive?: boolean
+  startedAt: string | null
+  warnings: RecordingWarning[]
+}
+
+export interface StartRecordingOptions {
+  appId?: string
+  appName?: string
+  targetPid?: number
+  title?: string
+  scope?: AudioScope
+}
+
+// --- ASR / AI Pipeline, Search & Presets ---
+
+export type PipelineStage =
+  | 'preparing'
+  | 'vad'
+  | 'transcribing'
+  | 'merging'
+  | 'correcting'
+  | 'summarizing'
+  | 'done'
+  | 'error'
+
+export interface PipelineProgressEvent {
+  meetingId: string
+  stage: PipelineStage
+  /** Completion percentage 0 - 100. */
+  progress: number
+  message: string
+  detail?: string
+  error?: string
+}
+
+export interface SummaryStreamChunk {
+  meetingId: string
+  templateId: string
+  delta: string
+  accumulated: string
+  done: boolean
+  error?: string
+}
+
+export interface TranscribeOptions {
+  meetingId: string
+  force?: boolean
+}
+
+export interface SummarizeOptions {
+  meetingId: string
+  templateId?: string
+  customPrompt?: string
+}
+
+export interface AsrTestOptions {
+  baseUrl?: string
+  model?: string
+  apiKey?: string
+  customHeaders?: Record<string, string>
+}
+
+export interface AiTestOptions {
+  provider?: AiProviderType
+  baseUrl?: string
+  model?: string
+  apiKey?: string
+  customHeaders?: Record<string, string>
+}
+
+export interface ConnectionTestResult {
+  ok: boolean
+  latencyMs: number
+  message: string
+  statusCode?: number
+  detail?: string
+}
+
+export interface SearchResult {
+  meetingId: string
+  title: string
+  appName: string
+  startedAt: string
+  durationSec: number
+  status: MeetingStatus
+  matchSource: 'title' | 'transcript' | 'summary' | 'notes'
+  snippet: string
+  segmentId?: string
+  startSec?: number
+  rank: number
+}
+
+export interface StorageStats {
+  storageRoot: string
+  totalMeetings: number
+  totalAudioBytes: number
+  totalDbBytes: number
+  freeDiskBytes: number
+}
+
+export interface RetentionCleanupResult {
+  cleanedMeetings: number
+  freedBytes: number
+}
+
+export interface ExportMarkdownOptions {
+  meetingId: string
+  includeTranscript?: boolean
+  includeSummary?: boolean
+  includeNotes?: boolean
+}
+
+export interface ExportResult {
+  ok: boolean
+  filePath?: string
+  canceled?: boolean
+  error?: string
+}
+
+export interface ImportAudioOptions {
+  filePath?: string
+  title?: string
+  appName?: string
+  autoTranscribe?: boolean
+}
+
+export interface AppInfo {
+  name: string
+  version: string
+  electronVersion: string
+  nodeVersion: string
+  platform: string
+  arch: string
+  dataRoot: string
+  attributionUrl: string
+}
+
+export interface NavigateEventPayload {
+  view: 'meetings' | 'corpus' | 'settings'
+  meetingId?: string
+  settingsTab?: 'detection' | 'audio' | 'asr' | 'ai' | 'general'
+}
+
+// --- Preset Definition Shapes ---
+
+export interface AsrProviderPreset {
+  id: AsrProviderId
+  nameZh: string
+  nameEn: string
+  baseUrl: string
+  defaultModel: string
+  suggestedModels: string[]
+  requiresApiKey: boolean
+  supportsVerboseJson: boolean
+  notesZh: string
+  notesEn: string
+}
+
+export interface AiProviderPreset {
+  id: AiPresetId
+  provider: AiProviderType
+  nameZh: string
+  nameEn: string
+  baseUrl: string
+  defaultModel: string
+  suggestedModels: string[]
+  requiresApiKey: boolean
+  notesZh: string
+  notesEn: string
+}
+
+export interface MeetingAppPreset {
+  id: string
+  nameZh: string
+  nameEn: string
+  category: MeetingAppCategory
+  processNamesWin: string[]
+  processNamesLinux: string[]
+  windowClassesWin?: string[]
+  titleKeywords?: string[]
+  defaultAction: AppRuleAction
+  descriptionZh: string
+  descriptionEn: string
+}

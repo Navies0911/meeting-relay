@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Inspect Linux environment & install PulseAudio utilities (Ubuntu 22.04)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          lsb_release -a || cat /etc/os-release
+          ldd --version | head -n 1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pulseaudio-utils libnotify4
+          pactl --version
+          parec --version
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build Windows native audio & detection helper (Release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File native/win-helper/build.ps1 -Config Release
+          if (-not (Test-Path "native/win-helper/dist/meeting-relay-win-helper.exe")) {
+            throw "meeting-relay-win-helper.exe was not produced in native/win-helper/dist/"
+          }
+
+      - name: Smoke-test Windows native helper (devices & detect)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $devicesJson = & native/win-helper/dist/meeting-relay-win-helper.exe devices
+          if ($LASTEXITCODE -ne 0) { throw "win-helper devices exited with $LASTEXITCODE" }
+          Write-Host "win-helper devices output: $devicesJson"
+          $parsed = $devicesJson | ConvertFrom-Json
+          if (-not ($parsed.osBuild -gt 0)) { throw "Unexpected osBuild: $($parsed.osBuild)" }
+          if ($null -eq $parsed.microphones) { throw "Missing microphones array" }
+          if ($null -eq $parsed.outputs) { throw "Missing outputs array" }
+
+          $detectJson = & native/win-helper/dist/meeting-relay-win-helper.exe detect
+          if ($LASTEXITCODE -ne 0) { throw "win-helper detect exited with $LASTEXITCODE" }
+          $detectParsed = $detectJson | ConvertFrom-Json
+          if (-not ($detectParsed.osBuild -gt 0)) { throw "Unexpected detect osBuild" }
+          Write-Host "win-helper smoke tests passed (osBuild=$($parsed.osBuild), processLoopback=$($parsed.supportsProcessLoopback))"
+
+      - name: Verify node:sqlite WAL + FTS5 trigram (CJK & English)
+        shell: bash
+        run: |
+          node --input-type=module << 'EOF'
+          import assert from 'node:assert/strict'
+          import { mkdtempSync, rmSync } from 'node:fs'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import { DatabaseSync } from 'node:sqlite'
+
+          const dir = mkdtempSync(join(tmpdir(), 'mr-sqlite-ci-'))
+          try {
+            const db = new DatabaseSync(join(dir, 'check.sqlite'))
+            db.exec('PRAGMA journal_mode = WAL;')
+            db.exec("CREATE VIRTUAL TABLE meetings_fts USING fts5(title, body, tokenize='trigram');")
+            const insert = db.prepare('INSERT INTO meetings_fts (title, body) VALUES (?, ?)')
+            insert.run('飞书商务客户对接会议', '讨论年度采购协议与私有化部署SLA条款')
+            insert.run('Ubuntu 22.04 Release Sync', 'Verify glibc 2.35 and PulseAudio capture')
+
+            const cn = db.prepare('SELECT title FROM meetings_fts WHERE meetings_fts MATCH ?').all('"私有化"')
+            const en = db.prepare('SELECT title FROM meetings_fts WHERE meetings_fts MATCH ?').all('"Ubuntu"')
+            assert.equal(cn.length, 1)
+            assert.equal(en.length, 1)
+            db.close()
+            console.log(`node:sqlite WAL + FTS5 trigram OK on ${process.platform} (${process.version})`)
+          } finally {
+            rmSync(dir, { recursive: true, force: true })
+          }
+          EOF
+
+      - name: Validate electron-builder configuration schema
+        shell: bash
+        run: |
+          node << 'EOF'
+          (async () => {
+            const { Lazy } = require('./node_modules/lazy-val')
+            const { getConfig, validateConfiguration } = require('./node_modules/app-builder-lib/out/util/config/config')
+            const pkg = require('./package.json')
+            const cfg = await getConfig(process.cwd(), 'electron-builder.yml', null, new Lazy(() => Promise.resolve(pkg)))
+            await validateConfiguration(cfg, { isEnabled: false })
+            console.log('electron-builder.yml schema validation passed')
+          })().catch((err) => {
+            console.error(err)
+            process.exit(1)
+          })
+          EOF
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build application bundles
+        run: npm run build
+
+      - name: Run unit & integration tests
+        run: npm test

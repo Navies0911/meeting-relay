@@ -1,0 +1,331 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0; defaults to v<package.json version>)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag and semver version
+        id: meta
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${PKG_VERSION}"
+          fi
+
+          if [[ "$TAG" != v* ]]; then
+            TAG="v${TAG}"
+          fi
+
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "Resolved release tag=${TAG} version=${VERSION} pkg_version=${PKG_VERSION} prerelease=${PRERELEASE}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Package (${{ matrix.os }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Linux packaging & runtime verification tools (Ubuntu 22.04)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          lsb_release -a || cat /etc/os-release
+          ldd --version | head -n 1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg \
+            fakeroot \
+            xz-utils \
+            desktop-file-utils \
+            pulseaudio-utils \
+            libnotify4
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build Windows native helper (Release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File native/win-helper/build.ps1 -Config Release
+          $out = & native/win-helper/dist/meeting-relay-win-helper.exe devices
+          if ($LASTEXITCODE -ne 0) { throw "win-helper smoke test failed with exit code $LASTEXITCODE" }
+          Write-Host "win-helper devices: $out"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Build application bundles
+        run: npm run build
+
+      - name: Package Windows NSIS & Portable installers (x64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $pkgVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $relVersion = "${{ needs.prepare.outputs.version }}"
+          $extraArgs = @()
+          if ($relVersion -and ($relVersion -ne $pkgVersion)) {
+            Write-Host "Overriding packaged version from $pkgVersion to $relVersion"
+            $extraArgs += "-c.extraMetadata.version=$relVersion"
+          }
+          npx electron-builder --win nsis portable --x64 --publish never @extraArgs
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder Windows build failed ($LASTEXITCODE)" }
+
+      - name: Verify Windows release artifacts & bundled resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+          $setup = Get-ChildItem "dist/Meeting-Relay-Setup-*-x64.exe" -ErrorAction SilentlyContinue
+          $portable = Get-ChildItem "dist/Meeting-Relay-Portable-*-x64.exe" -ErrorAction SilentlyContinue
+          if (-not $setup) { throw "Missing NSIS installer dist/Meeting-Relay-Setup-*-x64.exe" }
+          if (-not $portable) { throw "Missing Portable executable dist/Meeting-Relay-Portable-*-x64.exe" }
+
+          $requiredBundled = @(
+            "dist/win-unpacked/resources/bin/meeting-relay-win-helper.exe",
+            "dist/win-unpacked/resources/resources/tray-idle.png",
+            "dist/win-unpacked/resources/resources/tray-recording.png",
+            "dist/win-unpacked/resources/resources/icon.png",
+            "dist/win-unpacked/resources/LICENSE",
+            "dist/win-unpacked/resources/NOTICE.md"
+          )
+          foreach ($f in $requiredBundled) {
+            if (-not (Test-Path $f)) { throw "Missing required bundled resource: $f" }
+          }
+
+          & "dist/win-unpacked/resources/bin/meeting-relay-win-helper.exe" devices | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Bundled win-helper smoke test failed ($LASTEXITCODE)" }
+
+      - name: Package Ubuntu 22.04 .deb & .AppImage (x64)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          REL_VERSION="${{ needs.prepare.outputs.version }}"
+          EXTRA_ARGS=()
+          if [ -n "$REL_VERSION" ] && [ "$REL_VERSION" != "$PKG_VERSION" ]; then
+            echo "Overriding packaged version from ${PKG_VERSION} to ${REL_VERSION}"
+            EXTRA_ARGS+=("-c.extraMetadata.version=${REL_VERSION}")
+          fi
+          npx electron-builder --linux deb AppImage --x64 --publish never "${EXTRA_ARGS[@]}"
+
+      - name: Verify Ubuntu 22.04 .deb metadata, desktop entry & .AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ls -lh dist/
+          DEB_FILE=$(ls dist/meeting-relay_*_amd64.deb | head -n 1)
+          APPIMAGE_FILE=$(ls dist/Meeting-Relay-*-x86_64.AppImage | head -n 1)
+          test -f "$DEB_FILE"
+          test -f "$APPIMAGE_FILE"
+          chmod +x "$APPIMAGE_FILE"
+
+          echo "=== dpkg-deb -I ${DEB_FILE} ==="
+          dpkg-deb -I "$DEB_FILE"
+
+          DEPENDS_LINE=$(dpkg-deb -f "$DEB_FILE" Depends)
+          echo "Verified Depends: ${DEPENDS_LINE}"
+          echo "$DEPENDS_LINE" | grep -q "pulseaudio-utils"
+          echo "$DEPENDS_LINE" | grep -q "libnotify4"
+
+          echo "=== Verifying bundled resources in .deb ==="
+          DEB_CONTENTS=$(dpkg-deb -c "$DEB_FILE")
+          echo "$DEB_CONTENTS" | grep -q "resources/tray-idle.png"
+          echo "$DEB_CONTENTS" | grep -q "resources/tray-recording.png"
+          echo "$DEB_CONTENTS" | grep -q "resources/icon.png"
+          echo "$DEB_CONTENTS" | grep -q "LICENSE"
+          echo "$DEB_CONTENTS" | grep -q "NOTICE.md"
+          echo "$DEB_CONTENTS" | grep -q "usr/share/applications/meeting-relay.desktop"
+
+          TMP_DIR=$(mktemp -d)
+          dpkg-deb -x "$DEB_FILE" "$TMP_DIR"
+          echo "=== meeting-relay.desktop ==="
+          cat "$TMP_DIR/usr/share/applications/meeting-relay.desktop"
+          desktop-file-validate "$TMP_DIR/usr/share/applications/meeting-relay.desktop"
+          rm -rf "$TMP_DIR"
+
+          echo "Ubuntu 22.04 glibc host verification:"
+          ldd --version | head -n 1
+
+      - name: Upload Windows release artifacts
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/*.exe
+            dist/*.blockmap
+          if-no-files-found: error
+
+      - name: Upload Linux (Ubuntu 22.04) release artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-ubuntu2204-x64
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          echo "=== Release Assets ==="
+          ls -lh
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+
+      - name: Compose bilingual release notes
+        shell: bash
+        env:
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat << 'EOF' > release-notes.template.md
+          # Meeting Relay __REL_TAG__
+
+          > **纯本地、跨平台商务会议自动感知、双轨录制、可配置 API 转录与 AI 总结桌面应用**
+          >
+          > *Local-first cross-platform desktop app for automatic meeting detection, synchronized dual-track audio recording, configurable ASR transcription, domain vocabulary correction, and AI meeting summarization.*
+
+          ---
+
+          ## 开源参考致谢 / Open-Source Attribution
+
+          本项目采用 **Clean-Room（净室重构）** 独立实现并以 **MIT License** 开源，在商务会议工作流、双轨音频采集、会议自动感知状态机、ASR 提示词防幻觉（`PromptEcho`）与纯本地文件存储架构方面深度参考了开源项目 **[stevyhacker/LokalBot](https://github.com/stevyhacker/LokalBot)**，谨此致谢。详见安装包内附 `NOTICE.md` 与 `LICENSE`。
+
+          *Meeting Relay is an independent clean-room MIT-licensed implementation inspired by **[stevyhacker/LokalBot](https://github.com/stevyhacker/LokalBot)** for local-first dual-track recording, meeting auto-detection state machines, and prompt-echo hallucination mitigation. See bundled `NOTICE.md` and `LICENSE` for full attribution.*
+
+          ---
+
+          ## 下载与安装说明 / Download & Installation
+
+          ### Windows 10 (1903+) / Windows 11 (x64)
+          - **安装版 / Installer (推荐)**: `Meeting-Relay-Setup-__REL_VERSION__-x64.exe`
+            - 支持简体中文 / English 安装向导，支持单用户安装（无需管理员权限）或系统级安装，内置原生 WASAPI 辅助程序 `meeting-relay-win-helper.exe`（Win11 支持按会议进程隔离环回录音，Win10 自动降级系统环回）。
+          - **便携版 / Portable**: `Meeting-Relay-Portable-__REL_VERSION__-x64.exe`
+            - 免安装直接运行，适合受限办公环境。
+
+          ### Ubuntu 22.04 LTS+ (x64, `glibc >= 2.35`)
+          - **Debian / Ubuntu 安装包 (推荐)**: `meeting-relay___REL_VERSION___amd64.deb`
+            ```bash
+            sudo apt update
+            sudo apt install ./meeting-relay___REL_VERSION___amd64.deb
+            ```
+            会自动安装 `pulseaudio-utils`（`pactl` / `parec`，兼容 PulseAudio 15.99 与 PipeWire-Pulse）与 `libnotify4` 等运行依赖。
+          - **通用便携版 / AppImage**: `Meeting-Relay-__REL_VERSION__-x86_64.AppImage`
+            ```bash
+            chmod +x Meeting-Relay-__REL_VERSION__-x86_64.AppImage
+            ./Meeting-Relay-__REL_VERSION__-x86_64.AppImage
+            ```
+            *提示 / Tip*: Ubuntu 22.04+ 运行 AppImage 如提示缺少 FUSE2，可执行 `sudo apt install libfuse2` 或附加 `--appimage-extract-and-run` 参数；录音与会议感知需要系统已安装 `pulseaudio-utils`。
+
+          ---
+
+          ## 校验和 / Checksums
+
+          所有发布文件的 SHA-256 校验值见 `SHA256SUMS.txt`：
+
+          ```bash
+          # Linux / macOS
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+
+          # Windows (PowerShell)
+          Get-FileHash .\Meeting-Relay-Setup-__REL_VERSION__-x64.exe -Algorithm SHA256
+          ```
+          EOF
+          node -e "
+            const fs = require('fs');
+            const out = fs.readFileSync('release-notes.template.md', 'utf8')
+              .replaceAll('__REL_TAG__', process.env.REL_TAG)
+              .replaceAll('__REL_VERSION__', process.env.REL_VERSION);
+            fs.writeFileSync('release-notes.md', out, 'utf8');
+          "
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Meeting Relay ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: release-assets/*
