@@ -52,9 +52,59 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File native/win-helper/build.ps1 -Config Release
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = $null
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+            if (-not $vsPath) {
+              $vsPath = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+            }
+          }
+          Write-Host "Detected Visual Studio: $vsPath"
+
+          if ($vsPath) {
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $vcvars) {
+              $envLines = cmd.exe /c "`"$vcvars`" >nul && set"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Host "::error::vcvars64.bat failed with exit code $LASTEXITCODE"
+                exit $LASTEXITCODE
+              }
+              foreach ($line in $envLines) {
+                if ($line -match '^([^=]+)=(.*)$') {
+                  [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
+                }
+              }
+            }
+            $vsNinjaDir = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+            if (Test-Path (Join-Path $vsNinjaDir "ninja.exe")) {
+              $env:PATH = "$vsNinjaDir;$env:PATH"
+            }
+          }
+
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            Write-Host "ninja not found on PATH; installing via choco..."
+            choco install ninja -y --no-progress | Out-Host
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          }
+
+          Write-Host "cmake: $((Get-Command cmake -ErrorAction SilentlyContinue).Source)"
+          Write-Host "ninja: $((Get-Command ninja -ErrorAction SilentlyContinue).Source)"
+          Write-Host "cl:    $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)"
+
+          $ErrorActionPreference = "Continue"
+          $buildOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File native/win-helper/build.ps1 -Config Release 2>&1
+          $buildExit = $LASTEXITCODE
+          $buildOutput | ForEach-Object { Write-Host "$_" }
+          if ($buildExit -ne 0) {
+            $tail = (($buildOutput | ForEach-Object { "$_" }) -join " | ")
+            if ($tail.Length -gt 800) { $tail = $tail.Substring($tail.Length - 800) }
+            Write-Host "::error::win-helper build failed ($buildExit): $tail"
+            exit $buildExit
+          }
           if (-not (Test-Path "native/win-helper/dist/meeting-relay-win-helper.exe")) {
-            throw "meeting-relay-win-helper.exe was not produced in native/win-helper/dist/"
+            Write-Host "::error::meeting-relay-win-helper.exe was not produced in native/win-helper/dist/"
+            exit 1
           }
 
       - name: Smoke-test Windows native helper (devices & detect)
