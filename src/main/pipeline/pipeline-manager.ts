@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import type {
+  AiModelListOptions,
   AiTestOptions,
+  AsrModelListOptions,
   AsrTestOptions,
   AudioTrackType,
   ConnectionTestResult,
   MeetingDetail,
   MeetingRecord,
   MeetingStatus,
+  ModelListResult,
   PipelineProgressEvent,
   PipelineStage,
   SpeakerAliasMap,
@@ -25,6 +28,7 @@ import {
   formatTimestampMmSs,
   type MeetingRepo
 } from '../storage/meeting-repo'
+import { formatMeetingTitleWithDateTime, stripLeadingDateTimePrefix } from '../storage/paths'
 import type { SecretStore } from '../storage/secret-store'
 import type { TemplateService } from '../storage/template-service'
 import { AiClient } from './ai-client'
@@ -105,16 +109,26 @@ async function runWithConcurrency<T, R>(
   return results
 }
 
+function isGenericTrackSpeakerLabel(label: string): boolean {
+  return label === '我' || label === '对方' || label === 'Me' || label === 'Remote'
+}
+
 function resolveSpeakerName(
   seg: TranscriptSegment,
   aliases: SpeakerAliasMap,
   defaultSpeakers: { mic: string; system: string }
 ): string {
+  const rawSpeaker = seg.speaker?.trim()
+  if (rawSpeaker) {
+    const bySpeaker = aliases[rawSpeaker]?.trim()
+    if (bySpeaker) return bySpeaker
+    if (!isGenericTrackSpeakerLabel(rawSpeaker)) {
+      return rawSpeaker
+    }
+  }
   const byTrack = aliases[seg.track]?.trim()
   if (byTrack) return byTrack
-  const bySpeaker = aliases[seg.speaker]?.trim()
-  if (bySpeaker) return bySpeaker
-  if (seg.speaker?.trim()) return seg.speaker.trim()
+  if (rawSpeaker) return rawSpeaker
   return seg.track === 'mic' ? defaultSpeakers.mic : defaultSpeakers.system
 }
 
@@ -225,6 +239,80 @@ function buildLanguageInstruction(language: string): string {
   return `Write the summary in target language: ${language}.`
 }
 
+const GENERIC_TOPIC_BLACKLIST = new Set([
+  'ok',
+  'yes',
+  'done',
+  'summary',
+  'meeting',
+  'meeting summary',
+  'meeting notes',
+  '会议',
+  '会议纪要',
+  '会议摘要',
+  'ai 会议纪要',
+  '核心概览',
+  '核心摘要',
+  '摘要',
+  '未命名会议'
+])
+
+export function sanitizeGeneratedTopic(raw: string): string {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0)
+  if (!firstLine) return ''
+
+  let cleaned = firstLine
+    .replace(/^#+\s*/, '')
+    .replace(/^(?:会议主题|会议标题|会议名称|主题|标题|Map提取要点|分段要点|Title|Topic)\s*[:：]\s*/i, '')
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/^["'“”‘’「」『』《》【】\[\]()（）]+|["'“”‘’「」『』《》【】\[\]()（）]+$/g, '')
+    .replace(/[。！？!?,，；;：:.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  cleaned = stripLeadingDateTimePrefix(cleaned)
+    .replace(/[。！？!?,，；;：:.]+$/g, '')
+    .trim()
+
+  if (!cleaned || cleaned.length < 2) return ''
+  if (GENERIC_TOPIC_BLACKLIST.has(cleaned.toLowerCase())) return ''
+
+  const codePoints = Array.from(cleaned)
+  if (codePoints.length > 28) {
+    cleaned = codePoints.slice(0, 28).join('').trim()
+  }
+  return cleaned
+}
+
+export function extractFallbackTopicFromSummary(summaryMarkdown: string): string {
+  const lines = summaryMarkdown.split(/\r?\n/).map((l) => l.trim())
+
+  // 1. Look for a meaningful top-level H1 heading if present
+  for (const line of lines) {
+    const h1 = /^#\s+(.+)$/.exec(line)
+    if (h1) {
+      const candidate = sanitizeGeneratedTopic(h1[1])
+      if (candidate) return candidate
+    }
+  }
+
+  // 2. Look for first concrete body line (not a generic numbered section header)
+  for (const line of lines) {
+    if (!line || line.startsWith('#') || line.startsWith('|') || line.startsWith('---')) continue
+    const body = line.replace(/^[-*+>\s]+/, '').trim()
+    if (!body) continue
+    const firstClause = body.split(/[。！？!?；;\n]/)[0] ?? body
+    const candidate = sanitizeGeneratedTopic(firstClause)
+    if (candidate) return candidate
+  }
+
+  return ''
+}
+
 function buildSummarySystemPrompt(
   template: SummaryTemplate,
   aiGlossary: string,
@@ -321,6 +409,7 @@ export class PipelineManager extends EventEmitter {
     const cfg = this.configStore.get()
     const savedKey = this.secretStore.get('asrApiKey')
     return this.asrClient.testAsrConnection({
+      protocol: options?.protocol ?? cfg.asr.protocol,
       baseUrl: options?.baseUrl?.trim() || cfg.asr.baseUrl,
       model: options?.model?.trim() || cfg.asr.model,
       apiKey: options?.apiKey !== undefined ? options.apiKey : savedKey,
@@ -335,6 +424,28 @@ export class PipelineManager extends EventEmitter {
       provider: options?.provider ?? cfg.ai.provider,
       baseUrl: options?.baseUrl?.trim() || cfg.ai.baseUrl,
       model: options?.model?.trim() || cfg.ai.model,
+      apiKey: options?.apiKey !== undefined ? options.apiKey : savedKey,
+      customHeaders: options?.customHeaders ?? cfg.ai.customHeaders
+    })
+  }
+
+  async listAsrModels(options?: AsrModelListOptions): Promise<ModelListResult> {
+    const cfg = this.configStore.get()
+    const savedKey = this.secretStore.get('asrApiKey')
+    return this.asrClient.listModels({
+      protocol: options?.protocol ?? cfg.asr.protocol,
+      baseUrl: options?.baseUrl?.trim() || cfg.asr.baseUrl,
+      apiKey: options?.apiKey !== undefined ? options.apiKey : savedKey,
+      customHeaders: options?.customHeaders ?? cfg.asr.customHeaders
+    })
+  }
+
+  async listAiModels(options?: AiModelListOptions): Promise<ModelListResult> {
+    const cfg = this.configStore.get()
+    const savedKey = this.secretStore.get('aiApiKey')
+    return this.aiClient.listModels({
+      provider: options?.provider ?? cfg.ai.provider,
+      baseUrl: options?.baseUrl?.trim() || cfg.ai.baseUrl,
       apiKey: options?.apiKey !== undefined ? options.apiKey : savedKey,
       customHeaders: options?.customHeaders ?? cfg.ai.customHeaders
     })
@@ -443,6 +554,10 @@ export class PipelineManager extends EventEmitter {
 
       // 3. Upload chunks with bounded concurrency
       const injectedPrompt = config.asr.enableCorpusPrompt ? injection.asrPrompt : ''
+      const customVocabulary = config.asr.enableCorpusPrompt
+        ? enabledCorpus.map((e) => e.term.trim()).filter(Boolean)
+        : []
+      const hasDualTracks = Boolean(micPath && sysPath)
       let completedChunks = 0
       this.emitProgress(
         meetingId,
@@ -458,13 +573,17 @@ export class PipelineManager extends EventEmitter {
         this.asrConcurrency,
         async (task) => {
           const segs = await this.asrClient.transcribeChunk(task.chunk, task.track, {
+            protocol: config.asr.protocol,
             baseUrl: config.asr.baseUrl,
             model: config.asr.model,
             apiKey: asrApiKey,
             language: config.asr.language,
             prompt: injectedPrompt,
+            customVocabulary,
             customHeaders: config.asr.customHeaders,
             requestVerboseJson: config.asr.requestVerboseJson,
+            enableDiarization: config.asr.enableDiarization && !(hasDualTracks && task.track === 'mic'),
+            locale: config.locale,
             signal: controller.signal
           })
           completedChunks++
@@ -671,7 +790,6 @@ export class PipelineManager extends EventEmitter {
             apiKey: aiApiKey,
             systemPrompt,
             userPrompt,
-            temperature: config.ai.temperature,
             maxTokens: config.ai.maxTokens,
             customHeaders: config.ai.customHeaders,
             signal: controller.signal
@@ -730,7 +848,6 @@ export class PipelineManager extends EventEmitter {
               apiKey: aiApiKey,
               systemPrompt: mapSystemPrompt,
               userPrompt: partPrompt,
-              temperature: Math.min(0.3, config.ai.temperature),
               maxTokens: Math.min(2048, config.ai.maxTokens),
               customHeaders: config.ai.customHeaders,
               signal: controller.signal
@@ -772,7 +889,6 @@ export class PipelineManager extends EventEmitter {
             apiKey: aiApiKey,
             systemPrompt,
             userPrompt: reduceUserPrompt,
-            temperature: config.ai.temperature,
             maxTokens: config.ai.maxTokens,
             customHeaders: config.ai.customHeaders,
             signal: controller.signal
@@ -799,10 +915,29 @@ export class PipelineManager extends EventEmitter {
 
       const trimmedSummary = finalSummary.trim()
       this.assertMeetingStillExists(meetingId)
-      const savedDetail = this.meetingRepo.saveSummary(meetingId, trimmedSummary, {
+      let savedDetail = this.meetingRepo.saveSummary(meetingId, trimmedSummary, {
         templateId: template.id,
         status: 'completed'
       })
+
+      // Auto-generate concise meeting topic and synchronize title (`YYYY-MM-DD HH:mm 主题`) + audio filenames on disk
+      if (config.ai.autoRenameTitle !== false && trimmedSummary.length > 0 && !controller.signal.aborted) {
+        try {
+          this.emitProgress(meetingId, jobId, 'summarizing', 97, '正在根据纪要自动更新会议主题与录音文件名…')
+          const topic = await this.generateMeetingTopic(
+            trimmedSummary,
+            config,
+            aiApiKey,
+            controller.signal
+          )
+          if (topic && this.meetingRepo.getRecord(meetingId)) {
+            const unifiedTitle = formatMeetingTitleWithDateTime(meeting.startedAt, topic)
+            savedDetail = this.meetingRepo.renameMeetingWithFiles(meetingId, unifiedTitle)
+          }
+        } catch {
+          // Never fail or discard the generated summary if topic auto-naming fails
+        }
+      }
 
       this.safeUpdatePipelineJob(jobId, {
         status: 'completed',
@@ -856,6 +991,43 @@ export class PipelineManager extends EventEmitter {
     } finally {
       this.activeJobs.delete(meetingId)
     }
+  }
+
+  private async generateMeetingTopic(
+    summaryMarkdown: string,
+    config: ReturnType<ConfigStore['get']>,
+    aiApiKey: string | null,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const excerpt = summaryMarkdown.slice(0, 2400)
+    const isEnglishTarget = config.ai.language.trim().toLowerCase().startsWith('en')
+    const systemPrompt = isEnglishTarget
+      ? 'Extract one concise meeting topic title (3-8 words) from the meeting summary. Return ONLY the plain topic phrase — no date, no time, no quotes, no markdown, no punctuation.'
+      : '你是会议主题提炼专家。请根据会议纪要提炼一个简短、精准的会议核心主题。严格要求：只输出主题文本本身，不要包含日期、时间、书名号、引号、序号、Markdown 符号或句末标点，中文控制在 6-18 字，英文控制在 3-8 词。'
+
+    try {
+      const raw = await this.aiClient.completeChat({
+        provider: config.ai.provider,
+        baseUrl: config.ai.baseUrl,
+        model: config.ai.model,
+        apiKey: aiApiKey,
+        systemPrompt,
+        userPrompt: `请为以下会议纪要提炼会议主题：\n\n${excerpt}`,
+        maxTokens: 64,
+        customHeaders: config.ai.customHeaders,
+        timeoutMs: 15_000,
+        maxRetries: 1,
+        signal
+      })
+      const cleaned = sanitizeGeneratedTopic(raw)
+      if (cleaned) {
+        return cleaned
+      }
+    } catch {
+      // Fall back to deterministic extraction from the summary Markdown
+    }
+
+    return extractFallbackTopicFromSummary(summaryMarkdown)
   }
 
   private assertMeetingStillExists(meetingId: string): void {

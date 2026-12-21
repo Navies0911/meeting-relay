@@ -37,8 +37,10 @@ import type {
   StartRecordingOptions
 } from '@shared/types'
 import {
+  buildAudioFileName,
   ConfigStore,
   CorpusService,
+  formatMeetingTitleWithDateTime,
   getDatabasePath,
   getMeetingsRoot,
   MeetingDatabase,
@@ -165,21 +167,14 @@ function formatDefaultMeetingTitle(
   startedAt: Date,
   locale: AppConfig['locale']
 ): string {
-  const mm = String(startedAt.getMonth() + 1).padStart(2, '0')
-  const dd = String(startedAt.getDate()).padStart(2, '0')
-  const hh = String(startedAt.getHours()).padStart(2, '0')
-  const min = String(startedAt.getMinutes()).padStart(2, '0')
-  const stamp = `${mm}-${dd} ${hh}:${min}`
-  if (locale === 'en-US') {
-    return `${appName} Meeting ${stamp}`
-  }
-  return `${appName} 会议 ${stamp}`
+  const topic = locale === 'en-US' ? `${appName} Meeting` : `${appName}会议`
+  return formatMeetingTitleWithDateTime(startedAt, topic)
 }
 
 function resolveWindowBackgroundColor(theme: AppConfig['theme']): string {
   const isDark =
     theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
-  return isDark ? '#0F1117' : '#F8F9FB'
+  return isDark ? '#0B0E15' : '#F5F7FB'
 }
 
 function createMainWindow(config: AppConfig): BrowserWindow {
@@ -270,7 +265,7 @@ async function startMeetingRecording(
       appName,
       status: 'recording',
       startedAt,
-      slugHint: appId !== 'manual' ? appId : 'manual'
+      slugHint: title
     })
     createdMeetingId = meeting.id
 
@@ -282,8 +277,8 @@ async function startMeetingRecording(
     const state = await recorderManager.startRecording({
       meetingId: meeting.id,
       meetingDir: meeting.dirPath,
-      micOutPath: join(meeting.dirPath, 'mic.wav'),
-      sysOutPath: join(meeting.dirPath, 'system.wav'),
+      micOutPath: join(meeting.dirPath, buildAudioFileName(meeting.title, 'mic', '.wav')),
+      sysOutPath: join(meeting.dirPath, buildAudioFileName(meeting.title, 'system', '.wav')),
       appId,
       appName,
       targetPid,

@@ -21,7 +21,6 @@ import {
 } from 'lucide-react'
 import { getMeetingStatusLabel, t } from '../../../shared/i18n'
 import type {
-  AudioTrackType,
   LocaleCode,
   MeetingDetail,
   PipelineProgressEvent,
@@ -231,9 +230,9 @@ export function MeetingDetailView({
     }
   }
 
-  const handleRenameSpeaker = async (track: AudioTrackType, newName: string) => {
+  const handleRenameSpeaker = async (speakerKey: string, newName: string) => {
     try {
-      const nextAliases = { ...(meeting.speakerAliases ?? {}), [track]: newName }
+      const nextAliases = { ...(meeting.speakerAliases ?? {}), [speakerKey]: newName }
       const updated = await window.meetingRelay.meetings.update(meeting.id, {
         speakerAliases: nextAliases
       })
@@ -322,7 +321,7 @@ export function MeetingDetailView({
       const res = await window.meetingRelay.meetings.exportMarkdown({
         meetingId: meeting.id,
         includeSummary: true,
-        includeTranscript: true,
+        includeTranscript: false,
         includeNotes: true
       })
       if (res.canceled) return
@@ -379,9 +378,9 @@ export function MeetingDetailView({
   }
 
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F8F9FB] dark:bg-[#0F1117]">
-      {/* Sticky Header */}
-      <header className="shrink-0 border-b border-[#ECEEF2] bg-white px-6 py-4 dark:border-[#252A36] dark:bg-[#141720]">
+    <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F5F7FB] dark:bg-[#0B0E15]">
+      {/* Sticky Glass Header */}
+      <header className="shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
         <div className="flex flex-wrap items-start justify-between gap-3">
           {/* Editable Title & Metadata */}
           <div className="min-w-0 flex-1">
@@ -475,7 +474,7 @@ export function MeetingDetailView({
                 type="button"
                 disabled={isRecordingThisMeeting || !meeting.hasTranscript || isActivePipeline || pipelineActionBusy}
                 onClick={() => void handleSummarize(selectedTemplateId)}
-                className="inline-flex items-center gap-1.5 rounded-l-lg bg-[#4F46E5] px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#4338CA] disabled:opacity-45 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+                className="mr-btn-primary inline-flex items-center gap-1.5 rounded-l-lg px-2.5 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
               >
                 {isSummarizing ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -624,12 +623,12 @@ export function MeetingDetailView({
                   <span>{t(locale, 'action.cancel')}</span>
                 </button>
               </div>
-              <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950/60">
+              <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/70">
                 <div
                   style={{
                     width: `${Math.max(4, Math.min(100, pipelineProgress.progress))}%`
                   }}
-                  className="h-full rounded-full bg-[#4F46E5] transition-all duration-300 dark:bg-[#6366F1]"
+                  className="mr-progress-bar h-full rounded-full transition-all duration-300"
                 />
               </div>
             </div>

@@ -10,11 +10,15 @@ import {
   MeetingRepo,
   SecretStore,
   TemplateService,
+  buildAudioFileName,
   buildMeetingDirPath,
   computeWavPeaks,
+  formatMeetingTitleWithDateTime,
   resolveDefaultStorageRoot,
   resolveStorageRoot,
+  sanitizeFileNameBase,
   slugifyForPath,
+  stripLeadingDateTimePrefix,
   type SafeStorageAdapter
 } from './index'
 
@@ -71,12 +75,23 @@ describe('Storage paths & ConfigStore', () => {
 
     expect(slugifyForPath('飞书：客户/报价*讨论?')).toBe('飞书-客户-报价-讨论')
     expect(slugifyForPath('CON')).toBe('meeting')
+    expect(sanitizeFileNameBase('2026-12-20 09:05 客户/报价*讨论?')).toBe('2026-12-20 09-05 客户 报价 讨论')
+    expect(stripLeadingDateTimePrefix('2026-12-20 09:05 客户报价对齐')).toBe('客户报价对齐')
+    expect(formatMeetingTitleWithDateTime('2026-12-20T09:05:00', '2026-12-20 09:05 飞书方案会')).toBe(
+      '2026-12-20 09:05 飞书方案会'
+    )
+    expect(buildAudioFileName('2026-12-20 09:05 飞书方案会', 'mic', '.wav')).toBe(
+      '2026-12-20 09-05 飞书方案会_mic.wav'
+    )
+    expect(buildAudioFileName('2026-12-20 09:05 飞书方案会', 'imported', '.mp3')).toBe(
+      '2026-12-20 09-05 飞书方案会.mp3'
+    )
 
-    const dirPath = buildMeetingDirPath('/data', '2026-12-20T09:05:00', 'feishu', 'a1b2c3d4-9999')
-    expect(dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/2026\/12\/20-0905-feishu-a1b2c3d4$/)
+    const dirPath = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '飞书会议', 'a1b2c3d4-9999')
+    expect(dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/2026-12-20\/2026-12-20 09-05 飞书会议$/)
   })
 
-  it('persists config.json atomically with deep merge, numeric clamps, and reset', () => {
+  it('persists config.json atomically with deep merge, numeric clamps, Gemini protocol & reset', () => {
     const root = makeTempDir()
     const store = new ConfigStore({ dataRoot: root })
 
@@ -91,11 +106,18 @@ describe('Storage paths & ConfigStore', () => {
         customProcessNames: ['slack.exe', 'SLACK.EXE', '  discord.exe  ']
       },
       asr: {
+        provider: 'google-gemini',
+        protocol: 'gemini',
+        model: 'gemini-transcribe-1',
+        enableDiarization: true,
         chunkSeconds: 10, // clamps to 30
         customHeaders: { 'X-Org': 'acme', '  ': 'bad' }
       },
       ai: {
-        temperature: 5, // clamps to 2
+        presetId: 'gemini',
+        provider: 'gemini',
+        model: 'gemini-3.8-flash',
+        autoRenameTitle: false,
         maxTokens: 100 // clamps to 256
       }
     })
@@ -106,24 +128,35 @@ describe('Storage paths & ConfigStore', () => {
     expect(updated.detection.appRules.wechat.action).toBe('auto')
     expect(updated.detection.appRules.feishu.enabled).toBe(true)
     expect(updated.detection.customProcessNames).toEqual(['slack.exe', 'discord.exe'])
+    expect(updated.asr.provider).toBe('google-gemini')
+    expect(updated.asr.protocol).toBe('gemini')
+    expect(updated.asr.model).toBe('gemini-transcribe-1')
+    expect(updated.asr.enableDiarization).toBe(true)
     expect(updated.asr.chunkSeconds).toBe(30)
     expect(updated.asr.customHeaders).toEqual({ 'X-Org': 'acme' })
-    expect(updated.ai.temperature).toBe(2)
+    expect(updated.ai.provider).toBe('gemini')
+    expect(updated.ai.autoRenameTitle).toBe(false)
     expect(updated.ai.maxTokens).toBe(256)
+    expect('temperature' in updated.ai).toBe(false)
 
     // Allow disabling silence auto-stop with 0
     const zeroSilence = store.update({ detection: { silenceAutoStopMinutes: 0 } })
     expect(zeroSilence.detection.silenceAutoStopMinutes).toBe(0)
 
-    // Reload from disk verifies persistence
+    // Legacy config.json containing removed `temperature` field loads cleanly without error
+    const rawDisk = JSON.parse(readFileSync(store.getConfigPath(), 'utf8')) as Record<string, unknown>
+    ;(rawDisk.ai as Record<string, unknown>).temperature = 0.7
+    writeFileSync(store.getConfigPath(), JSON.stringify(rawDisk, null, 2))
     const reloaded = new ConfigStore({ dataRoot: root }).get()
     expect(reloaded.recordingMode).toBe('auto')
     expect(reloaded.detection.silenceAutoStopMinutes).toBe(0)
+    expect('temperature' in reloaded.ai).toBe(false)
 
     // Reset restores factory defaults
     const resetCfg = store.reset()
     expect(resetCfg.recordingMode).toBe('ask')
     expect(resetCfg.asr.chunkSeconds).toBe(120)
+    expect(resetCfg.ai.autoRenameTitle).toBe(true)
   })
 })
 
@@ -320,14 +353,29 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(expRes.ok).toBe(true)
     const md = readFileSync(exportOut, 'utf8')
     expect(md).toContain('# 飞书商务客户对接会')
-    expect(md).toContain('[00:12] **对方**')
     expect(md).toContain('私有化部署与 SLA 保障')
+    expect(md).toContain('重点跟进：张总下周复审合同')
+    // Exported Markdown must NOT include raw transcript content by default
+    expect(md).not.toContain('对话转写记录')
+    expect(md).not.toContain('[00:12] **对方**')
+    expect(md).not.toContain('Kubernetes 集群高可用')
+
+    // Renaming meeting title synchronizes folder and persisted audio source filenames under date dir
+    const renamedDetail = repo.renameMeetingWithFiles(m1.id, '2026-12-21 14:30 华东客户私有化报价评审')
+    expect(renamedDetail.title).toBe('2026-12-21 14:30 华东客户私有化报价评审')
+    expect(renamedDetail.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/\d{4}-\d{2}-\d{2}\/\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审$/
+    )
+    const renamedMicPath = repo.getAudioFilePath(m1.id, 'mic')
+    expect(renamedMicPath).toBeTruthy()
+    expect(renamedMicPath!.replace(/\\/g, '/')).toMatch(/华东客户私有化报价评审_mic\.wav$/)
+    expect(existsSync(renamedMicPath!)).toBe(true)
 
     const afterAudioDelete = repo.deleteAudio(m1.id)
     expect(afterAudioDelete.hasMicAudio).toBe(false)
     expect(afterAudioDelete.segments).toHaveLength(1)
     expect(afterAudioDelete.summaryMarkdown).toContain('SLA 保障')
-    expect(existsSync(micPath)).toBe(false)
+    expect(existsSync(renamedMicPath!)).toBe(false)
 
     // Import audio (WAV + non-WAV fallback peaks)
     const srcWav = join(root, 'external-call.wav')

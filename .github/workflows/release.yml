@@ -319,6 +319,16 @@ jobs:
 
           ---
 
+          ## 本次更新内容 / What's New
+
+          - **Google 最新模型原生接入（ASR & AI）**：新增 Google Gemini 原生协议支持与预设，语音转写原生支持 `gemini-transcribe-1`（说话人区分、词级时间戳、自定义词汇）与最新 Gemini 多模态模型，同时支持填写自定义 Gemini / OpenAI / Anthropic 代理端点。
+          - **AI 总结与模型选择器升级**：移除生成温度参数以全面兼容最新推理模型；支持根据接口地址与 API Key 自动拉取可用模型列表，提供搜索下拉选择与手动自定义输入。
+          - **纯净 Markdown 纪要导出**：导出 Markdown 仅包含会议元数据、AI 会议纪要与手写备注，不再混入原文转写内容。
+          - **智能会议主题更新与按日期归档存储**：AI 总结完成后自动提炼主题并按统一格式 `YYYY-MM-DD HH:mm 主题` 更新会议名称，同步重命名落盘录音源文件，并按 `meetings/YYYY-MM-DD/YYYY-MM-DD HH-mm 主题/` 清晰归档。
+          - **桌面端 UI 视觉全面升级**：优化光暗双主题层次感、玻璃质感顶栏、渐变音频波形与多说话人标识视觉体验。
+
+          ---
+
           ## 开源参考致谢 / Open-Source Attribution
 
           本项目采用 **Clean-Room（净室重构）** 独立实现并以 **MIT License** 开源，在商务会议工作流、双轨音频采集、会议自动感知状态机、ASR 提示词防幻觉（`PromptEcho`）与纯本地文件存储架构方面深度参考了开源项目 **[stevyhacker/LokalBot](https://github.com/stevyhacker/LokalBot)**，谨此致谢。详见安装包内附 `NOTICE.md` 与 `LICENSE`。

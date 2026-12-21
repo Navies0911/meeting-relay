@@ -1,5 +1,17 @@
-import type { AiProviderType, ConnectionTestResult } from '@shared/types'
-import { type FetchLike, isAbortError } from './asr-client'
+import type {
+  AiProviderType,
+  ConnectionTestResult,
+  ModelListResult,
+  ModelOption
+} from '@shared/types'
+import {
+  type FetchLike,
+  isAbortError,
+  normalizeGeminiModelId,
+  resolveGeminiApiBase,
+  resolveGeminiModelsEndpoint,
+  resolveOpenAiModelsEndpoint
+} from './asr-client'
 
 export interface AiChatRequest {
   provider: AiProviderType
@@ -8,7 +20,6 @@ export interface AiChatRequest {
   apiKey?: string | null
   systemPrompt: string
   userPrompt: string
-  temperature?: number
   maxTokens?: number
   customHeaders?: Record<string, string>
   timeoutMs?: number
@@ -30,6 +41,15 @@ export interface AiTestClientOptions {
   signal?: AbortSignal
 }
 
+export interface AiModelListClientOptions {
+  provider: AiProviderType
+  baseUrl: string
+  apiKey?: string | null
+  customHeaders?: Record<string, string>
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
 export interface AiClientOptions {
   fetchImpl?: FetchLike
   baseRetryDelayMs?: number
@@ -38,6 +58,7 @@ export interface AiClientOptions {
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
 const DEFAULT_TIMEOUT_MS = 180_000
 const DEFAULT_TEST_TIMEOUT_MS = 20_000
+const DEFAULT_MODELS_TIMEOUT_MS = 20_000
 const DEFAULT_MAX_RETRIES = 3
 const ANTHROPIC_API_VERSION = '2023-06-01'
 
@@ -65,6 +86,42 @@ export function resolveAnthropicMessagesEndpoint(baseUrl: string): string {
     return `${trimmed}/messages`
   }
   return `${trimmed}/v1/messages`
+}
+
+export function resolveAnthropicModelsEndpoint(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    throw new Error('Anthropic Base URL is required')
+  }
+  const stripped = trimmed.replace(/\/messages$/i, '')
+  const lower = stripped.toLowerCase()
+  if (lower.endsWith('/models')) {
+    return stripped
+  }
+  if (lower.endsWith('/v1')) {
+    return `${stripped}/models`
+  }
+  return `${stripped}/v1/models`
+}
+
+export function resolveGeminiChatEndpoint(
+  baseUrl: string,
+  model: string,
+  stream: boolean
+): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    throw new Error('Gemini Base URL is required')
+  }
+  const cleanModel = normalizeGeminiModelId(model)
+  if (!cleanModel) {
+    throw new Error('Gemini model name is required')
+  }
+  const action = stream ? ':streamGenerateContent?alt=sse' : ':generateContent'
+  if (/:(?:streamGenerateContent|generateContent)(?:\?.*)?$/i.test(trimmed)) {
+    return trimmed
+  }
+  return `${resolveGeminiApiBase(trimmed)}/models/${encodeURIComponent(cleanModel)}${action}`
 }
 
 function parseRetryAfterMs(headerValue: string | null): number | null {
@@ -189,6 +246,7 @@ function buildProviderRequest(
 
   let hasAuth = false
   let hasApiKeyHeader = false
+  let hasGeminiKeyHeader = false
   let hasAnthropicVersion = false
 
   if (req.customHeaders) {
@@ -199,6 +257,7 @@ function buildProviderRequest(
       const lower = key.toLowerCase()
       if (lower === 'authorization') hasAuth = true
       if (lower === 'x-api-key') hasApiKeyHeader = true
+      if (lower === 'x-goog-api-key') hasGeminiKeyHeader = true
       if (lower === 'anthropic-version') hasAnthropicVersion = true
       headers[key] = val
     }
@@ -206,10 +265,30 @@ function buildProviderRequest(
 
   const trimmedKey = req.apiKey?.trim()
   const maxTokens = Math.max(16, Math.round(req.maxTokens ?? 4096))
-  const temperature =
-    req.temperature !== undefined && Number.isFinite(req.temperature)
-      ? Math.min(2, Math.max(0, req.temperature))
-      : 0.3
+
+  if (req.provider === 'gemini') {
+    const endpoint = resolveGeminiChatEndpoint(req.baseUrl, req.model, stream)
+    if (trimmedKey && !hasGeminiKeyHeader && !hasAuth) {
+      headers['x-goog-api-key'] = trimmedKey
+    }
+    const payload: Record<string, unknown> = {
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: req.userPrompt }]
+        }
+      ],
+      generationConfig: {
+        maxOutputTokens: maxTokens
+      }
+    }
+    if (req.systemPrompt.trim()) {
+      payload.systemInstruction = {
+        parts: [{ text: req.systemPrompt }]
+      }
+    }
+    return { endpoint, headers, body: JSON.stringify(payload) }
+  }
 
   if (req.provider === 'anthropic') {
     const endpoint = resolveAnthropicMessagesEndpoint(req.baseUrl)
@@ -222,7 +301,6 @@ function buildProviderRequest(
     const payload: Record<string, unknown> = {
       model: req.model.trim(),
       max_tokens: maxTokens,
-      temperature: Math.min(1, temperature),
       stream,
       messages: [{ role: 'user', content: req.userPrompt }]
     }
@@ -232,7 +310,7 @@ function buildProviderRequest(
     return { endpoint, headers, body: JSON.stringify(payload) }
   }
 
-  // OpenAI-compatible `/chat/completions`
+  // OpenAI-compatible `/chat/completions` (deliberately omits `temperature` for full latest/reasoning model compatibility)
   const endpoint = resolveOpenAiChatEndpoint(req.baseUrl)
   if (trimmedKey && !hasAuth) {
     headers.Authorization = `Bearer ${trimmedKey}`
@@ -247,7 +325,6 @@ function buildProviderRequest(
   const payload = {
     model: req.model.trim(),
     messages,
-    temperature,
     max_tokens: maxTokens,
     stream
   }
@@ -255,8 +332,43 @@ function buildProviderRequest(
   return { endpoint, headers, body: JSON.stringify(payload) }
 }
 
+function extractGeminiCandidateText(obj: Record<string, unknown>): string {
+  const candidates = obj.candidates
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return ''
+  }
+  const first = candidates[0] as {
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> }
+  }
+  if (!Array.isArray(first?.content?.parts)) {
+    return ''
+  }
+  return first.content.parts
+    .filter((p) => !p?.thought && typeof p?.text === 'string')
+    .map((p) => p.text ?? '')
+    .join('')
+}
+
 function extractNonStreamingContent(provider: AiProviderType, rawJson: string): string {
-  const parsed = JSON.parse(rawJson) as Record<string, unknown>
+  const parsedUnknown: unknown = JSON.parse(rawJson)
+
+  if (provider === 'gemini') {
+    if (Array.isArray(parsedUnknown)) {
+      return parsedUnknown
+        .map((chunk) =>
+          chunk && typeof chunk === 'object'
+            ? extractGeminiCandidateText(chunk as Record<string, unknown>)
+            : ''
+        )
+        .join('')
+    }
+    if (parsedUnknown && typeof parsedUnknown === 'object') {
+      return extractGeminiCandidateText(parsedUnknown as Record<string, unknown>)
+    }
+    return ''
+  }
+
+  const parsed = parsedUnknown as Record<string, unknown>
   if (provider === 'anthropic') {
     const contentBlocks = parsed.content
     if (Array.isArray(contentBlocks)) {
@@ -290,7 +402,10 @@ function extractNonStreamingContent(provider: AiProviderType, rawJson: string): 
   return ''
 }
 
-function parseSseDataEvent(provider: AiProviderType, dataStr: string): { delta?: string; done?: boolean; error?: string } {
+function parseSseDataEvent(
+  provider: AiProviderType,
+  dataStr: string
+): { delta?: string; done?: boolean; error?: string } {
   const trimmed = dataStr.trim()
   if (!trimmed) return {}
   if (trimmed === '[DONE]') {
@@ -299,6 +414,19 @@ function parseSseDataEvent(provider: AiProviderType, dataStr: string): { delta?:
 
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
+
+    if (provider === 'gemini') {
+      if (parsed.error) {
+        const errObj = parsed.error as { message?: string } | string
+        return { error: typeof errObj === 'string' ? errObj : errObj.message || 'Gemini stream error' }
+      }
+      const delta = extractGeminiCandidateText(parsed)
+      if (delta) {
+        return { delta }
+      }
+      return {}
+    }
+
     if (provider === 'anthropic') {
       const eventType = typeof parsed.type === 'string' ? parsed.type : ''
       if (eventType === 'message_stop') {
@@ -339,6 +467,131 @@ function parseSseDataEvent(provider: AiProviderType, dataStr: string): { delta?:
   return {}
 }
 
+function buildModelListHeaders(
+  provider: AiProviderType,
+  apiKey: string | null | undefined,
+  customHeaders?: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = {}
+  let hasAuth = false
+  let hasApiKey = false
+  let hasGeminiKey = false
+  let hasAnthropicVersion = false
+
+  if (customHeaders) {
+    for (const [k, v] of Object.entries(customHeaders)) {
+      const key = k.trim()
+      const val = v.trim()
+      if (!key || !val) continue
+      const lower = key.toLowerCase()
+      if (lower === 'content-type') continue
+      if (lower === 'authorization') hasAuth = true
+      if (lower === 'x-api-key') hasApiKey = true
+      if (lower === 'x-goog-api-key') hasGeminiKey = true
+      if (lower === 'anthropic-version') hasAnthropicVersion = true
+      headers[key] = val
+    }
+  }
+
+  const trimmedKey = apiKey?.trim()
+  if (provider === 'gemini') {
+    if (trimmedKey && !hasGeminiKey && !hasAuth) {
+      headers['x-goog-api-key'] = trimmedKey
+    }
+  } else if (provider === 'anthropic') {
+    if (trimmedKey && !hasApiKey) {
+      headers['x-api-key'] = trimmedKey
+    }
+    if (!hasAnthropicVersion) {
+      headers['anthropic-version'] = ANTHROPIC_API_VERSION
+    }
+  } else {
+    if (trimmedKey && !hasAuth) {
+      headers.Authorization = `Bearer ${trimmedKey}`
+    }
+  }
+
+  return headers
+}
+
+export function parseAiModelListResponse(rawBody: string, provider: AiProviderType): ModelOption[] {
+  const parsed = JSON.parse(rawBody) as {
+    data?: Array<{
+      id?: string
+      name?: string
+      display_name?: string
+      displayName?: string
+      description?: string
+    }>
+    models?: Array<{
+      name?: string
+      id?: string
+      displayName?: string
+      description?: string
+      supportedGenerationMethods?: string[]
+    }>
+  }
+
+  const seen = new Set<string>()
+  const out: ModelOption[] = []
+
+  const pushModel = (
+    rawId: string,
+    displayName?: string,
+    description?: string,
+    supportedMethods?: string[]
+  ): void => {
+    const id = provider === 'gemini' ? normalizeGeminiModelId(rawId) : rawId.trim()
+    if (!id || seen.has(id)) return
+
+    if (provider === 'gemini') {
+      if (
+        Array.isArray(supportedMethods) &&
+        supportedMethods.length > 0 &&
+        !supportedMethods.includes('generateContent')
+      ) {
+        return
+      }
+      const lower = id.toLowerCase()
+      if (
+        lower.includes('embedding') ||
+        lower.includes('imagen') ||
+        lower.includes('veo') ||
+        lower.includes('lyria') ||
+        lower.includes('aqa') ||
+        lower.includes('tts') ||
+        lower.includes('transcribe') ||
+        lower.includes('gecko')
+      ) {
+        return
+      }
+    }
+
+    seen.add(id)
+    out.push({
+      id,
+      displayName: displayName?.trim() || undefined,
+      description: description?.trim() || undefined
+    })
+  }
+
+  if (Array.isArray(parsed.models)) {
+    for (const m of parsed.models) {
+      const id = m.name ?? m.id ?? ''
+      if (id) pushModel(id, m.displayName, m.description, m.supportedGenerationMethods)
+    }
+  }
+  if (Array.isArray(parsed.data)) {
+    for (const m of parsed.data) {
+      const id = m.id ?? m.name ?? ''
+      if (id) pushModel(id, m.displayName ?? m.display_name, m.description)
+    }
+  }
+
+  out.sort((a, b) => a.id.localeCompare(b.id))
+  return out
+}
+
 export class AiClient {
   private readonly fetchImpl: FetchLike
   private readonly baseRetryDelayMs: number
@@ -349,7 +602,7 @@ export class AiClient {
   }
 
   /**
-   * Executes a non-streaming chat completion (ideal for Map-stage chunks and lightweight pings).
+   * Executes a non-streaming chat completion (ideal for Map-stage chunks, topic naming, and lightweight pings).
    */
   async completeChat(req: AiChatRequest): Promise<string> {
     const built = buildProviderRequest(req, false)
@@ -372,7 +625,7 @@ export class AiClient {
   }
 
   /**
-   * Executes a streaming chat completion over SSE (OpenAI or Anthropic), invoking `callbacks.onDelta`
+   * Executes a streaming chat completion over SSE (OpenAI, Anthropic, or Gemini), invoking `callbacks.onDelta`
    * on each token delta and returning the full accumulated text.
    * Gracefully falls back to parsing standard JSON if the server responds without SSE.
    */
@@ -394,7 +647,10 @@ export class AiClient {
     }
 
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
-    if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
+    if (
+      !response.body ||
+      (contentType.includes('application/json') && !contentType.includes('text/event-stream'))
+    ) {
       const jsonText = await response.text()
       const content = extractNonStreamingContent(req.provider, jsonText)
       if (content) {
@@ -469,6 +725,82 @@ export class AiClient {
     return accumulated
   }
 
+  /**
+   * Fetches available model IDs from the configured provider API (`GET /models`).
+   * Supports OpenAI-compatible, Anthropic Messages, and native Google Gemini APIs.
+   */
+  async listModels(options: AiModelListClientOptions): Promise<ModelListResult> {
+    let endpoint: string
+    try {
+      if (options.provider === 'gemini') {
+        endpoint = `${resolveGeminiModelsEndpoint(options.baseUrl)}?pageSize=200`
+      } else if (options.provider === 'anthropic') {
+        endpoint = resolveAnthropicModelsEndpoint(options.baseUrl)
+      } else {
+        endpoint = resolveOpenAiModelsEndpoint(options.baseUrl)
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        models: [],
+        message: error instanceof Error ? error.message : String(error)
+      }
+    }
+
+    const headers = buildModelListHeaders(options.provider, options.apiKey, options.customHeaders)
+    const { signal, cleanup } = createCombinedSignal(
+      options.signal,
+      options.timeoutMs ?? DEFAULT_MODELS_TIMEOUT_MS
+    )
+
+    try {
+      const response = await this.fetchImpl(endpoint, {
+        method: 'GET',
+        headers,
+        signal
+      })
+      const bodyText = await response.text()
+
+      if (!response.ok) {
+        const detail = extractApiError(bodyText, response.status)
+        return {
+          ok: false,
+          models: [],
+          statusCode: response.status,
+          message: formatAiHttpDiagnostic(response.status, detail)
+        }
+      }
+
+      const models = parseAiModelListResponse(bodyText, options.provider)
+      return {
+        ok: true,
+        models,
+        statusCode: response.status
+      }
+    } catch (error) {
+      if (options.signal?.aborted || isAbortError(error)) {
+        return {
+          ok: false,
+          models: [],
+          message: '拉取已取消。/ Model fetch canceled.'
+        }
+      }
+      const errMsg = error instanceof Error ? error.message : String(error)
+      const isTimeout =
+        (error instanceof DOMException && error.name === 'TimeoutError') ||
+        errMsg.toLowerCase().includes('timeout')
+      return {
+        ok: false,
+        models: [],
+        message: isTimeout
+          ? '拉取模型超时，请检查网络或代理设置。/ Timed out fetching models.'
+          : `拉取模型失败：无法连接到 ${endpoint}。/ ${errMsg}`
+      }
+    } finally {
+      cleanup()
+    }
+  }
+
   async testAiConnection(options: AiTestClientOptions): Promise<ConnectionTestResult> {
     const start = Date.now()
     const model = options.model.trim()
@@ -490,8 +822,7 @@ export class AiClient {
           apiKey: options.apiKey,
           systemPrompt: 'You are a concise connectivity test assistant.',
           userPrompt: 'Reply with OK.',
-          temperature: 0,
-          maxTokens: 16,
+          maxTokens: 32,
           customHeaders: options.customHeaders
         },
         false

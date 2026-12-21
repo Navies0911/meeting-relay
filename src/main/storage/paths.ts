@@ -121,8 +121,70 @@ export function ensureBaseDirectories(root: string): void {
   mkdirSync(getLogsRoot(root), { recursive: true })
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function toSafeDate(input: Date | string): Date {
+  const date = typeof input === 'string' ? new Date(input) : input
+  return Number.isNaN(date.getTime()) ? new Date() : date
+}
+
 /**
- * Converts an arbitrary app name or meeting title into a safe, concise cross-platform directory slug.
+ * Formats local calendar date as `YYYY-MM-DD` for clean date-based folder grouping.
+ */
+export function formatDateFolderName(startedAt: Date | string): string {
+  const d = toSafeDate(startedAt)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+/**
+ * Formats local date and time as `YYYY-MM-DD HH:mm` for unified meeting title prefixes.
+ */
+export function formatDateTimePrefix(startedAt: Date | string): string {
+  const d = toSafeDate(startedAt)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+/**
+ * Formats local date and time as filesystem-safe `YYYY-MM-DD HH-mm` (no colons).
+ */
+export function formatDateTimeFilePrefix(startedAt: Date | string): string {
+  const d = toSafeDate(startedAt)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}-${pad2(d.getMinutes())}`
+}
+
+/**
+ * Strips any existing leading `YYYY-MM-DD HH:mm` / `YYYY-MM-DD HH-mm` / `YYYY/MM/DD_HHmm` prefix
+ * so formatting unified `日期时间 + 主题` titles never doubles timestamps.
+ */
+export function stripLeadingDateTimePrefix(text: string): string {
+  return text
+    .trim()
+    .replace(
+      /^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:[\s_T]+\d{1,2}[:\-时点]\d{2}(?:[:\-分]\d{2})?)?[\s_\-—·:：]*/u,
+      ''
+    )
+    .trim()
+}
+
+/**
+ * Builds the canonical unified meeting title format: `YYYY-MM-DD HH:mm 主题`.
+ */
+export function formatMeetingTitleWithDateTime(
+  startedAt: Date | string,
+  topic: string
+): string {
+  const prefix = formatDateTimePrefix(startedAt)
+  const cleanTopic = stripLeadingDateTimePrefix(topic)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleanTopic ? `${prefix} ${cleanTopic}` : prefix
+}
+
+/**
+ * Converts an arbitrary app name or meeting title into a safe, concise cross-platform slug.
  * Preserves CJK characters and ASCII alphanumerics while removing forbidden path characters.
  */
 export function slugifyForPath(input: string, maxCodePoints = 32): string {
@@ -144,47 +206,106 @@ export function slugifyForPath(input: string, maxCodePoints = 32): string {
   return slug
 }
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0')
+/**
+ * Produces a clean, human-readable cross-platform filename/folder base (preserving spaces & CJK,
+ * converting `HH:mm` colons to `HH-mm`, stripping forbidden path characters & Windows trailing dots).
+ */
+export function sanitizeFileNameBase(input: string, maxCodePoints = 64): string {
+  const cleaned = input
+    .normalize('NFKC')
+    // Convert time colons `14:30` -> `14-30` before stripping forbidden chars
+    .replace(/(\d{1,2}):(\d{2})/g, '$1-$2')
+    // Replace control characters and filesystem-forbidden characters with spaces
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, ' ')
+    // Collapse whitespace runs
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+
+  const codePoints = Array.from(cleaned)
+  let base = codePoints
+    .slice(0, maxCodePoints)
+    .join('')
+    .trim()
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+
+  if (!base || WINDOWS_RESERVED_NAMES.has(base.toUpperCase())) {
+    base = 'meeting'
+  }
+  return base
 }
 
 /**
- * Computes `meetings/YYYY/MM/dd-HHmm-<slug>-<shortId>/` under `dataRoot`.
+ * Builds clean audio filename matching meeting title (`YYYY-MM-DD HH-mm 主题_mic.wav`,
+ * `YYYY-MM-DD HH-mm 主题_system.wav`, or `YYYY-MM-DD HH-mm 主题.<ext>` for single imported audio).
+ */
+export function buildAudioFileName(
+  titleOrBase: string,
+  kind: 'mic' | 'system' | 'imported',
+  ext = '.wav'
+): string {
+  const safeBase = sanitizeFileNameBase(titleOrBase, 64)
+  const normalizedExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`
+  if (kind === 'mic') {
+    return `${safeBase}_mic${normalizedExt}`
+  }
+  if (kind === 'system') {
+    return `${safeBase}_system${normalizedExt}`
+  }
+  return `${safeBase}${normalizedExt}`
+}
+
+/**
+ * Computes clean date-organized path: `meetings/YYYY-MM-DD/YYYY-MM-DD HH-mm <topic>/` under `dataRoot`.
  */
 export function buildMeetingDirPath(
   dataRoot: string,
   startedAt: Date | string,
-  slugHint: string,
-  meetingId: string
+  titleOrHint: string,
+  _meetingId?: string
 ): string {
-  const date = typeof startedAt === 'string' ? new Date(startedAt) : startedAt
-  const safeDate = Number.isNaN(date.getTime()) ? new Date() : date
+  const dateFolder = formatDateFolderName(startedAt)
+  const formattedTitle = formatMeetingTitleWithDateTime(startedAt, titleOrHint)
+  const folderName = sanitizeFileNameBase(formattedTitle, 64)
+  return join(getMeetingsRoot(dataRoot), dateFolder, folderName)
+}
 
-  const year = String(safeDate.getFullYear())
-  const month = pad2(safeDate.getMonth() + 1)
-  const day = pad2(safeDate.getDate())
-  const hours = pad2(safeDate.getHours())
-  const minutes = pad2(safeDate.getMinutes())
+/**
+ * Returns a collision-free directory path, appending ` (2)`, ` (3)`, ... only when another folder
+ * already occupies `desiredDir`. Handles case-only renames safely on Windows.
+ */
+export function resolveUniqueDirPath(desiredDir: string, currentDir?: string): string {
+  const isSameDir = (candidate: string): boolean => {
+    if (!currentDir) return false
+    const a = resolve(candidate)
+    const b = resolve(currentDir)
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+  }
 
-  const slug = slugifyForPath(slugHint)
-  const shortId =
-    meetingId
-      .replace(/[^a-zA-Z0-9]/g, '')
-      .slice(0, 8)
-      .toLowerCase() || randomBytes(4).toString('hex')
+  if (isSameDir(desiredDir) || !existsSync(desiredDir)) {
+    return desiredDir
+  }
 
-  return join(getMeetingsRoot(dataRoot), year, month, `${day}-${hours}${minutes}-${slug}-${shortId}`)
+  for (let i = 2; i <= 999; i++) {
+    const candidate = `${desiredDir} (${i})`
+    if (isSameDir(candidate) || !existsSync(candidate)) {
+      return candidate
+    }
+  }
+
+  return `${desiredDir}-${randomBytes(3).toString('hex')}`
 }
 
 export function createMeetingDir(
   dataRoot: string,
   startedAt: Date | string,
-  slugHint: string,
-  meetingId: string
+  titleOrHint: string,
+  meetingId?: string
 ): string {
-  const dirPath = buildMeetingDirPath(dataRoot, startedAt, slugHint, meetingId)
-  mkdirSync(dirPath, { recursive: true })
-  return dirPath
+  const desired = buildMeetingDirPath(dataRoot, startedAt, titleOrHint, meetingId)
+  const uniqueDir = resolveUniqueDirPath(desired)
+  mkdirSync(uniqueDir, { recursive: true })
+  return uniqueDir
 }
 
 export interface AtomicWriteOptions {

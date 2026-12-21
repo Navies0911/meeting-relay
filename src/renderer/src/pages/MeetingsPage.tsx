@@ -210,9 +210,9 @@ export function MeetingsPage({
             onOpenSettingsTab={onOpenSettingsTab}
           />
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center bg-[#F8F9FB] p-8 text-center dark:bg-[#0F1117]">
-            <div className="w-full max-w-md rounded-2xl border border-[#ECEEF2] bg-white p-8 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
-              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
+          <div className="flex flex-1 flex-col items-center justify-center bg-[#F5F7FB] p-8 text-center dark:bg-[#0B0E15]">
+            <div className="mr-card w-full max-w-md rounded-2xl p-8">
+              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/15 to-violet-500/15 text-[#4F46E5] ring-1 ring-indigo-500/15 dark:from-indigo-500/20 dark:to-violet-500/20 dark:text-indigo-300">
                 <Sparkles className="h-6 w-6" />
               </div>
               <h2 className="text-[16px] font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]">
@@ -230,7 +230,7 @@ export function MeetingsPage({
                   type="button"
                   disabled={recordingBusy}
                   onClick={onToggleRecording}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#4F46E5] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4338CA] disabled:opacity-60 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+                  className="mr-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-60"
                 >
                   <Mic className="h-3.5 w-3.5" />
                   <span>{t(locale, 'action.startRecording')}</span>

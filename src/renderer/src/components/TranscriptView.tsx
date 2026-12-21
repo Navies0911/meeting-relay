@@ -13,7 +13,6 @@ import {
 } from 'lucide-react'
 import { t } from '../../../shared/i18n'
 import type {
-  AudioTrackType,
   LocaleCode,
   MeetingDetail,
   TermCorrection,
@@ -30,9 +29,57 @@ interface TranscriptViewProps {
   isTranscribing: boolean
   hasAsrKeyWarning: boolean
   onJumpToTimestamp: (sec: number) => void
-  onRenameSpeaker: (track: AudioTrackType, newName: string) => Promise<void>
+  onRenameSpeaker: (speakerKey: string, newName: string) => Promise<void>
   onTranscribe: () => void
   onOpenAsrSettings: () => void
+}
+
+const DIARIZED_SPEAKER_STYLES = [
+  {
+    badge:
+      'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25',
+    border: 'border-l-emerald-400/80 dark:border-l-emerald-500/60'
+  },
+  {
+    badge:
+      'bg-sky-50 text-sky-700 hover:bg-sky-100 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25',
+    border: 'border-l-sky-400/80 dark:border-l-sky-500/60'
+  },
+  {
+    badge:
+      'bg-violet-50 text-violet-700 hover:bg-violet-100 dark:bg-violet-500/15 dark:text-violet-300 dark:hover:bg-violet-500/25',
+    border: 'border-l-violet-400/80 dark:border-l-violet-500/60'
+  },
+  {
+    badge:
+      'bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25',
+    border: 'border-l-amber-400/80 dark:border-l-amber-500/60'
+  },
+  {
+    badge:
+      'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25',
+    border: 'border-l-rose-400/80 dark:border-l-rose-500/60'
+  }
+] as const
+
+function isGenericTrackSpeaker(raw: string): boolean {
+  return raw === '我' || raw === '对方' || raw === 'Me' || raw === 'Remote'
+}
+
+function getSpeakerStyle(seg: TranscriptSegment): { badge: string; border: string } {
+  if (seg.track === 'mic' && (!seg.speaker?.trim() || isGenericTrackSpeaker(seg.speaker.trim()))) {
+    return {
+      badge:
+        'bg-indigo-50 text-[#4338CA] hover:bg-indigo-100 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25',
+      border: 'border-l-indigo-400/80 dark:border-l-indigo-500/60'
+    }
+  }
+  const key = seg.speaker?.trim() || seg.track
+  let hash = 0
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0
+  }
+  return DIARIZED_SPEAKER_STYLES[hash % DIARIZED_SPEAKER_STYLES.length]
 }
 
 function renderSegmentText(
@@ -134,7 +181,7 @@ export function TranscriptView({
 }: TranscriptViewProps) {
   const toast = useToast()
   const [filterQuery, setFilterQuery] = useState('')
-  const [editingTrack, setEditingTrack] = useState<AudioTrackType | null>(null)
+  const [editingSpeakerKey, setEditingSpeakerKey] = useState<string | null>(null)
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null)
   const [draftSpeakerName, setDraftSpeakerName] = useState('')
   const [copied, setCopied] = useState(false)
@@ -143,10 +190,24 @@ export function TranscriptView({
 
   const segments = meeting.segments ?? []
 
+  const getSpeakerAliasKey = (seg: TranscriptSegment): string => {
+    const raw = seg.speaker?.trim()
+    if (raw && !isGenericTrackSpeaker(raw)) {
+      return raw
+    }
+    return seg.track
+  }
+
   const getSpeakerLabel = (seg: TranscriptSegment): string => {
-    const alias = meeting.speakerAliases?.[seg.track]
-    if (alias && alias.trim()) return alias.trim()
-    if (seg.speaker && seg.speaker.trim()) return seg.speaker.trim()
+    const raw = seg.speaker?.trim()
+    if (raw) {
+      const bySpeaker = meeting.speakerAliases?.[raw]?.trim()
+      if (bySpeaker) return bySpeaker
+      if (!isGenericTrackSpeaker(raw)) return raw
+    }
+    const byTrack = meeting.speakerAliases?.[seg.track]?.trim()
+    if (byTrack) return byTrack
+    if (raw) return raw
     return seg.track === 'mic'
       ? t(locale, 'workspace.speakerMe')
       : t(locale, 'workspace.speakerRemote')
@@ -166,7 +227,7 @@ export function TranscriptView({
     const current = getSpeakerLabel(seg)
     renameOriginalRef.current = current
     renameCommittedRef.current = false
-    setEditingTrack(seg.track)
+    setEditingSpeakerKey(getSpeakerAliasKey(seg))
     setEditingSegmentId(seg.id)
     setDraftSpeakerName(current)
   }
@@ -174,13 +235,13 @@ export function TranscriptView({
   const commitInlineRename = async () => {
     if (renameCommittedRef.current) return
     renameCommittedRef.current = true
-    const track = editingTrack
+    const key = editingSpeakerKey
     const nextName = draftSpeakerName.trim()
     const original = renameOriginalRef.current.trim()
-    setEditingTrack(null)
+    setEditingSpeakerKey(null)
     setEditingSegmentId(null)
-    if (!track || !nextName || nextName === original) return
-    await onRenameSpeaker(track, nextName)
+    if (!key || !nextName || nextName === original) return
+    await onRenameSpeaker(key, nextName)
   }
 
   const handleCopyAll = async () => {
@@ -293,22 +354,22 @@ export function TranscriptView({
       ) : (
         <div className="flex flex-col gap-2">
           {filteredSegments.map((seg) => {
-            const isMic = seg.track === 'mic'
             const isPlayingHere =
               currentAudioSec > 0 &&
               currentAudioSec >= seg.startSec &&
               currentAudioSec <= Math.max(seg.endSec, seg.startSec + 0.5)
             const isEditingHere = editingSegmentId === seg.id
             const speakerLabel = getSpeakerLabel(seg)
+            const speakerStyle = getSpeakerStyle(seg)
             const hasCorrections = Boolean(seg.corrections && seg.corrections.length > 0)
 
             return (
               <div
                 key={seg.id}
-                className={`group rounded-2xl border px-4 py-3 transition-all duration-150 ${
+                className={`group rounded-2xl border border-l-[3px] px-4 py-3 transition-all duration-150 ${speakerStyle.border} ${
                   isPlayingHere
-                    ? 'border-indigo-300 bg-indigo-50/40 shadow-2xs dark:border-indigo-500/40 dark:bg-indigo-500/10'
-                    : 'border-[#ECEEF2] bg-white hover:border-[#D8DCE3] dark:border-[#252A36] dark:bg-[#161922] dark:hover:border-[#32394A]'
+                    ? 'border-indigo-300 bg-indigo-50/45 shadow-xs dark:border-indigo-500/45 dark:bg-indigo-500/10'
+                    : 'border-[#E6EAF2] bg-white hover:border-[#D5DBE8] hover:shadow-2xs dark:border-white/[0.07] dark:bg-[#121622] dark:hover:border-white/[0.14]'
                 }`}
               >
                 <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
@@ -329,11 +390,11 @@ export function TranscriptView({
                             }
                             if (e.key === 'Escape') {
                               renameCommittedRef.current = true
-                              setEditingTrack(null)
+                              setEditingSpeakerKey(null)
                               setEditingSegmentId(null)
                             }
                           }}
-                          className="w-28 rounded-md border border-indigo-400 bg-white px-2 py-0.5 text-xs font-semibold text-[#111827] focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                          className="w-28 rounded-md border border-indigo-400 bg-white px-2 py-0.5 text-xs font-semibold text-[#111827] focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                         />
                         <span className="text-[10.5px] text-[#9CA3AF]">
                           {ui(locale, 'transcript.renameHint')}
@@ -344,11 +405,7 @@ export function TranscriptView({
                         type="button"
                         onClick={() => beginInlineRename(seg)}
                         title={ui(locale, 'transcript.clickToRename')}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold transition-colors ${
-                          isMic
-                            ? 'bg-indigo-50 text-[#4338CA] hover:bg-indigo-100 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25'
-                            : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25'
-                        }`}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-semibold transition-colors ${speakerStyle.badge}`}
                       >
                         <span>{speakerLabel}</span>
                         <PenLine className="h-2.5 w-2.5 opacity-0 transition-opacity group-hover:opacity-75" />

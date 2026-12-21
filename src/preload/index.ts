@@ -1,8 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC_CHANNELS, type ElectronAPI, type Unsubscribe } from '@shared/ipc'
 import type {
+  AiModelListOptions,
   AiTestOptions,
   AppConfig,
+  AsrModelListOptions,
   AsrTestOptions,
   AudioTrackType,
   CorpusBulkImportRequest,
@@ -99,7 +101,11 @@ const api: ElectronAPI = {
     cancel: (meetingId: string) => ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_CANCEL, meetingId),
     testAsr: (options?: AsrTestOptions) =>
       ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_TEST_ASR, options),
-    testAi: (options?: AiTestOptions) => ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_TEST_AI, options)
+    testAi: (options?: AiTestOptions) => ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_TEST_AI, options),
+    listAsrModels: (options?: AsrModelListOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_LIST_ASR_MODELS, options),
+    listAiModels: (options?: AiModelListOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_LIST_AI_MODELS, options)
   },
   corpus: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.CORPUS_LIST),

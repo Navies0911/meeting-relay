@@ -3,9 +3,11 @@
  */
 
 import type {
+  AiModelListOptions,
   AiTestOptions,
   AppConfig,
   AppInfo,
+  AsrModelListOptions,
   AsrTestOptions,
   AudioDeviceList,
   AudioTrackType,
@@ -24,6 +26,7 @@ import type {
   MeetingDetail,
   MeetingRecord,
   MeetingUpdatePatch,
+  ModelListResult,
   NavigateEventPayload,
   PipelineProgressEvent,
   PromptResponseAction,
@@ -84,6 +87,8 @@ export const IPC_CHANNELS = {
   PIPELINE_CANCEL: 'pipeline:cancel',
   PIPELINE_TEST_ASR: 'pipeline:testAsr',
   PIPELINE_TEST_AI: 'pipeline:testAi',
+  PIPELINE_LIST_ASR_MODELS: 'pipeline:listAsrModels',
+  PIPELINE_LIST_AI_MODELS: 'pipeline:listAiModels',
 
   // Domain Corpus / Vocabulary
   CORPUS_LIST: 'corpus:list',
@@ -164,6 +169,8 @@ export interface ElectronAPI {
     cancel(meetingId: string): Promise<void>
     testAsr(options?: AsrTestOptions): Promise<ConnectionTestResult>
     testAi(options?: AiTestOptions): Promise<ConnectionTestResult>
+    listAsrModels(options?: AsrModelListOptions): Promise<ModelListResult>
+    listAiModels(options?: AiModelListOptions): Promise<ModelListResult>
   }
   corpus: {
     list(): Promise<CorpusEntry[]>

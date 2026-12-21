@@ -8,12 +8,14 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   statfsSync,
   statSync,
   unlinkSync
 } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import type {
   AudioFileInfo,
   AudioTrackType,
@@ -31,7 +33,18 @@ import type {
   TranscriptSegment
 } from '@shared/types'
 import { type MeetingDatabase, type MeetingDbRow, normalizeRow, normalizeRows } from './database'
-import { atomicWriteFileSync, createMeetingDir, ensureBaseDirectories, getMeetingsRoot } from './paths'
+import {
+  atomicWriteFileSync,
+  buildAudioFileName,
+  buildMeetingDirPath,
+  createMeetingDir,
+  ensureBaseDirectories,
+  formatDateTimePrefix,
+  formatMeetingTitleWithDateTime,
+  getMeetingsRoot,
+  resolveUniqueDirPath,
+  sanitizeFileNameBase
+} from './paths'
 
 export const SUPPORTED_IMPORT_EXTENSIONS = new Set([
   '.wav',
@@ -125,6 +138,11 @@ interface StoredMetaFile {
   errorMessage?: string
   tags: string[]
   speakerAliases: SpeakerAliasMap
+  audioFileNames?: {
+    mic?: string
+    system?: string
+    systemIsImported?: boolean
+  }
   createdAt: string
   updatedAt: string
 }
@@ -552,15 +570,25 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function isGenericTrackSpeakerLabel(label: string): boolean {
+  return label === '我' || label === '对方' || label === 'Me' || label === 'Remote'
+}
+
 function resolveSpeakerLabel(
   segment: TranscriptSegment,
   speakerAliases: SpeakerAliasMap
 ): string {
+  const rawSpeaker = segment.speaker?.trim()
+  if (rawSpeaker) {
+    const bySpeaker = speakerAliases[rawSpeaker]?.trim()
+    if (bySpeaker) return bySpeaker
+    if (!isGenericTrackSpeakerLabel(rawSpeaker)) {
+      return rawSpeaker
+    }
+  }
   const byTrack = speakerAliases[segment.track]?.trim()
   if (byTrack) return byTrack
-  const bySpeaker = speakerAliases[segment.speaker]?.trim()
-  if (bySpeaker) return bySpeaker
-  if (segment.speaker?.trim()) return segment.speaker.trim()
+  if (rawSpeaker) return rawSpeaker
   return segment.track === 'mic' ? '我' : '对方'
 }
 
@@ -589,24 +617,130 @@ export function renderTranscriptPlainText(
     .join('\n')
 }
 
-function findImportedAudioInDir(dirPath: string): string | null {
-  if (!existsSync(dirPath)) {
-    return null
-  }
+interface LocatedAudioFiles {
+  mic: string | null
+  system: string | null
+  systemIsImported: boolean
+}
+
+function isSupportedAudioFileName(fileName: string): boolean {
+  return SUPPORTED_IMPORT_EXTENSIONS.has(extname(fileName).toLowerCase())
+}
+
+function readMetaAudioFileNames(dirPath: string): StoredMetaFile['audioFileNames'] | undefined {
+  const metaPath = join(dirPath, 'meta.json')
+  if (!existsSync(metaPath)) return undefined
   try {
-    const entries = readdirSync(dirPath)
-    for (const name of entries) {
-      if (name.startsWith('imported.')) {
-        const ext = extname(name).toLowerCase()
-        if (SUPPORTED_IMPORT_EXTENSIONS.has(ext)) {
-          return join(dirPath, name)
-        }
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<StoredMetaFile>
+    return parsed?.audioFileNames
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Discovers mic & system/imported audio files inside a meeting folder, seamlessly supporting:
+ * - New date+topic naming: `<title>_mic.wav`, `<title>_system.wav`, `<title>.<ext>`
+ * - Legacy v0.1.0 naming: `mic.wav`, `system.wav`, `imported.<ext>`
+ */
+function locateAudioFilesInDir(dirPath: string): LocatedAudioFiles {
+  if (!existsSync(dirPath)) {
+    return { mic: null, system: null, systemIsImported: false }
+  }
+
+  let micPath: string | null = null
+  let sysPath: string | null = null
+  let systemIsImported = false
+
+  const metaHints = readMetaAudioFileNames(dirPath)
+  if (metaHints?.mic) {
+    const candidate = join(dirPath, basename(metaHints.mic))
+    if (existsSync(candidate)) micPath = candidate
+  }
+  if (metaHints?.system) {
+    const candidate = join(dirPath, basename(metaHints.system))
+    if (existsSync(candidate)) {
+      sysPath = candidate
+      systemIsImported = Boolean(metaHints.systemIsImported)
+    }
+  }
+
+  let entries: string[] = []
+  try {
+    entries = readdirSync(dirPath).sort()
+  } catch {
+    return { mic: micPath, system: sysPath, systemIsImported }
+  }
+
+  const otherAudioFiles: string[] = []
+  for (const name of entries) {
+    if (!isSupportedAudioFileName(name)) continue
+    const fullPath = join(dirPath, name)
+    const lower = name.toLowerCase()
+
+    if (!micPath && (lower === 'mic.wav' || /_mic\.[a-z0-9]+$/i.test(lower))) {
+      micPath = fullPath
+      continue
+    }
+    if (!sysPath && (lower === 'system.wav' || /_system\.[a-z0-9]+$/i.test(lower))) {
+      sysPath = fullPath
+      systemIsImported = false
+      continue
+    }
+    if (fullPath !== micPath && fullPath !== sysPath) {
+      otherAudioFiles.push(fullPath)
+    }
+  }
+
+  if (!sysPath && otherAudioFiles.length > 0) {
+    // Prefer legacy `imported.*` if present, otherwise pick the single imported audio file
+    const legacyImported = otherAudioFiles.find((p) => basename(p).toLowerCase().startsWith('imported.'))
+    sysPath = legacyImported ?? otherAudioFiles[0]
+    systemIsImported = true
+  }
+
+  return { mic: micPath, system: sysPath, systemIsImported }
+}
+
+function safeRenameSync(fromPath: string, toPath: string): boolean {
+  if (resolve(fromPath) === resolve(toPath)) {
+    return true
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      renameSync(fromPath, toPath)
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+        return false
       }
     }
-  } catch {
-    // Ignore read error
   }
-  return null
+  return false
+}
+
+function cleanupEmptyParentDirsWithin(childPath: string, stopAtRoot: string): void {
+  const rootResolved = resolve(stopAtRoot)
+  let current = dirname(resolve(childPath))
+
+  for (let depth = 0; depth < 3; depth++) {
+    const rel = relative(rootResolved, current)
+    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+      break
+    }
+    try {
+      const items = readdirSync(current)
+      if (items.length === 0) {
+        rmdirSync(current)
+        current = dirname(current)
+      } else {
+        break
+      }
+    } catch {
+      break
+    }
+  }
 }
 
 function rowToMeetingRecord(row: MeetingDbRow): MeetingRecord {
@@ -652,7 +786,8 @@ export class MeetingRepo {
     const now = new Date().toISOString()
     const startedAt = input.startedAt ?? now
     const status: MeetingStatus = input.status ?? 'recording'
-    const slugHint = input.slugHint || input.appId || input.appName || input.title
+    const cleanTitle = input.title.trim() || '未命名会议'
+    const slugHint = input.slugHint || cleanTitle || input.appName || input.appId
     const dirPath = createMeetingDir(dataRoot, startedAt, slugHint, id)
     const speakerAliases: SpeakerAliasMap = { ...(input.speakerAliases ?? {}) }
     const tags = Array.isArray(input.tags)
@@ -661,7 +796,7 @@ export class MeetingRepo {
 
     const row: MeetingDbRow = {
       id,
-      title: input.title.trim() || '未命名会议',
+      title: cleanTitle,
       app_id: input.appId.trim() || 'manual',
       app_name: input.appName.trim() || '手动录制',
       status,
@@ -806,6 +941,11 @@ export class MeetingRepo {
     const now = new Date().toISOString()
 
     const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title
+    let activeDirPath = existing.dir_path
+    if (patch.title !== undefined && title !== existing.title && existing.status !== 'recording') {
+      activeDirPath = this.syncMeetingStoragePaths(existing, title)
+    }
+
     const tags =
       patch.tags !== undefined
         ? patch.tags.map((t) => t.trim()).filter(Boolean)
@@ -818,7 +958,7 @@ export class MeetingRepo {
     let notesText = existing.notes_text
     if (patch.notesMarkdown !== undefined) {
       notesText = patch.notesMarkdown
-      atomicWriteFileSync(join(existing.dir_path, 'notes.md'), notesText)
+      atomicWriteFileSync(join(activeDirPath, 'notes.md'), notesText)
     }
 
     let summaryText = existing.summary_text
@@ -826,7 +966,7 @@ export class MeetingRepo {
     if (patch.summaryMarkdown !== undefined) {
       summaryText = patch.summaryMarkdown
       hasSummary = summaryText.trim().length > 0 ? 1 : 0
-      atomicWriteFileSync(join(existing.dir_path, 'summary.md'), summaryText)
+      atomicWriteFileSync(join(activeDirPath, 'summary.md'), summaryText)
     }
 
     let transcriptText = existing.transcript_text
@@ -838,16 +978,17 @@ export class MeetingRepo {
       segmentCount = segments.length
       hasTranscript = segments.length > 0 ? 1 : 0
       transcriptText = renderTranscriptPlainText(segments, speakerAliases)
-      this.writeTranscriptFiles(existing.dir_path, existing.id, segments, speakerAliases, now)
+      this.writeTranscriptFiles(activeDirPath, existing.id, segments, speakerAliases, now)
     } else if (patch.speakerAliases !== undefined && existing.has_transcript === 1) {
-      const segments = this.readTranscriptSegments(existing.dir_path)
+      const segments = this.readTranscriptSegments(activeDirPath)
       transcriptText = renderTranscriptPlainText(segments, speakerAliases)
-      this.writeTranscriptFiles(existing.dir_path, existing.id, segments, speakerAliases, now)
+      this.writeTranscriptFiles(activeDirPath, existing.id, segments, speakerAliases, now)
     }
 
     const updatedRow: MeetingDbRow = {
       ...existing,
       title,
+      dir_path: activeDirPath,
       tags_json: JSON.stringify(tags),
       speaker_aliases_json: JSON.stringify(speakerAliases),
       notes_text: notesText,
@@ -856,6 +997,37 @@ export class MeetingRepo {
       transcript_text: transcriptText,
       has_transcript: hasTranscript,
       segment_count: segmentCount,
+      updated_at: now
+    }
+
+    this.persistRowAndFts(updatedRow)
+    this.writeMetaFile(updatedRow)
+    return this.hydrateDetail(updatedRow)
+  }
+
+  /**
+   * Renames a meeting's title AND synchronizes its persisted audio filenames and date-organized folder.
+   */
+  renameMeetingWithFiles(meetingId: string, nextTitle: string): MeetingDetail {
+    const existing = this.getRow(meetingId)
+    if (!existing) {
+      throw new Error(`Meeting not found: ${meetingId}`)
+    }
+    const cleanTitle = nextTitle.trim()
+    if (!cleanTitle) {
+      return this.hydrateDetail(existing)
+    }
+
+    const activeDirPath =
+      existing.status !== 'recording'
+        ? this.syncMeetingStoragePaths(existing, cleanTitle)
+        : existing.dir_path
+
+    const now = new Date().toISOString()
+    const updatedRow: MeetingDbRow = {
+      ...existing,
+      title: cleanTitle,
+      dir_path: activeDirPath,
       updated_at: now
     }
 
@@ -1017,6 +1189,7 @@ export class MeetingRepo {
 
     if (existing.dir_path && existsSync(existing.dir_path)) {
       rmSync(existing.dir_path, { recursive: true, force: true })
+      cleanupEmptyParentDirsWithin(existing.dir_path, getMeetingsRoot(this.getDataRoot()))
     }
   }
 
@@ -1026,13 +1199,15 @@ export class MeetingRepo {
       throw new Error(`Meeting not found: ${meetingId}`)
     }
 
-    const candidates = [join(existing.dir_path, 'mic.wav'), join(existing.dir_path, 'system.wav')]
-    const imported = findImportedAudioInDir(existing.dir_path)
-    if (imported) {
-      candidates.push(imported)
-    }
+    const located = locateAudioFilesInDir(existing.dir_path)
+    const candidates = [
+      located.mic,
+      located.system,
+      join(existing.dir_path, 'mic.wav'),
+      join(existing.dir_path, 'system.wav')
+    ].filter((p): p is string => Boolean(p))
 
-    for (const filePath of candidates) {
+    for (const filePath of new Set(candidates)) {
       if (existsSync(filePath)) {
         try {
           unlinkSync(filePath)
@@ -1070,17 +1245,21 @@ export class MeetingRepo {
 
     const baseName = basename(sourcePath, ext)
     const now = new Date().toISOString()
+    const rawTopic = input.title?.trim() || baseName || '导入音频会议'
+    const formattedTitle = formatMeetingTitleWithDateTime(now, rawTopic)
+
     const meeting = this.createMeeting({
-      title: input.title?.trim() || baseName || '导入音频会议',
+      title: formattedTitle,
       appId: 'import',
       appName: input.appName?.trim() || '本地音频导入',
       status: 'recorded',
       startedAt: now,
       endedAt: now,
-      slugHint: baseName || 'import'
+      slugHint: rawTopic
     })
 
-    const targetPath = join(meeting.dirPath, `imported${ext}`)
+    const targetFileName = buildAudioFileName(meeting.title, 'imported', ext)
+    const targetPath = join(meeting.dirPath, targetFileName)
     copyFileSync(sourcePath, targetPath)
 
     const info = inspectAudioFile(targetPath, 'system')
@@ -1098,15 +1277,8 @@ export class MeetingRepo {
     if (!row || !existsSync(row.dir_path)) {
       return null
     }
-    if (track === 'mic') {
-      const micPath = join(row.dir_path, 'mic.wav')
-      return existsSync(micPath) ? micPath : null
-    }
-    const sysPath = join(row.dir_path, 'system.wav')
-    if (existsSync(sysPath)) {
-      return sysPath
-    }
-    return findImportedAudioInDir(row.dir_path)
+    const located = locateAudioFilesInDir(row.dir_path)
+    return track === 'mic' ? located.mic : located.system
   }
 
   getAudioPeaks(meetingId: string, track: AudioTrackType, buckets = 120): number[] {
@@ -1125,14 +1297,15 @@ export class MeetingRepo {
 
     const includeSummary = options.includeSummary !== false
     const includeNotes = options.includeNotes !== false
-    const includeTranscript = options.includeTranscript !== false
+    // Exported Markdown excludes raw transcript by default (only included if explicitly requested true)
+    const includeTranscript = options.includeTranscript === true
 
     const parts: string[] = []
     parts.push(`# ${detail.title}`)
     parts.push(
       [
         `- **来源应用 / Source**: ${detail.appName}`,
-        `- **开始时间 / Started At**: ${detail.startedAt}`,
+        `- **开始时间 / Started At**: ${formatDateTimePrefix(detail.startedAt)}`,
         `- **总时长 / Duration**: ${formatDurationReadable(detail.durationSec)}`,
         ...(detail.tags && detail.tags.length > 0
           ? [`- **标签 / Tags**: ${detail.tags.join(', ')}`]
@@ -1246,6 +1419,57 @@ export class MeetingRepo {
     return normalizeRow<MeetingDbRow>(raw)
   }
 
+  private syncMeetingStoragePaths(row: MeetingDbRow, nextTitle: string): string {
+    const currentDir = row.dir_path
+    if (!currentDir || !existsSync(currentDir)) {
+      return currentDir
+    }
+
+    const formattedTitle = formatMeetingTitleWithDateTime(row.started_at, nextTitle)
+    const safeBase = sanitizeFileNameBase(formattedTitle, 64)
+
+    // 1. Rename persisted audio source files inside current meeting folder to match `日期时间 + 主题`
+    const located = locateAudioFilesInDir(currentDir)
+    if (located.mic && existsSync(located.mic)) {
+      const targetMic = join(currentDir, buildAudioFileName(safeBase, 'mic', extname(located.mic) || '.wav'))
+      if (resolve(located.mic) !== resolve(targetMic)) {
+        safeRenameSync(located.mic, targetMic)
+      }
+    }
+    if (located.system && existsSync(located.system)) {
+      const ext = extname(located.system) || '.wav'
+      const kind = located.systemIsImported ? 'imported' : 'system'
+      const targetSys = join(currentDir, buildAudioFileName(safeBase, kind, ext))
+      if (resolve(located.system) !== resolve(targetSys)) {
+        safeRenameSync(located.system, targetSys)
+      }
+    }
+
+    // 2. Rename / organize meeting folder under `meetings/YYYY-MM-DD/YYYY-MM-DD HH-mm 主题`
+    const meetingsRoot = getMeetingsRoot(this.getDataRoot())
+    const relToRoot = relative(resolve(meetingsRoot), resolve(currentDir))
+    if (!relToRoot || relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
+      return currentDir
+    }
+
+    const desiredDir = buildMeetingDirPath(this.getDataRoot(), row.started_at, nextTitle, row.id)
+    const targetDir = resolveUniqueDirPath(desiredDir, currentDir)
+
+    if (resolve(currentDir) !== resolve(targetDir)) {
+      try {
+        mkdirSync(dirname(targetDir), { recursive: true })
+        if (safeRenameSync(currentDir, targetDir)) {
+          cleanupEmptyParentDirsWithin(currentDir, meetingsRoot)
+          return targetDir
+        }
+      } catch {
+        // Keep currentDir safely on transient OS/Explorer locks
+      }
+    }
+
+    return currentDir
+  }
+
   private persistRowAndFts(row: MeetingDbRow): void {
     this.db.transaction(() => {
       this.db.connection
@@ -1255,6 +1479,7 @@ export class MeetingRepo {
              status = ?,
              ended_at = ?,
              duration_sec = ?,
+             dir_path = ?,
              has_mic_audio = ?,
              has_system_audio = ?,
              has_transcript = ?,
@@ -1275,6 +1500,7 @@ export class MeetingRepo {
           row.status,
           row.ended_at,
           row.duration_sec,
+          row.dir_path,
           row.has_mic_audio,
           row.has_system_audio,
           row.has_transcript,
@@ -1303,6 +1529,15 @@ export class MeetingRepo {
   }
 
   private writeMetaFile(row: MeetingDbRow): void {
+    const located = locateAudioFilesInDir(row.dir_path)
+    const audioFileNames =
+      located.mic || located.system
+        ? {
+            mic: located.mic ? basename(located.mic) : undefined,
+            system: located.system ? basename(located.system) : undefined,
+            systemIsImported: located.system ? located.systemIsImported : undefined
+          }
+        : undefined
     const meta: StoredMetaFile = {
       version: 1,
       id: row.id,
@@ -1322,6 +1557,7 @@ export class MeetingRepo {
       errorMessage: row.error_message ?? undefined,
       tags: parseJsonSafe<string[]>(row.tags_json, []),
       speakerAliases: parseJsonSafe<SpeakerAliasMap>(row.speaker_aliases_json, {}),
+      audioFileNames,
       createdAt: row.created_at,
       updatedAt: row.updated_at
     }
@@ -1401,18 +1637,9 @@ export class MeetingRepo {
     if (!existsSync(dirPath)) {
       return { mic: null, system: null }
     }
-    const micPath = join(dirPath, 'mic.wav')
-    const mic = inspectAudioFile(micPath, 'mic')
-
-    const sysPath = join(dirPath, 'system.wav')
-    let system = inspectAudioFile(sysPath, 'system')
-    if (!system) {
-      const imported = findImportedAudioInDir(dirPath)
-      if (imported) {
-        system = inspectAudioFile(imported, 'system')
-      }
-    }
-
+    const located = locateAudioFilesInDir(dirPath)
+    const mic = located.mic ? inspectAudioFile(located.mic, 'mic') : null
+    const system = located.system ? inspectAudioFile(located.system, 'system') : null
     return { mic, system }
   }
 

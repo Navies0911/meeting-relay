@@ -1,8 +1,13 @@
 export {
   atomicWriteFileSync,
+  buildAudioFileName,
   buildMeetingDirPath,
   createMeetingDir,
   ensureBaseDirectories,
+  formatDateFolderName,
+  formatDateTimeFilePrefix,
+  formatDateTimePrefix,
+  formatMeetingTitleWithDateTime,
   getConfigPath,
   getDatabasePath,
   getLogsRoot,
@@ -11,7 +16,10 @@ export {
   getSecretsPath,
   resolveDefaultStorageRoot,
   resolveStorageRoot,
+  resolveUniqueDirPath,
+  sanitizeFileNameBase,
   slugifyForPath,
+  stripLeadingDateTimePrefix,
   type AtomicWriteOptions,
   type StorageRootResolveOptions
 } from './paths'

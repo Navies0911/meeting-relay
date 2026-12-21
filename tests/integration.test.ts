@@ -343,6 +343,94 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
           return
         }
 
+        // 4. OpenAI-compatible GET /v1/models
+        if (url === '/v1/models' && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              data: [
+                { id: 'gpt-4.1' },
+                { id: 'gpt-4o-mini' },
+                { id: 'whisper-1' },
+                { id: 'gpt-4o-transcribe' }
+              ]
+            })
+          )
+          return
+        }
+
+        // 5. Google Gemini GET /v1beta/models
+        if (url.startsWith('/v1beta/models') && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-transcribe-1',
+                  displayName: 'Gemini Transcribe 1',
+                  supportedGenerationMethods: ['generateContent']
+                },
+                {
+                  name: 'models/gemini-3.8-flash',
+                  displayName: 'Gemini 3.8 Flash',
+                  supportedGenerationMethods: ['generateContent']
+                },
+                {
+                  name: 'models/gemini-2.5-pro',
+                  displayName: 'Gemini 2.5 Pro',
+                  supportedGenerationMethods: ['generateContent']
+                }
+              ]
+            })
+          )
+          return
+        }
+
+        // 6. Google Gemini Interactions API: POST /v1beta/interactions (gemini-transcribe-1)
+        if (url === '/v1beta/interactions' && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              model: 'models/gemini-transcribe-1',
+              output_text: 'Speaker 1: 我们今天确认 OceanBase 私有化报价。\nSpeaker 2: 好的，周五前发出正式方案。',
+              outputs: [
+                {
+                  annotations: [
+                    { start_offset_sec: 0.1, end_offset_sec: 0.9, speaker_tag: 1, text: '我们今天确认' },
+                    { start_offset_sec: 0.9, end_offset_sec: 1.6, speaker_tag: 1, text: 'OceanBase私有化报价。' },
+                    { start_offset_sec: 2.0, end_offset_sec: 2.9, speaker_tag: 2, text: '好的，周五前发出正式方案。' }
+                  ]
+                }
+              ]
+            })
+          )
+          return
+        }
+
+        // 7. Google Gemini generateContent / streamGenerateContent
+        if (url.startsWith('/v1beta/models/') && req.method === 'POST') {
+          if (url.includes(':streamGenerateContent')) {
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache'
+            })
+            res.write(
+              `data: ${JSON.stringify({
+                candidates: [{ content: { parts: [{ text: '## 一、会议摘要\n双方对齐 OceanBase 私有化报价 [00:00]。' }] } }]
+              })}\n\n`
+            )
+            res.end()
+            return
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'OceanBase私有化报价对齐' }] } }]
+            })
+          )
+          return
+        }
+
         res.writeHead(404, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: { message: `Unhandled route: ${url}` } }))
       } catch (err) {
@@ -798,5 +886,91 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
       meetingsRoot
     )
     expect([403, 404]).toContain(normalizedBlocked.status)
+  })
+
+  it('runs end-to-end Google Gemini (gemini-transcribe-1 + Gemini AI + model fetch + auto-rename + no-transcript Markdown export)', async () => {
+    const ws = createWorkspace('meeting-relay-gemini-')
+    ws.secretStore.set('asrApiKey', 'AIza-asr-secret')
+    ws.secretStore.set('aiApiKey', 'AIza-ai-secret')
+    ws.configStore.update({
+      asr: {
+        provider: 'google-gemini',
+        protocol: 'gemini',
+        baseUrl: `${baseUrl}/v1beta`,
+        model: 'gemini-transcribe-1',
+        language: 'zh',
+        enableDiarization: true,
+        requestVerboseJson: true,
+        autoTranscribe: false
+      },
+      ai: {
+        presetId: 'gemini',
+        provider: 'gemini',
+        baseUrl: `${baseUrl}/v1beta`,
+        model: 'gemini-3.8-flash',
+        autoSummarize: true,
+        autoRenameTitle: true
+      }
+    })
+
+    const pipeline = new PipelineManager({
+      configStore: ws.configStore,
+      secretStore: ws.secretStore,
+      meetingRepo: ws.meetingRepo,
+      corpusService: ws.corpusService,
+      templateService: ws.templateService,
+      db: ws.db
+    })
+
+    // 1. Model discovery over HTTP for both Gemini ASR & Gemini AI
+    const asrModels = await pipeline.listAsrModels()
+    expect(asrModels.ok).toBe(true)
+    expect(asrModels.models[0]?.id).toBe('gemini-transcribe-1')
+
+    const aiModels = await pipeline.listAiModels()
+    expect(aiModels.ok).toBe(true)
+    expect(aiModels.models.map((m) => m.id)).toContain('gemini-3.8-flash')
+    expect(aiModels.models.map((m) => m.id)).not.toContain('gemini-transcribe-1')
+
+    // 2. Import audio & run Gemini Transcribe -> Gemini Summarize -> Auto-rename
+    const srcWav = join(ws.dataRoot, 'client-call.wav')
+    writeFileSync(srcWav, makeSpeechToneWav(3.5, 0.25))
+    const imported = ws.meetingRepo.importAudio({ filePath: srcWav })
+    expect(imported.dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/\d{4}-\d{2}-\d{2}\//)
+
+    const completed = await pipeline.transcribe({ meetingId: imported.id })
+    expect(completed.status).toBe('completed')
+    expect(completed.segments).toHaveLength(2)
+    expect(completed.segments[0].speaker).toBe('说话人 1')
+    expect(completed.segments[1].speaker).toBe('说话人 2')
+
+    // Auto-updated title with YYYY-MM-DD HH:mm + topic, and renamed audio file & folder under date dir
+    expect(completed.title).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} OceanBase私有化报价对齐$/)
+    expect(completed.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/\d{4}-\d{2}-\d{2}\/\d{4}-\d{2}-\d{2} \d{2}-\d{2} OceanBase私有化报价对齐$/
+    )
+    const renamedAudio = ws.meetingRepo.getAudioFilePath(imported.id, 'system')
+    expect(renamedAudio).toBeTruthy()
+    expect(renamedAudio!.replace(/\\/g, '/')).toMatch(/OceanBase私有化报价对齐\.wav$/)
+
+    // Audio playback URL works cleanly after rename
+    const meetingsRoot = getMeetingsRoot(ws.dataRoot)
+    const audioUrl = buildMeetingAudioUrl(meetingsRoot, renamedAudio!)
+    expect(audioUrl).toBeTruthy()
+    const rangeRes = await handleMeetingAudioRequest(
+      new Request(audioUrl!, { headers: { Range: 'bytes=0-255' } }),
+      meetingsRoot
+    )
+    expect(rangeRes.status).toBe(206)
+
+    // Markdown export contains AI summary and NEVER includes raw transcript content
+    const exportPath = join(ws.dataRoot, 'summary-only.md')
+    const expRes = ws.meetingRepo.exportMarkdown({ meetingId: imported.id, outputPath: exportPath })
+    expect(expRes.ok).toBe(true)
+    const exportedMd = readFileSync(exportPath, 'utf8')
+    expect(exportedMd).toContain(`# ${completed.title}`)
+    expect(exportedMd).toContain('双方对齐 OceanBase 私有化报价')
+    expect(exportedMd).not.toContain('对话转写记录')
+    expect(exportedMd).not.toContain('周五前发出正式方案')
   })
 })

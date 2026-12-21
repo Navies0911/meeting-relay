@@ -30,9 +30,19 @@ export {
 export {
   AsrClient,
   isAbortError,
+  isGeminiTranscribeModel,
   isLocalEndpointUrl,
+  mapLanguageToBcp47,
+  normalizeGeminiModelId,
+  parseAsrModelListResponse,
   resolveAsrEndpoint,
+  resolveGeminiApiBase,
+  resolveGeminiGenerateContentEndpoint,
+  resolveGeminiInteractionsEndpoint,
+  resolveGeminiModelsEndpoint,
+  resolveOpenAiModelsEndpoint,
   type AsrClientOptions,
+  type AsrModelListClientOptions,
   type AsrRequestConfig,
   type AsrTestClientOptions,
   type FetchLike
@@ -40,18 +50,24 @@ export {
 
 export {
   AiClient,
+  parseAiModelListResponse,
   resolveAnthropicMessagesEndpoint,
+  resolveAnthropicModelsEndpoint,
+  resolveGeminiChatEndpoint,
   resolveOpenAiChatEndpoint,
   type AiChatRequest,
   type AiClientOptions,
+  type AiModelListClientOptions,
   type AiStreamCallbacks,
   type AiTestClientOptions
 } from './ai-client'
 
 export {
+  extractFallbackTopicFromSummary,
   formatTranscriptForLlm,
   PipelineManager,
   renderSummaryUserPrompt,
+  sanitizeGeneratedTopic,
   splitTranscriptForMapReduce,
   type PipelineManagerDeps
 } from './pipeline-manager'

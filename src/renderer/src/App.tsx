@@ -418,7 +418,7 @@ export default function App() {
   }, [])
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F8F9FB] text-[#111827] dark:bg-[#0F1117] dark:text-[#F3F4F6]">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F5F7FB] text-[#0F172A] dark:bg-[#0B0E15] dark:text-[#F1F5F9]">
       {/* Left Compact Navigation Rail */}
       <Sidebar
         activeView={activeView}

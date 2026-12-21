@@ -162,7 +162,7 @@ export function SummaryView({
   return (
     <div className="flex flex-col gap-3">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#ECEEF2] bg-[#F8F9FB]/80 px-3.5 py-2.5 dark:border-[#252A36] dark:bg-[#141720]">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#E6EAF2] bg-white/90 px-3.5 py-2.5 shadow-2xs dark:border-white/[0.07] dark:bg-[#121622]">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <label
             htmlFor="summary-template-select"
@@ -204,7 +204,7 @@ export function SummaryView({
             type="button"
             disabled={isSummarizing || !meeting.hasTranscript}
             onClick={() => onSummarize(selectedTemplateId)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#4F46E5] px-3 py-1.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-[#4338CA] disabled:opacity-50 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+            className="mr-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-50"
           >
             {isSummarizing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -230,7 +230,8 @@ export function SummaryView({
 
       {/* Markdown Card or Empty State */}
       {hasContent ? (
-        <article className="rounded-2xl border border-[#ECEEF2] bg-white p-6 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
+        <article className="mr-card relative overflow-hidden rounded-2xl p-6 sm:p-7">
+          <div className="pointer-events-none absolute top-0 right-0 left-0 h-[3px] bg-gradient-to-r from-[#4F46E5] via-[#7C3AED] to-[#06B6D4] opacity-75" />
           <div className="mr-markdown">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
               {displayMarkdown}

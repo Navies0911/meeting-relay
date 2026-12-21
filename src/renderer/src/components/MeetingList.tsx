@@ -171,9 +171,9 @@ export function MeetingList({
   }
 
   return (
-    <section className="flex h-full w-[304px] shrink-0 flex-col border-r border-[#ECEEF2] bg-[#F8F9FB]/70 dark:border-[#252A36] dark:bg-[#11141C]">
+    <section className="flex h-full w-[312px] shrink-0 flex-col border-r border-[#E6EAF2] bg-[#F5F7FB]/80 dark:border-white/[0.07] dark:bg-[#0E121B]">
       {/* Search + Compact Action Bar */}
-      <div className="flex flex-col gap-2.5 border-b border-[#ECEEF2] bg-white/80 p-3.5 dark:border-[#252A36] dark:bg-[#141720]">
+      <div className="flex flex-col gap-2.5 border-b border-[#E6EAF2] bg-white/90 p-3.5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#9CA3AF]" />
           <input
@@ -205,10 +205,10 @@ export function MeetingList({
             type="button"
             disabled={recordingBusy}
             onClick={onToggleRecording}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-all disabled:opacity-60 ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition-all active:scale-[0.98] disabled:opacity-60 ${
               isRecording
-                ? 'bg-rose-600 text-white hover:bg-rose-700'
-                : 'bg-[#4F46E5] text-white hover:bg-[#4338CA] dark:bg-[#6366F1] dark:hover:bg-[#818CF8]'
+                ? 'bg-gradient-to-b from-rose-500 to-rose-600 text-white hover:from-rose-600 hover:to-rose-700'
+                : 'mr-btn-primary text-white'
             }`}
           >
             {isRecording ? (
@@ -342,8 +342,11 @@ export function MeetingList({
           <div className="flex flex-col gap-4">
             {groupedMeetings.map((group) => (
               <div key={group.key}>
-                <div className="mb-1.5 px-2 text-[11px] font-semibold tracking-wide text-[#6B7280] uppercase dark:text-[#6B7280]">
-                  {group.label}
+                <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold tracking-wide text-[#64748B] uppercase dark:text-[#64748B]">
+                  <span>{group.label}</span>
+                  <span className="rounded-full bg-slate-200/70 px-1.5 py-0.25 font-mono text-[10px] font-medium text-[#64748B] tabular-nums dark:bg-white/[0.06] dark:text-slate-400">
+                    {group.items.length}
+                  </span>
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {group.items.map((meeting) => {
@@ -361,15 +364,15 @@ export function MeetingList({
                         onClick={() => onSelectMeeting(meeting.id)}
                         className={`group relative w-full rounded-xl border p-3 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none ${
                           isSelected
-                            ? 'border-indigo-200/90 bg-white shadow-xs ring-1 ring-indigo-500/15 dark:border-indigo-500/35 dark:bg-[#181C27]'
-                            : 'border-transparent bg-transparent hover:border-[#ECEEF2] hover:bg-white/90 dark:hover:border-[#252A36] dark:hover:bg-[#161922]'
+                            ? 'border-indigo-200/90 bg-white shadow-sm shadow-indigo-950/[0.05] ring-1 ring-indigo-500/15 dark:border-indigo-500/35 dark:bg-[#171C2B]'
+                            : 'border-transparent bg-transparent hover:border-[#E2E6F0] hover:bg-white/95 dark:hover:border-white/[0.08] dark:hover:bg-[#141926]'
                         }`}
                       >
                         {isSelected && (
                           <span className="absolute top-3 bottom-3 left-0 w-[3px] rounded-r-full bg-[#4F46E5] dark:bg-[#6366F1]" />
                         )}
                         <div className="flex items-start justify-between gap-2">
-                          <div className="line-clamp-1 text-[13px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                          <div className="line-clamp-2 text-[13px] leading-snug font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
                             {meeting.title}
                           </div>
                           <span

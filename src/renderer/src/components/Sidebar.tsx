@@ -145,10 +145,10 @@ export function Sidebar({
         : t(locale, 'settings.themeSystem')
 
   return (
-    <aside className="flex h-full w-[212px] shrink-0 flex-col border-r border-[#ECEEF2] bg-white px-3 py-4 select-none dark:border-[#252A36] dark:bg-[#13161E]">
+    <aside className="flex h-full w-[216px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-4 select-none dark:border-white/[0.07] dark:bg-[#10141F]">
       {/* Brand mark */}
       <div className="mb-5 flex items-center gap-2.5 px-2">
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#4F46E5] to-[#6366F1] text-white shadow-sm shadow-indigo-500/20">
+        <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#5B54F0] via-[#4F46E5] to-[#7C3AED] text-white shadow-md shadow-indigo-500/25 ring-1 ring-white/20">
           <svg
             viewBox="0 0 24 24"
             fill="none"
@@ -167,13 +167,15 @@ export function Sidebar({
           </svg>
         </div>
         <div className="min-w-0">
-          <div className="truncate text-[14px] leading-tight font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]">
+          <div className="truncate text-[14px] leading-tight font-semibold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
             {t(locale, 'app.name')}
           </div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-            <span>v{appInfo?.version ?? '0.1.0'}</span>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+            <span className="font-mono">v{appInfo?.version ?? '0.2.0'}</span>
             <span className="text-slate-300 dark:text-slate-700">·</span>
-            <span className="truncate">Local</span>
+            <span className="rounded bg-emerald-500/10 px-1 py-0.25 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+              Local
+            </span>
           </div>
         </div>
       </div>
@@ -221,10 +223,10 @@ export function Sidebar({
           data-testid="btn-toggle-recording"
           disabled={recordingBusy}
           onClick={onToggleRecording}
-          className={`flex w-full items-center justify-center gap-2 rounded-xl px-3.5 py-2.5 text-[13px] font-semibold shadow-sm transition-all duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:opacity-60 ${
+          className={`flex w-full items-center justify-center gap-2 rounded-xl px-3.5 py-2.5 text-[13px] font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:opacity-60 ${
             recordingState.isRecording
-              ? 'bg-rose-600 text-white shadow-rose-500/20 hover:bg-rose-700 dark:bg-rose-600 dark:hover:bg-rose-500'
-              : 'bg-[#4F46E5] text-white shadow-indigo-500/20 hover:bg-[#4338CA] dark:bg-[#6366F1] dark:hover:bg-[#818CF8]'
+              ? 'bg-gradient-to-b from-rose-500 to-rose-600 text-white shadow-sm shadow-rose-500/25 hover:from-rose-600 hover:to-rose-700'
+              : 'mr-btn-primary text-white'
           }`}
         >
           {recordingState.isRecording ? (
@@ -246,7 +248,7 @@ export function Sidebar({
         {/* Live Detector Status Pill */}
         <div
           title={detectorDisplay.title || detectorDisplay.text}
-          className="flex items-center gap-2 rounded-xl border border-[#ECEEF2] bg-[#F8F9FB] px-2.5 py-2 dark:border-[#252A36] dark:bg-[#161922]"
+          className="flex items-center gap-2 rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] px-2.5 py-2 dark:border-white/[0.07] dark:bg-[#151A28]"
         >
           <span className="relative flex h-2 w-2 shrink-0">
             {detectorDisplay.pulse && (

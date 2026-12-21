@@ -47,12 +47,14 @@ import type {
   AppInfo,
   AppRuleAction,
   AsrConfig,
+  AsrProtocolType,
   AudioConfig,
   AudioDeviceList,
   ConnectionTestResult,
   DeepPartial,
   DetectionConfig,
   LocaleCode,
+  ModelOption,
   RecordingMode,
   SecretStatus,
   StorageStats,
@@ -64,6 +66,7 @@ import { formatBytes, getErrorMessage } from '../lib/format'
 import { ui } from '../lib/uiText'
 import { AppBadge } from '../components/AppBadge'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { ModelPicker } from '../components/ModelPicker'
 import { TemplateEditorModal } from '../components/TemplateEditorModal'
 import { useToast } from '../components/Toast'
 
@@ -204,6 +207,10 @@ export function SettingsPage({
   const [savingAsrKey, setSavingAsrKey] = useState(false)
   const [testingAsr, setTestingAsr] = useState(false)
   const [asrTestResult, setAsrTestResult] = useState<ConnectionTestResult | null>(null)
+  const [fetchedAsrModels, setFetchedAsrModels] = useState<ModelOption[]>([])
+  const [fetchingAsrModels, setFetchingAsrModels] = useState(false)
+  const [asrModelsError, setAsrModelsError] = useState<string | null>(null)
+  const [asrDropdownNonce, setAsrDropdownNonce] = useState(0)
 
   // AI local form inputs
   const [aiBaseUrl, setAiBaseUrl] = useState(config.ai.baseUrl)
@@ -213,6 +220,12 @@ export function SettingsPage({
   const [savingAiKey, setSavingAiKey] = useState(false)
   const [testingAi, setTestingAi] = useState(false)
   const [aiTestResult, setAiTestResult] = useState<ConnectionTestResult | null>(null)
+  const [fetchedAiModels, setFetchedAiModels] = useState<ModelOption[]>([])
+  const [fetchingAiModels, setFetchingAiModels] = useState(false)
+  const [aiModelsError, setAiModelsError] = useState<string | null>(null)
+  const [aiDropdownNonce, setAiDropdownNonce] = useState(0)
+  const lastAutoFetchAiKeyRef = useRef<string>('')
+  const lastAutoFetchAsrKeyRef = useRef<string>('')
 
   // Templates modal state
   const [templateModalOpen, setTemplateModalOpen] = useState(false)
@@ -264,6 +277,88 @@ export function SettingsPage({
 
   const rightScrollRef = useRef<HTMLDivElement | null>(null)
 
+  const handleFetchAsrModels = useCallback(
+    async (opts?: {
+      protocol?: AsrProtocolType
+      baseUrl?: string
+      apiKey?: string
+      silent?: boolean
+    }) => {
+      if (!window.meetingRelay?.pipeline?.listAsrModels) return
+      const targetBaseUrl = (opts?.baseUrl ?? asrBaseUrl).trim()
+      if (!targetBaseUrl) return
+      setFetchingAsrModels(true)
+      setAsrModelsError(null)
+      try {
+        const res = await window.meetingRelay.pipeline.listAsrModels({
+          protocol: opts?.protocol ?? config.asr.protocol,
+          baseUrl: targetBaseUrl,
+          apiKey: opts?.apiKey !== undefined ? opts.apiKey : asrKeyInput.trim() || undefined
+        })
+        if (res.ok) {
+          setFetchedAsrModels(res.models)
+          if (!opts?.silent) {
+            setAsrDropdownNonce((n) => n + 1)
+            toast.success(ui(locale, 'settings.modelsLoaded', { count: res.models.length }))
+          }
+        } else {
+          setFetchedAsrModels([])
+          const msg = res.message || 'Failed to fetch models'
+          setAsrModelsError(msg)
+          if (!opts?.silent) toast.error(msg)
+        }
+      } catch (err) {
+        const msg = getErrorMessage(err)
+        setAsrModelsError(msg)
+        if (!opts?.silent) toast.error(msg)
+      } finally {
+        setFetchingAsrModels(false)
+      }
+    },
+    [asrBaseUrl, asrKeyInput, config.asr.protocol, locale, toast]
+  )
+
+  const handleFetchAiModels = useCallback(
+    async (opts?: {
+      provider?: AiProviderType
+      baseUrl?: string
+      apiKey?: string
+      silent?: boolean
+    }) => {
+      if (!window.meetingRelay?.pipeline?.listAiModels) return
+      const targetBaseUrl = (opts?.baseUrl ?? aiBaseUrl).trim()
+      if (!targetBaseUrl) return
+      setFetchingAiModels(true)
+      setAiModelsError(null)
+      try {
+        const res = await window.meetingRelay.pipeline.listAiModels({
+          provider: opts?.provider ?? config.ai.provider,
+          baseUrl: targetBaseUrl,
+          apiKey: opts?.apiKey !== undefined ? opts.apiKey : aiKeyInput.trim() || undefined
+        })
+        if (res.ok) {
+          setFetchedAiModels(res.models)
+          if (!opts?.silent) {
+            setAiDropdownNonce((n) => n + 1)
+            toast.success(ui(locale, 'settings.modelsLoaded', { count: res.models.length }))
+          }
+        } else {
+          setFetchedAiModels([])
+          const msg = res.message || 'Failed to fetch models'
+          setAiModelsError(msg)
+          if (!opts?.silent) toast.error(msg)
+        }
+      } catch (err) {
+        const msg = getErrorMessage(err)
+        setAiModelsError(msg)
+        if (!opts?.silent) toast.error(msg)
+      } finally {
+        setFetchingAiModels(false)
+      }
+    },
+    [aiBaseUrl, aiKeyInput, config.ai.provider, locale, toast]
+  )
+
   useEffect(() => {
     rightScrollRef.current?.scrollTo({ top: 0 })
     if (activeTab === 'audio') {
@@ -271,6 +366,53 @@ export function SettingsPage({
       void loadStorageStats()
     }
   }, [activeTab, loadDevices, loadStorageStats])
+
+  // Auto-fetch available models when opening AI/ASR tab with configured Base URL + API Key (once per endpoint)
+  useEffect(() => {
+    if (activeTab === 'ai') {
+      const trimmedUrl = config.ai.baseUrl.trim()
+      const canAutoFetch =
+        Boolean(trimmedUrl) &&
+        !trimmedUrl.includes('example.com') &&
+        (Boolean(secretStatus?.hasAiApiKey) || config.ai.presetId === 'ollama')
+      const sig = `${config.ai.provider}|${trimmedUrl}|${secretStatus?.hasAiApiKey ? '1' : '0'}`
+      if (canAutoFetch && lastAutoFetchAiKeyRef.current !== sig) {
+        lastAutoFetchAiKeyRef.current = sig
+        void handleFetchAiModels({
+          provider: config.ai.provider,
+          baseUrl: trimmedUrl,
+          silent: true
+        })
+      }
+    } else if (activeTab === 'asr') {
+      const trimmedUrl = config.asr.baseUrl.trim()
+      const canAutoFetch =
+        Boolean(trimmedUrl) &&
+        !trimmedUrl.includes('example.com') &&
+        (Boolean(secretStatus?.hasAsrApiKey) || config.asr.provider === 'local-whisper')
+      const sig = `${config.asr.protocol}|${trimmedUrl}|${secretStatus?.hasAsrApiKey ? '1' : '0'}`
+      if (canAutoFetch && lastAutoFetchAsrKeyRef.current !== sig) {
+        lastAutoFetchAsrKeyRef.current = sig
+        void handleFetchAsrModels({
+          protocol: config.asr.protocol,
+          baseUrl: trimmedUrl,
+          silent: true
+        })
+      }
+    }
+  }, [
+    activeTab,
+    config.ai.provider,
+    config.ai.baseUrl,
+    config.ai.presetId,
+    config.asr.protocol,
+    config.asr.baseUrl,
+    config.asr.provider,
+    secretStatus?.hasAiApiKey,
+    secretStatus?.hasAsrApiKey,
+    handleFetchAiModels,
+    handleFetchAsrModels
+  ])
 
   const savePatch = async (patch: DeepPartial<AppConfig>, silent = false) => {
     try {
@@ -362,9 +504,19 @@ export function SettingsPage({
     try {
       const status = await window.meetingRelay.secrets.set(key, raw)
       onSecretStatusChange(status)
-      if (key === 'asrApiKey') setAsrKeyInput('')
-      else setAiKeyInput('')
-      toast.success(ui(locale, 'settings.keySavedToast'))
+      if (key === 'asrApiKey') {
+        setAsrKeyInput('')
+        toast.success(ui(locale, 'settings.keySavedToast'))
+        if (asrBaseUrl.trim()) {
+          void handleFetchAsrModels({ apiKey: raw, silent: true })
+        }
+      } else {
+        setAiKeyInput('')
+        toast.success(ui(locale, 'settings.keySavedToast'))
+        if (aiBaseUrl.trim()) {
+          void handleFetchAiModels({ apiKey: raw, silent: true })
+        }
+      }
     } catch (err) {
       toast.error(getErrorMessage(err))
     } finally {
@@ -398,6 +550,7 @@ export function SettingsPage({
         await patchAsr({ baseUrl: asrBaseUrl.trim(), model: asrModel.trim() }, true)
       }
       const res = await window.meetingRelay.pipeline.testAsr({
+        protocol: config.asr.protocol,
         baseUrl: asrBaseUrl.trim(),
         model: asrModel.trim(),
         apiKey: asrKeyInput.trim() || undefined
@@ -540,9 +693,9 @@ export function SettingsPage({
   ]
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[#F8F9FB] dark:bg-[#0F1117]">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[#F5F7FB] dark:bg-[#0B0E15]">
       {/* Left Settings Sub-Navigation */}
-      <aside className="flex w-[220px] shrink-0 flex-col border-r border-[#ECEEF2] bg-white px-3 py-5 dark:border-[#252A36] dark:bg-[#141720]">
+      <aside className="flex w-[224px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-5 dark:border-white/[0.07] dark:bg-[#10141F]">
         <h1 className="mb-4 px-2.5 text-[15px] font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]">
           {ui(locale, 'settings.title')}
         </h1>
@@ -1084,6 +1237,11 @@ export function SettingsPage({
                   </button>
                 </div>
 
+                <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-[#E6EAF2] bg-[#F8F9FC] px-3 py-2 text-[11.5px] text-[#4B5563] dark:border-white/[0.07] dark:bg-[#0B0E15] dark:text-slate-400">
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                  <span>{ui(locale, 'settings.storageLayoutHint')}</span>
+                </div>
+
                 {config.storageRoot &&
                   appInfo?.dataRoot &&
                   config.storageRoot !== appInfo.dataRoot && (
@@ -1214,7 +1372,7 @@ export function SettingsPage({
                 </h2>
               </div>
 
-              <div className="rounded-2xl border border-[#ECEEF2] bg-white p-5 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
+              <div className="mr-card rounded-2xl p-5">
                 {/* Provider Preset Pills */}
                 <div className="text-xs font-semibold text-[#374151] dark:text-slate-300">
                   {ui(locale, 'settings.providerPreset')}
@@ -1230,32 +1388,80 @@ export function SettingsPage({
                           setAsrBaseUrl(preset.baseUrl)
                           setAsrModel(preset.defaultModel)
                           setAsrTestResult(null)
+                          setFetchedAsrModels([])
+                          setAsrModelsError(null)
                           void patchAsr({
                             provider: preset.id,
+                            protocol: preset.protocol,
                             baseUrl: preset.baseUrl,
                             model: preset.defaultModel,
-                            requestVerboseJson: preset.supportsVerboseJson
+                            requestVerboseJson: preset.supportsVerboseJson,
+                            enableDiarization: preset.supportsDiarization ?? config.asr.enableDiarization
                           })
                         }}
-                        className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition-all ${
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all ${
                           active
-                            ? 'border-[#4F46E5] bg-indigo-50 text-[#4338CA] dark:border-[#6366F1] dark:bg-indigo-500/15 dark:text-indigo-300'
-                            : 'border-[#E5E7EB] bg-[#F8F9FB] text-[#4B5563] hover:bg-white dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#9CA3AF] dark:hover:bg-[#1C202B]'
+                            ? 'border-[#4F46E5] bg-indigo-50 text-[#4338CA] shadow-2xs dark:border-[#6366F1] dark:bg-indigo-500/18 dark:text-indigo-200'
+                            : 'border-[#E2E5EC] bg-[#F8F9FC] text-[#4B5563] hover:border-slate-300 hover:bg-white dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#9CA3AF] dark:hover:bg-[#191E2D]'
                         }`}
                       >
-                        {locale === 'zh-CN' ? preset.nameZh : preset.nameEn}
+                        <span>{locale === 'zh-CN' ? preset.nameZh : preset.nameEn}</span>
+                        {preset.recommended && (
+                          <span className="rounded-md bg-indigo-600/12 px-1.5 py-0.25 text-[10px] font-semibold text-[#4F46E5] dark:bg-indigo-400/20 dark:text-indigo-300">
+                            {ui(locale, 'settings.recommendedBadge')}
+                          </span>
+                        )}
                       </button>
                     )
                   })}
                 </div>
                 {activeAsrPreset && (
-                  <p className="mt-2.5 rounded-xl bg-[#F8F9FB] px-3 py-2 text-xs text-[#6B7280] dark:bg-[#0F1117] dark:text-[#9CA3AF]">
+                  <p className="mt-2.5 rounded-xl border border-[#EBEEF5] bg-[#F8F9FC] px-3 py-2 text-xs leading-relaxed text-[#64748B] dark:border-white/[0.06] dark:bg-[#0B0E15] dark:text-[#94A3B8]">
                     {locale === 'zh-CN' ? activeAsrPreset.notesZh : activeAsrPreset.notesEn}
                   </p>
                 )}
 
-                {/* Endpoint, API Key, Model */}
+                {/* Protocol, Endpoint, API Key, Model */}
                 <div className="mt-5 grid grid-cols-1 gap-4">
+                  {/* ASR Protocol selector */}
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                      {ui(locale, 'settings.asrProtocol')}
+                    </label>
+                    <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
+                      {(
+                        [
+                          {
+                            id: 'gemini' as AsrProtocolType,
+                            label: ui(locale, 'settings.protocolGemini')
+                          },
+                          {
+                            id: 'openai' as AsrProtocolType,
+                            label: ui(locale, 'settings.protocolOpenai')
+                          }
+                        ] as const
+                      ).map((proto) => (
+                        <button
+                          key={proto.id}
+                          type="button"
+                          data-testid={`asr-protocol-${proto.id}`}
+                          onClick={() => {
+                            setFetchedAsrModels([])
+                            setAsrModelsError(null)
+                            void patchAsr({ protocol: proto.id }, true)
+                          }}
+                          className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
+                            config.asr.protocol === proto.id
+                              ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
+                              : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
+                          }`}
+                        >
+                          {proto.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
                       {ui(locale, 'settings.baseUrl')}
@@ -1269,7 +1475,7 @@ export function SettingsPage({
                           void patchAsr({ baseUrl: asrBaseUrl.trim() }, true)
                         }
                       }}
-                      className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                     />
                   </div>
 
@@ -1303,7 +1509,7 @@ export function SettingsPage({
                               ? ui(locale, 'settings.apiKeyOptional')
                               : ui(locale, 'settings.apiKeyPlaceholder')
                           }
-                          className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] py-2 pr-9 pl-3 font-mono text-xs text-[#111827] placeholder-[#9CA3AF] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                          className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] py-2 pr-9 pl-3 font-mono text-xs text-[#111827] placeholder-[#9CA3AF] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                         />
                         <button
                           type="button"
@@ -1317,7 +1523,7 @@ export function SettingsPage({
                         type="button"
                         disabled={!asrKeyInput.trim() || savingAsrKey}
                         onClick={() => void handleSaveSecret('asrApiKey')}
-                        className="rounded-xl bg-[#4F46E5] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#4338CA] disabled:opacity-45 dark:bg-[#6366F1]"
+                        className="mr-btn-primary rounded-xl px-3.5 py-2 text-xs font-medium text-white disabled:opacity-45"
                       >
                         {ui(locale, 'settings.saveKey')}
                       </button>
@@ -1326,7 +1532,7 @@ export function SettingsPage({
                           type="button"
                           disabled={savingAsrKey}
                           onClick={() => void handleDeleteSecret('asrApiKey')}
-                          className="rounded-xl border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-rose-400"
+                          className="rounded-xl border border-[#E2E5EC] bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-rose-400"
                         >
                           {ui(locale, 'settings.clearKey')}
                         </button>
@@ -1337,44 +1543,26 @@ export function SettingsPage({
                     </p>
                   </div>
 
-                  {/* Model + Suggested Chips */}
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                      {ui(locale, 'settings.modelName')}
-                    </label>
-                    <input
-                      type="text"
-                      value={asrModel}
-                      onChange={(e) => setAsrModel(e.target.value)}
-                      onBlur={() => {
-                        if (asrModel.trim() !== config.asr.model) {
-                          void patchAsr({ model: asrModel.trim() }, true)
-                        }
-                      }}
-                      className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
-                    />
-                    {activeAsrPreset && activeAsrPreset.suggestedModels.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {activeAsrPreset.suggestedModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => {
-                              setAsrModel(m)
-                              void patchAsr({ model: m }, true)
-                            }}
-                            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                              asrModel === m
-                                ? 'border-indigo-300 bg-indigo-50 text-[#4338CA] dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300'
-                                : 'border-[#E5E7EB] bg-white text-[#6B7280] hover:border-slate-300 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-400'
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  {/* Model Picker with Auto-Fetch & Search */}
+                  <ModelPicker
+                    locale={locale}
+                    label={ui(locale, 'settings.modelName')}
+                    value={asrModel}
+                    onChange={setAsrModel}
+                    onCommit={(nextModel) => {
+                      if (nextModel !== config.asr.model) {
+                        void patchAsr({ model: nextModel }, true)
+                      }
+                    }}
+                    fetchedModels={fetchedAsrModels}
+                    suggestedModels={activeAsrPreset?.suggestedModels ?? []}
+                    loading={fetchingAsrModels}
+                    fetchError={asrModelsError}
+                    onFetchModels={() => void handleFetchAsrModels()}
+                    recommendedModelId="gemini-transcribe-1"
+                    autoOpenNonce={asrDropdownNonce}
+                    testIdPrefix="asr"
+                  />
 
                   {/* Language & Chunk Duration */}
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1385,7 +1573,7 @@ export function SettingsPage({
                       <select
                         value={config.asr.language}
                         onChange={(e) => void patchAsr({ language: e.target.value }, true)}
-                        className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 text-xs text-[#111827] dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                       >
                         <option value="auto">{ui(locale, 'settings.langAuto')}</option>
                         <option value="zh">{ui(locale, 'settings.langZh')}</option>
@@ -1408,19 +1596,29 @@ export function SettingsPage({
                         onCommit={(sec) =>
                           void patchAsr({ chunkSeconds: Math.round(sec) }, true)
                         }
-                        className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 font-mono text-xs tabular-nums dark:border-[#252A36] dark:bg-[#0F1117]"
+                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs tabular-nums dark:border-white/[0.08] dark:bg-[#0B0E15]"
                       />
                     </div>
                   </div>
                 </div>
 
                 {/* ASR Behavior Toggles */}
-                <div className="mt-5 divide-y divide-[#F1F3F5] rounded-xl border border-[#ECEEF2] bg-[#F8F9FB]/70 dark:divide-[#1F2430] dark:border-[#252A36] dark:bg-[#0F1117]">
+                <div className="mt-5 divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
                   {[
                     {
                       label: ui(locale, 'settings.autoTranscribe'),
                       checked: config.asr.autoTranscribe,
                       onChange: (v: boolean) => void patchAsr({ autoTranscribe: v }, true)
+                    },
+                    {
+                      label: ui(locale, 'settings.enableDiarization'),
+                      checked: config.asr.enableDiarization,
+                      onChange: (v: boolean) => void patchAsr({ enableDiarization: v }, true)
+                    },
+                    {
+                      label: ui(locale, 'settings.requestWordTimestamps'),
+                      checked: config.asr.requestVerboseJson,
+                      onChange: (v: boolean) => void patchAsr({ requestVerboseJson: v }, true)
                     },
                     {
                       label: ui(locale, 'settings.enableCorpusPrompt'),
@@ -1454,7 +1652,7 @@ export function SettingsPage({
                     type="button"
                     disabled={testingAsr}
                     onClick={() => void handleTestAsr()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-[#4F46E5] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4338CA] disabled:opacity-50 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+                    className="mr-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-50"
                   >
                     {testingAsr ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1503,7 +1701,7 @@ export function SettingsPage({
               </div>
 
               {/* AI Provider Card */}
-              <div className="rounded-2xl border border-[#ECEEF2] bg-white p-5 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
+              <div className="mr-card rounded-2xl p-5">
                 <div className="text-xs font-semibold text-[#374151] dark:text-slate-300">
                   {ui(locale, 'settings.providerPreset')}
                 </div>
@@ -1518,6 +1716,8 @@ export function SettingsPage({
                           setAiBaseUrl(preset.baseUrl)
                           setAiModel(preset.defaultModel)
                           setAiTestResult(null)
+                          setFetchedAiModels([])
+                          setAiModelsError(null)
                           void patchAi({
                             presetId: preset.id,
                             provider: preset.provider,
@@ -1527,8 +1727,8 @@ export function SettingsPage({
                         }}
                         className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition-all ${
                           active
-                            ? 'border-[#4F46E5] bg-indigo-50 text-[#4338CA] dark:border-[#6366F1] dark:bg-indigo-500/15 dark:text-indigo-300'
-                            : 'border-[#E5E7EB] bg-[#F8F9FB] text-[#4B5563] hover:bg-white dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#9CA3AF] dark:hover:bg-[#1C202B]'
+                            ? 'border-[#4F46E5] bg-indigo-50 text-[#4338CA] shadow-2xs dark:border-[#6366F1] dark:bg-indigo-500/18 dark:text-indigo-200'
+                            : 'border-[#E2E5EC] bg-[#F8F9FC] text-[#4B5563] hover:border-slate-300 hover:bg-white dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#9CA3AF] dark:hover:bg-[#191E2D]'
                         }`}
                       >
                         {locale === 'zh-CN' ? preset.nameZh : preset.nameEn}
@@ -1537,32 +1737,38 @@ export function SettingsPage({
                   })}
                 </div>
                 {activeAiPreset && (
-                  <p className="mt-2.5 rounded-xl bg-[#F8F9FB] px-3 py-2 text-xs text-[#6B7280] dark:bg-[#0F1117] dark:text-[#9CA3AF]">
+                  <p className="mt-2.5 rounded-xl border border-[#EBEEF5] bg-[#F8F9FC] px-3 py-2 text-xs leading-relaxed text-[#64748B] dark:border-white/[0.06] dark:bg-[#0B0E15] dark:text-[#94A3B8]">
                     {locale === 'zh-CN' ? activeAiPreset.notesZh : activeAiPreset.notesEn}
                   </p>
                 )}
 
                 <div className="mt-5 grid grid-cols-1 gap-4">
-                  {/* Protocol selector */}
+                  {/* Protocol selector (OpenAI / Anthropic / Google Gemini) */}
                   <div>
                     <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
                       {ui(locale, 'settings.aiProtocol')}
                     </label>
-                    <div className="inline-flex rounded-xl border border-[#ECEEF2] bg-[#F8F9FB] p-0.5 text-xs dark:border-[#252A36] dark:bg-[#0F1117]">
+                    <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
                       {(
                         [
                           { id: 'openai' as AiProviderType, label: ui(locale, 'settings.protocolOpenai') },
-                          { id: 'anthropic' as AiProviderType, label: ui(locale, 'settings.protocolAnthropic') }
+                          { id: 'anthropic' as AiProviderType, label: ui(locale, 'settings.protocolAnthropic') },
+                          { id: 'gemini' as AiProviderType, label: ui(locale, 'settings.protocolGemini') }
                         ] as const
                       ).map((proto) => (
                         <button
                           key={proto.id}
                           type="button"
-                          onClick={() => void patchAi({ provider: proto.id }, true)}
-                          className={`rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                          data-testid={`ai-protocol-${proto.id}`}
+                          onClick={() => {
+                            setFetchedAiModels([])
+                            setAiModelsError(null)
+                            void patchAi({ provider: proto.id }, true)
+                          }}
+                          className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
                             config.ai.provider === proto.id
-                              ? 'bg-white text-[#4338CA] shadow-2xs dark:bg-[#1C202B] dark:text-indigo-300'
-                              : 'text-[#6B7280] dark:text-[#9CA3AF]'
+                              ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
+                              : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
                           }`}
                         >
                           {proto.label}
@@ -1585,7 +1791,7 @@ export function SettingsPage({
                           void patchAi({ baseUrl: aiBaseUrl.trim() }, true)
                         }
                       }}
-                      className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                     />
                   </div>
 
@@ -1619,7 +1825,7 @@ export function SettingsPage({
                               ? ui(locale, 'settings.apiKeyOptional')
                               : ui(locale, 'settings.apiKeyPlaceholder')
                           }
-                          className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] py-2 pr-9 pl-3 font-mono text-xs text-[#111827] placeholder-[#9CA3AF] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                          className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] py-2 pr-9 pl-3 font-mono text-xs text-[#111827] placeholder-[#9CA3AF] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                         />
                         <button
                           type="button"
@@ -1633,7 +1839,7 @@ export function SettingsPage({
                         type="button"
                         disabled={!aiKeyInput.trim() || savingAiKey}
                         onClick={() => void handleSaveSecret('aiApiKey')}
-                        className="rounded-xl bg-[#4F46E5] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#4338CA] disabled:opacity-45 dark:bg-[#6366F1]"
+                        className="mr-btn-primary rounded-xl px-3.5 py-2 text-xs font-medium text-white disabled:opacity-45"
                       >
                         {ui(locale, 'settings.saveKey')}
                       </button>
@@ -1642,7 +1848,7 @@ export function SettingsPage({
                           type="button"
                           disabled={savingAiKey}
                           onClick={() => void handleDeleteSecret('aiApiKey')}
-                          className="rounded-xl border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-rose-400"
+                          className="rounded-xl border border-[#E2E5EC] bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-rose-400"
                         >
                           {ui(locale, 'settings.clearKey')}
                         </button>
@@ -1653,91 +1859,62 @@ export function SettingsPage({
                     </p>
                   </div>
 
-                  {/* Model + Suggested Chips */}
+                  {/* Model Picker with Auto-Fetch & Searchable Selection */}
+                  <ModelPicker
+                    locale={locale}
+                    label={ui(locale, 'settings.modelName')}
+                    value={aiModel}
+                    onChange={setAiModel}
+                    onCommit={(nextModel) => {
+                      if (nextModel !== config.ai.model) {
+                        void patchAi({ model: nextModel }, true)
+                      }
+                    }}
+                    fetchedModels={fetchedAiModels}
+                    suggestedModels={activeAiPreset?.suggestedModels ?? []}
+                    loading={fetchingAiModels}
+                    fetchError={aiModelsError}
+                    onFetchModels={() => void handleFetchAiModels()}
+                    autoOpenNonce={aiDropdownNonce}
+                    testIdPrefix="ai"
+                  />
+
+                  {/* Output Language (Temperature removed for universal modern model compatibility) */}
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                      {ui(locale, 'settings.modelName')}
+                      {ui(locale, 'settings.outputLanguage')}
                     </label>
-                    <input
-                      type="text"
-                      value={aiModel}
-                      onChange={(e) => setAiModel(e.target.value)}
-                      onBlur={() => {
-                        if (aiModel.trim() !== config.ai.model) {
-                          void patchAi({ model: aiModel.trim() }, true)
-                        }
-                      }}
-                      className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
-                    />
-                    {activeAiPreset && activeAiPreset.suggestedModels.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {activeAiPreset.suggestedModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => {
-                              setAiModel(m)
-                              void patchAi({ model: m }, true)
-                            }}
-                            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                              aiModel === m
-                                ? 'border-indigo-300 bg-indigo-50 text-[#4338CA] dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300'
-                                : 'border-[#E5E7EB] bg-white text-[#6B7280] hover:border-slate-300 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-400'
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Temperature & Output Language */}
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs font-medium text-[#374151] dark:text-slate-300">
-                        <span>{ui(locale, 'settings.temperature')}</span>
-                        <span className="font-mono text-[#4F46E5] tabular-nums dark:text-indigo-400">
-                          {config.ai.temperature.toFixed(1)}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.1}
-                        value={config.ai.temperature}
-                        onChange={(e) =>
-                          void patchAi({ temperature: Number(e.target.value) }, true)
-                        }
-                        className="mt-1.5 w-full accent-[#4F46E5]"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                        {ui(locale, 'settings.outputLanguage')}
-                      </label>
-                      <select
-                        value={config.ai.language}
-                        onChange={(e) => void patchAi({ language: e.target.value }, true)}
-                        className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] px-3 py-2 text-xs text-[#111827] dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6]"
-                      >
-                        <option value="auto">{ui(locale, 'settings.outLangFollow')}</option>
-                        <option value="zh-CN">简体中文</option>
-                        <option value="en-US">English</option>
-                      </select>
-                    </div>
+                    <select
+                      value={config.ai.language}
+                      onChange={(e) => void patchAi({ language: e.target.value }, true)}
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6] sm:max-w-xs"
+                    >
+                      <option value="auto">{ui(locale, 'settings.outLangFollow')}</option>
+                      <option value="zh-CN">简体中文</option>
+                      <option value="en-US">English</option>
+                    </select>
                   </div>
                 </div>
 
                 {/* AI Toggles */}
-                <div className="mt-5 divide-y divide-[#F1F3F5] rounded-xl border border-[#ECEEF2] bg-[#F8F9FB]/70 dark:divide-[#1F2430] dark:border-[#252A36] dark:bg-[#0F1117]">
+                <div className="mt-5 divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
                   <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
                     <span>{ui(locale, 'settings.autoSummarize')}</span>
                     <ToggleSwitch
                       checked={config.ai.autoSummarize}
                       onChange={(v) => void patchAi({ autoSummarize: v }, true)}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
+                    <div className="min-w-0">
+                      <div>{ui(locale, 'settings.autoRenameTitle')}</div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                        {ui(locale, 'settings.autoRenameHint')}
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={config.ai.autoRenameTitle}
+                      onChange={(v) => void patchAi({ autoRenameTitle: v }, true)}
                     />
                   </div>
                   <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
@@ -1755,7 +1932,7 @@ export function SettingsPage({
                     type="button"
                     disabled={testingAi}
                     onClick={() => void handleTestAi()}
-                    className="inline-flex items-center gap-2 rounded-xl bg-[#4F46E5] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4338CA] disabled:opacity-50 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+                    className="mr-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-50"
                   >
                     {testingAi ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2060,7 +2237,7 @@ export function SettingsPage({
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                     <Cpu className="h-3.5 w-3.5" />
                     <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                      Meeting Relay v{appInfo?.version ?? '0.1.0'}
+                      Meeting Relay v{appInfo?.version ?? '0.2.0'}
                     </span>
                     <span>·</span>
                     <span className="font-mono text-[11px]">

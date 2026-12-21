@@ -16,7 +16,30 @@ export const LOKALBOT_ATTRIBUTION_URL = 'https://github.com/stevyhacker/LokalBot
 
 export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   {
+    id: 'google-gemini',
+    protocol: 'gemini',
+    nameZh: 'Google Gemini (最新语音模型)',
+    nameEn: 'Google Gemini (Latest Audio)',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-transcribe-1',
+    suggestedModels: [
+      'gemini-transcribe-1',
+      'gemini-3.8-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro'
+    ],
+    requiresApiKey: true,
+    supportsVerboseJson: true,
+    supportsDiarization: true,
+    recommended: true,
+    notesZh:
+      '推荐使用 gemini-transcribe-1（原生支持说话人区分、词级时间戳、自定义词汇与超长音频），同时支持填写自定义 Gemini 代理地址与最新 Gemini 多模态模型。',
+    notesEn:
+      'Recommended: gemini-transcribe-1 with speaker diarization, word-level timestamps & custom vocabulary; supports custom Gemini proxy endpoints and latest Gemini models.'
+  },
+  {
     id: 'openai-whisper',
+    protocol: 'openai',
     nameZh: 'OpenAI Whisper',
     nameEn: 'OpenAI Whisper',
     baseUrl: 'https://api.openai.com/v1',
@@ -29,6 +52,7 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'openai-gpt4o-transcribe',
+    protocol: 'openai',
     nameZh: 'OpenAI GPT-4o Transcribe',
     nameEn: 'OpenAI GPT-4o Transcribe',
     baseUrl: 'https://api.openai.com/v1',
@@ -41,6 +65,7 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'groq-whisper',
+    protocol: 'openai',
     nameZh: 'Groq Whisper（极速）',
     nameEn: 'Groq Whisper (Fast)',
     baseUrl: 'https://api.groq.com/openai/v1',
@@ -53,6 +78,7 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'siliconflow-sensevoice',
+    protocol: 'openai',
     nameZh: '硅基流动 SiliconFlow (SenseVoice)',
     nameEn: 'SiliconFlow (SenseVoice)',
     baseUrl: 'https://api.siliconflow.cn/v1',
@@ -65,6 +91,7 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'local-whisper',
+    protocol: 'openai',
     nameZh: '本地 Faster-Whisper / whisper.cpp',
     nameEn: 'Local Faster-Whisper / whisper.cpp',
     baseUrl: 'http://127.0.0.1:8000/v1',
@@ -77,19 +104,42 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'custom',
-    nameZh: '自定义 OpenAI 兼容 ASR',
-    nameEn: 'Custom OpenAI-Compatible ASR',
+    protocol: 'openai',
+    nameZh: '自定义 API（OpenAI / Gemini）',
+    nameEn: 'Custom API (OpenAI / Gemini)',
     baseUrl: 'https://api.example.com/v1',
-    defaultModel: 'whisper-1',
-    suggestedModels: [],
+    defaultModel: 'gemini-transcribe-1',
+    suggestedModels: ['gemini-transcribe-1', 'whisper-1', 'gpt-4o-transcribe'],
     requiresApiKey: true,
     supportsVerboseJson: true,
-    notesZh: '支持任意实现 POST /audio/transcriptions 的云端或内网代理接口。',
-    notesEn: 'Any cloud or self-hosted endpoint implementing POST /audio/transcriptions.'
+    supportsDiarization: true,
+    notesZh:
+      '支持任意自定义代理或自托管语音转文本接口：可切换 OpenAI 兼容协议（/audio/transcriptions）或 Google Gemini 原生协议（/interactions 与 :generateContent，适配 gemini-transcribe-1）。',
+    notesEn:
+      'Any custom proxy or self-hosted STT endpoint: switch between OpenAI-compatible (/audio/transcriptions) or native Google Gemini protocol (for gemini-transcribe-1 and Gemini models).'
   }
 ]
 
 export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
+  {
+    id: 'gemini',
+    provider: 'gemini',
+    nameZh: 'Google Gemini (最新模型)',
+    nameEn: 'Google Gemini (Latest)',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-3.8-flash',
+    suggestedModels: [
+      'gemini-3.8-flash',
+      'gemini-3.1-pro-preview',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro'
+    ],
+    requiresApiKey: true,
+    notesZh:
+      '原生 Google Gemini 协议，支持最新 Gemini 3.x / 2.5 系列超长上下文总结，也支持填写自定义反代地址并自动拉取可用模型列表。',
+    notesEn:
+      'Native Google Gemini API with latest Gemini 3.x / 2.5 models, 1M+ context, custom proxy support, and automatic model discovery.'
+  },
   {
     id: 'deepseek',
     provider: 'openai',
@@ -204,8 +254,8 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
     defaultModel: 'gpt-4o-mini',
     suggestedModels: [],
     requiresApiKey: true,
-    notesZh: '支持自定义 OpenAI 或 Anthropic 协议端点与请求头。',
-    notesEn: 'Custom OpenAI or Anthropic compatible endpoint and headers.'
+    notesZh: '支持自定义 OpenAI、Anthropic 或 Google Gemini 原生协议端点，并支持自动拉取可用模型。',
+    notesEn: 'Custom OpenAI, Anthropic, or Google Gemini compatible endpoint with automatic model discovery.'
   }
 ]
 
@@ -495,8 +545,8 @@ export function createDefaultAppRules(): Record<string, AppRule> {
 }
 
 export function createDefaultConfig(): AppConfig {
-  const defaultAsr = ASR_PROVIDER_PRESETS[0]
-  const defaultAi = AI_PROVIDER_PRESETS[0]
+  const defaultAsr = getAsrPreset('openai-whisper') ?? ASR_PROVIDER_PRESETS[0]
+  const defaultAi = getAiPreset('deepseek') ?? AI_PROVIDER_PRESETS[0]
   return {
     version: 1,
     recordingMode: 'ask',
@@ -525,6 +575,7 @@ export function createDefaultConfig(): AppConfig {
     },
     asr: {
       provider: defaultAsr.id,
+      protocol: defaultAsr.protocol,
       baseUrl: defaultAsr.baseUrl,
       model: defaultAsr.defaultModel,
       language: 'zh',
@@ -534,18 +585,19 @@ export function createDefaultConfig(): AppConfig {
       enableCorpusPrompt: true,
       enablePostCorrection: true,
       enableCrossTrackDedup: true,
-      requestVerboseJson: true
+      requestVerboseJson: true,
+      enableDiarization: true
     },
     ai: {
       presetId: defaultAi.id,
       provider: defaultAi.provider,
       baseUrl: defaultAi.baseUrl,
       model: defaultAi.defaultModel,
-      temperature: 0.3,
       maxTokens: 4096,
       language: 'zh-CN',
       defaultTemplateId: 'business-client',
       autoSummarize: true,
+      autoRenameTitle: true,
       customHeaders: {},
       enableCorpusGlossary: true
     },

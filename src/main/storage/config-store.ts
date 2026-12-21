@@ -7,6 +7,7 @@ import type {
   AppConfig,
   AppRule,
   AppRuleAction,
+  AsrProtocolType,
   AsrProviderId,
   AudioRetentionMode,
   AudioScope,
@@ -32,7 +33,9 @@ const VALID_APP_RULE_ACTIONS: ReadonlySet<AppRuleAction> = new Set([
 ])
 const VALID_AUDIO_SCOPES: ReadonlySet<AudioScope> = new Set(['auto', 'app', 'system'])
 const VALID_RETENTION_MODES: ReadonlySet<AudioRetentionMode> = new Set(['keep', 'auto-delete'])
+const VALID_ASR_PROTOCOLS: ReadonlySet<AsrProtocolType> = new Set(['openai', 'gemini'])
 const VALID_ASR_PROVIDERS: ReadonlySet<AsrProviderId> = new Set([
+  'google-gemini',
   'openai-whisper',
   'openai-gpt4o-transcribe',
   'groq-whisper',
@@ -40,8 +43,9 @@ const VALID_ASR_PROVIDERS: ReadonlySet<AsrProviderId> = new Set([
   'local-whisper',
   'custom'
 ])
-const VALID_AI_PROVIDERS: ReadonlySet<AiProviderType> = new Set(['openai', 'anthropic'])
+const VALID_AI_PROVIDERS: ReadonlySet<AiProviderType> = new Set(['openai', 'anthropic', 'gemini'])
 const VALID_AI_PRESETS: ReadonlySet<AiPresetId> = new Set([
+  'gemini',
   'deepseek',
   'qwen',
   'zhipu',
@@ -188,7 +192,9 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
   const rawAsr = isPlainObject(raw.asr) ? raw.asr : {}
   const rawAi = isPlainObject(raw.ai) ? raw.ai : {}
 
-  const temperature = Math.round(clampNumber(rawAi.temperature, defaults.ai.temperature, 0, 2) * 100) / 100
+  const asrProvider = asEnum(rawAsr.provider, VALID_ASR_PROVIDERS, defaults.asr.provider)
+  const inferredAsrProtocol: AsrProtocolType =
+    asrProvider === 'google-gemini' ? 'gemini' : defaults.asr.protocol
 
   return {
     version: clampInteger(raw.version, defaults.version, 1, 100),
@@ -278,7 +284,8 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
       )
     },
     asr: {
-      provider: asEnum(rawAsr.provider, VALID_ASR_PROVIDERS, defaults.asr.provider),
+      provider: asrProvider,
+      protocol: asEnum(rawAsr.protocol, VALID_ASR_PROTOCOLS, inferredAsrProtocol),
       baseUrl: asTrimmedString(rawAsr.baseUrl, defaults.asr.baseUrl),
       model: asTrimmedString(rawAsr.model, defaults.asr.model),
       language: asTrimmedString(rawAsr.language, defaults.asr.language) || 'auto',
@@ -297,20 +304,21 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
         rawAsr.enableCrossTrackDedup,
         defaults.asr.enableCrossTrackDedup
       ),
-      requestVerboseJson: asBoolean(rawAsr.requestVerboseJson, defaults.asr.requestVerboseJson)
+      requestVerboseJson: asBoolean(rawAsr.requestVerboseJson, defaults.asr.requestVerboseJson),
+      enableDiarization: asBoolean(rawAsr.enableDiarization, defaults.asr.enableDiarization)
     },
     ai: {
       presetId: asEnum(rawAi.presetId, VALID_AI_PRESETS, defaults.ai.presetId),
       provider: asEnum(rawAi.provider, VALID_AI_PROVIDERS, defaults.ai.provider),
       baseUrl: asTrimmedString(rawAi.baseUrl, defaults.ai.baseUrl),
       model: asTrimmedString(rawAi.model, defaults.ai.model),
-      temperature,
       maxTokens: clampInteger(rawAi.maxTokens, defaults.ai.maxTokens, 256, 32768),
       language: asTrimmedString(rawAi.language, defaults.ai.language) || 'auto',
       defaultTemplateId:
         asTrimmedString(rawAi.defaultTemplateId, defaults.ai.defaultTemplateId) ||
         defaults.ai.defaultTemplateId,
       autoSummarize: asBoolean(rawAi.autoSummarize, defaults.ai.autoSummarize),
+      autoRenameTitle: asBoolean(rawAi.autoRenameTitle, defaults.ai.autoRenameTitle),
       customHeaders:
         'customHeaders' in rawAi
           ? sanitizeHeaders(rawAi.customHeaders, {})

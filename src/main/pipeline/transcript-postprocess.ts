@@ -562,9 +562,11 @@ export function mergeAndPostProcessTranscript(
 
   // Build TranscriptSegment[]
   const baseSegments: TranscriptSegment[] = deduped.map((seg, idx) => {
+    const rawSpeaker = seg.speaker?.trim()
     const speaker =
+      (rawSpeaker ? speakerAliases[rawSpeaker]?.trim() : undefined) ||
+      rawSpeaker ||
       speakerAliases[seg.track]?.trim() ||
-      seg.speaker?.trim() ||
       (seg.track === 'mic' ? defaultSpeakers.mic : defaultSpeakers.system)
 
     return {

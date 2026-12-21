@@ -13,9 +13,11 @@ import { join } from 'node:path'
 import { IPC_CHANNELS } from '@shared/ipc'
 import { LOKALBOT_ATTRIBUTION_URL } from '@shared/presets'
 import type {
+  AiModelListOptions,
   AiTestOptions,
   AppConfig,
   AppInfo,
+  AsrModelListOptions,
   AsrTestOptions,
   AudioDeviceList,
   AudioTrackType,
@@ -30,6 +32,7 @@ import type {
   MeetingDetail,
   MeetingRecord,
   MeetingUpdatePatch,
+  ModelListResult,
   PromptResponseAction,
   RecordingState,
   RetentionCleanupResult,
@@ -47,8 +50,8 @@ import {
   type CorpusService,
   getMeetingsRoot,
   type MeetingRepo,
+  sanitizeFileNameBase,
   type SecretStore,
-  slugifyForPath,
   type TemplateService
 } from './storage'
 import { isLocalEndpointUrl, type PipelineManager } from './pipeline'
@@ -501,7 +504,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       }
 
       const cfg = configStore.get()
-      const safeFileName = `${slugifyForPath(detail.title, 48)}.md`
+      const safeFileName = `${sanitizeFileNameBase(detail.title, 64)}.md`
       const win = getMainWindow()
       const saveOpts: Electron.SaveDialogOptions = {
         title: cfg.locale === 'en-US' ? 'Export Meeting Markdown' : '导出会议 Markdown 纪要',
@@ -519,6 +522,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
 
       return meetingRepo.exportMarkdown({
         ...options,
+        includeTranscript: false,
         outputPath: saveRes.filePath
       })
     }
@@ -574,6 +578,20 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
     IPC_CHANNELS.PIPELINE_TEST_AI,
     async (_event, options?: AiTestOptions) => {
       return pipelineManager.testAi(options)
+    }
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.PIPELINE_LIST_ASR_MODELS,
+    async (_event, options?: AsrModelListOptions): Promise<ModelListResult> => {
+      return pipelineManager.listAsrModels(options)
+    }
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.PIPELINE_LIST_AI_MODELS,
+    async (_event, options?: AiModelListOptions): Promise<ModelListResult> => {
+      return pipelineManager.listAiModels(options)
     }
   )
 

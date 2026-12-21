@@ -13,7 +13,10 @@ export type AudioRetentionMode = 'keep' | 'auto-delete'
 
 export type MeetingAppCategory = 'dedicated' | 'im' | 'wechat' | 'browser' | 'custom'
 
+export type AsrProtocolType = 'openai' | 'gemini'
+
 export type AsrProviderId =
+  | 'google-gemini'
   | 'openai-whisper'
   | 'openai-gpt4o-transcribe'
   | 'groq-whisper'
@@ -21,9 +24,10 @@ export type AsrProviderId =
   | 'local-whisper'
   | 'custom'
 
-export type AiProviderType = 'openai' | 'anthropic'
+export type AiProviderType = 'openai' | 'anthropic' | 'gemini'
 
 export type AiPresetId =
+  | 'gemini'
   | 'deepseek'
   | 'qwen'
   | 'zhipu'
@@ -101,6 +105,8 @@ export interface AudioConfig {
 
 export interface AsrConfig {
   provider: AsrProviderId
+  /** API protocol: OpenAI-compatible `/audio/transcriptions` or native Google Gemini API. */
+  protocol: AsrProtocolType
   baseUrl: string
   model: string
   language: string
@@ -108,14 +114,16 @@ export interface AsrConfig {
   chunkSeconds: number
   customHeaders: Record<string, string>
   autoTranscribe: boolean
-  /** Inject enabled domain corpus terms into ASR prompt (with PromptEcho guard). */
+  /** Inject enabled domain corpus terms into ASR prompt / custom vocabulary (with PromptEcho guard). */
   enableCorpusPrompt: boolean
   /** Apply deterministic alias -> canonical term replacement after ASR. */
   enablePostCorrection: boolean
   /** Suppress acoustic bleed / cross-track echo duplicates between mic and system tracks. */
   enableCrossTrackDedup: boolean
-  /** Request verbose_json timestamps first and gracefully fall back to json. */
+  /** Request word/segment timestamps (verbose_json or Gemini verbatim word timestamps). */
   requestVerboseJson: boolean
+  /** Request speaker diarization when supported by the ASR model (e.g. gemini-transcribe-1). */
+  enableDiarization: boolean
 }
 
 export interface AiSummaryConfig {
@@ -123,11 +131,12 @@ export interface AiSummaryConfig {
   provider: AiProviderType
   baseUrl: string
   model: string
-  temperature: number
   maxTokens: number
   language: string
   defaultTemplateId: string
   autoSummarize: boolean
+  /** Automatically update meeting title (YYYY-MM-DD HH:mm + topic) and audio filenames after AI summary finishes. */
+  autoRenameTitle: boolean
   customHeaders: Record<string, string>
   /** Inject enabled domain corpus glossary into AI summarization system prompt. */
   enableCorpusGlossary: boolean
@@ -415,6 +424,7 @@ export interface SummarizeOptions {
 }
 
 export interface AsrTestOptions {
+  protocol?: AsrProtocolType
   baseUrl?: string
   model?: string
   apiKey?: string
@@ -427,6 +437,33 @@ export interface AiTestOptions {
   model?: string
   apiKey?: string
   customHeaders?: Record<string, string>
+}
+
+export interface AsrModelListOptions {
+  protocol?: AsrProtocolType
+  baseUrl?: string
+  apiKey?: string
+  customHeaders?: Record<string, string>
+}
+
+export interface AiModelListOptions {
+  provider?: AiProviderType
+  baseUrl?: string
+  apiKey?: string
+  customHeaders?: Record<string, string>
+}
+
+export interface ModelOption {
+  id: string
+  displayName?: string
+  description?: string
+}
+
+export interface ModelListResult {
+  ok: boolean
+  models: ModelOption[]
+  message?: string
+  statusCode?: number
 }
 
 export interface ConnectionTestResult {
@@ -506,6 +543,7 @@ export interface NavigateEventPayload {
 
 export interface AsrProviderPreset {
   id: AsrProviderId
+  protocol: AsrProtocolType
   nameZh: string
   nameEn: string
   baseUrl: string
@@ -513,6 +551,8 @@ export interface AsrProviderPreset {
   suggestedModels: string[]
   requiresApiKey: boolean
   supportsVerboseJson: boolean
+  supportsDiarization?: boolean
+  recommended?: boolean
   notesZh: string
   notesEn: string
 }

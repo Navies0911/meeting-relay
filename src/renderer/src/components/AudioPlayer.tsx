@@ -118,7 +118,10 @@ export function AudioPlayer({
     })
   }, [hasDual, hasSys, hasMic])
 
-  // Load local audio URLs and waveform peaks
+  const micFilePath = meeting.audioFiles?.mic?.filePath ?? null
+  const sysFilePath = meeting.audioFiles?.system?.filePath ?? null
+
+  // Load local audio URLs and waveform peaks (also refreshes seamlessly if auto-rename updates file paths!)
   useEffect(() => {
     if (!hasAnyAudio || !window.meetingRelay?.meetings) {
       setMicUrl(null)
@@ -190,7 +193,7 @@ export function AudioPlayer({
     return () => {
       cancelled = true
     }
-  }, [meeting.id, hasAnyAudio, hasMic, hasSys])
+  }, [meeting.id, meeting.dirPath, hasAnyAudio, hasMic, hasSys, micFilePath, sysFilePath])
 
   // Primary & secondary audio elements for dual-track sync
   const getAudioElements = useCallback((): {
@@ -445,7 +448,7 @@ export function AudioPlayer({
   }
 
   return (
-    <div className="rounded-2xl border border-[#ECEEF2] bg-white p-3.5 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
+    <div className="mr-card rounded-2xl p-4">
       {/* Hidden synchronized audio elements (only rendered with valid non-empty URL) */}
       {sysUrl && (
         <audio
@@ -518,7 +521,7 @@ export function AudioPlayer({
               togglePlay()
             }
           }}
-          className="group relative flex h-12 w-full cursor-pointer items-center rounded-xl bg-[#F8F9FB] px-2 select-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none dark:bg-[#0F1117]"
+          className="group relative flex h-13 w-full cursor-pointer items-center rounded-xl border border-[#EBEEF5] bg-[#F6F8FC] px-2.5 select-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none dark:border-white/[0.06] dark:bg-[#0B0E15]"
         >
           {loadingMedia ? (
             <div className="flex w-full items-center justify-center gap-2 text-xs text-[#6B7280]">
@@ -529,12 +532,18 @@ export function AudioPlayer({
             <svg
               viewBox={`0 0 ${displayPeaks.length * 4} 40`}
               preserveAspectRatio="none"
-              className="h-9 w-full overflow-visible"
+              className="h-9.5 w-full overflow-visible"
             >
+              <defs>
+                <linearGradient id={`wave-grad-${meeting.id}`} x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stopColor="#4F46E5" />
+                  <stop offset="100%" stopColor="#7C3AED" />
+                </linearGradient>
+              </defs>
               {displayPeaks.map((amp, i) => {
                 const barPct = ((i + 0.5) / displayPeaks.length) * 100
                 const played = barPct <= progressPct
-                const normalized = Math.max(0.12, Math.min(1, amp))
+                const normalized = Math.max(0.14, Math.min(1, amp))
                 const barH = Math.max(4, normalized * 34)
                 const y = (40 - barH) / 2
                 return (
@@ -545,10 +554,11 @@ export function AudioPlayer({
                     width="2.4"
                     height={barH}
                     rx="1.2"
+                    fill={played ? `url(#wave-grad-${meeting.id})` : undefined}
                     className={
                       played
-                        ? 'fill-[#4F46E5] dark:fill-[#6366F1]'
-                        : 'fill-slate-300/80 transition-colors group-hover:fill-slate-400/80 dark:fill-slate-700/80 dark:group-hover:fill-slate-600'
+                        ? 'transition-opacity'
+                        : 'fill-slate-300/80 transition-colors group-hover:fill-slate-400/80 dark:fill-slate-700/75 dark:group-hover:fill-slate-600'
                     }
                   />
                 )
@@ -583,7 +593,7 @@ export function AudioPlayer({
             disabled={loadingMedia || (!micUrl && !sysUrl)}
             onClick={togglePlay}
             aria-label={isPlaying ? 'Pause' : 'Play'}
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#4F46E5] text-white shadow-xs transition-colors hover:bg-[#4338CA] disabled:opacity-40 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
+            className="mr-btn-primary flex h-8.5 w-8.5 items-center justify-center rounded-full text-white transition-all active:scale-95 disabled:opacity-40"
           >
             {isPlaying ? (
               <Pause className="h-3.5 w-3.5 fill-current" />

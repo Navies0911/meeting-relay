@@ -23,7 +23,10 @@ import {
   mergeAndPostProcessTranscript,
   resolveAnthropicMessagesEndpoint,
   resolveAsrEndpoint,
+  resolveGeminiChatEndpoint,
+  resolveGeminiInteractionsEndpoint,
   resolveOpenAiChatEndpoint,
+  sanitizeGeneratedTopic,
   suppressCrossTrackBleed,
   type FetchLike
 } from './index'
@@ -364,6 +367,164 @@ describe('AsrClient & AiClient', () => {
     })
     expect(claudeText).toBe('Claude Summary [01:20]')
   })
+
+  it('supports Google Gemini gemini-transcribe-1 (diarization, word timestamps, vocabulary fallback), Gemini AI SSE (no temperature, skips thought), and model listing', async () => {
+    expect(resolveGeminiInteractionsEndpoint('https://generativelanguage.googleapis.com')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/interactions'
+    )
+    expect(resolveGeminiInteractionsEndpoint('https://my-proxy.example.com/v1beta/')).toBe(
+      'https://my-proxy.example.com/v1beta/interactions'
+    )
+    expect(
+      resolveGeminiChatEndpoint('https://generativelanguage.googleapis.com/v1beta', 'models/gemini-3.8-flash', true)
+    ).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse'
+    )
+
+    // 1. gemini-transcribe-1 via /interactions: first attempt returns 400 due to custom_vocabulary + diarization conflict,
+    //    second attempt drops custom_vocabulary and returns word annotations with speaker_tag
+    let asrCalls = 0
+    const geminiAsrFetch: FetchLike = async (url, init) => {
+      asrCalls++
+      expect(String(url)).toBe('https://my-gemini-proxy.test/v1beta/interactions')
+      const headers = init?.headers as Record<string, string>
+      expect(headers['x-goog-api-key']).toBe('AIza-test-key')
+      const body = JSON.parse(String(init?.body)) as {
+        model: string
+        input: Array<{ type: string; data: string; mime_type: string }>
+        generation_config?: { transcription_config?: Record<string, unknown> }
+      }
+      expect(body.model).toBe('gemini-transcribe-1')
+      expect(body.input[0].type).toBe('audio')
+      expect(body.input[0].mime_type).toBe('audio/wav')
+
+      if (asrCalls === 1) {
+        expect(body.generation_config?.transcription_config?.custom_vocabulary).toEqual(['OceanBase'])
+        return new Response(
+          JSON.stringify({
+            error: { message: 'custom_vocabulary cannot be combined with timestamp_granularities' }
+          }),
+          { status: 400 }
+        )
+      }
+
+      expect(body.generation_config?.transcription_config?.custom_vocabulary).toBeUndefined()
+      expect(body.generation_config?.transcription_config?.mode).toEqual({
+        type: 'verbatim',
+        timestamp_granularities: ['word'],
+        diarization_mode: 'speaker'
+      })
+
+      return new Response(
+        JSON.stringify({
+          output_text: 'Speaker 1: 你好 OceanBase\nSpeaker 2: 好的收到',
+          outputs: [
+            {
+              annotations: [
+                { start_offset_sec: 0.2, end_offset_sec: 0.6, speaker_tag: 1, text: '你好' },
+                { start_offset_sec: 0.6, end_offset_sec: 1.1, speaker_tag: 1, text: 'OceanBase。' },
+                { start_offset_sec: 2.0, end_offset_sec: 2.5, speaker_tag: 2, text: '好的' },
+                { start_offset_sec: 2.5, end_offset_sec: 2.9, speaker_tag: 2, text: '收到。' }
+              ]
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+
+    const asrClient = new AsrClient({ fetchImpl: geminiAsrFetch, baseRetryDelayMs: 1 })
+    const geminiSegs = await asrClient.transcribeChunk(
+      {
+        index: 0,
+        buffer: encodeWavPcm16(makeToneSamples(3, 16000, 0.15), 16000, 1),
+        fileName: 'system-chunk-001.wav',
+        mimeType: 'audio/wav',
+        offsetSec: 10,
+        durationSec: 3,
+        rms: 0.15
+      },
+      'system',
+      {
+        protocol: 'gemini',
+        baseUrl: 'https://my-gemini-proxy.test',
+        model: 'gemini-transcribe-1',
+        apiKey: 'AIza-test-key',
+        language: 'zh',
+        customVocabulary: ['OceanBase'],
+        requestVerboseJson: true,
+        enableDiarization: true,
+        locale: 'zh-CN'
+      }
+    )
+
+    expect(asrCalls).toBe(2)
+    expect(geminiSegs).toHaveLength(2)
+    expect(geminiSegs[0].speaker).toBe('说话人 1')
+    expect(geminiSegs[0].startSec).toBe(10.2)
+    expect(geminiSegs[0].text).toContain('OceanBase')
+    expect(geminiSegs[1].speaker).toBe('说话人 2')
+    expect(geminiSegs[1].startSec).toBe(12.0)
+
+    // 2. Gemini AI SSE streaming (omits temperature & skips thought: true parts) + model listing
+    const geminiAiFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      const headers = init?.headers as Record<string, string>
+      expect(headers['x-goog-api-key']).toBe('AIza-ai-key')
+
+      if (urlStr.includes('/models?')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-embedding-2', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      const payload = JSON.parse(String(init?.body)) as Record<string, unknown>
+      expect('temperature' in payload).toBe(false)
+      expect('temperature' in ((payload.generationConfig as Record<string, unknown>) ?? {})).toBe(false)
+      return makeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"internal thinking","thought":true},{"text":"## 摘要\\n"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"Gemini 总结完成 [00:10]"}]}}]}\n\n'
+      ])
+    }
+
+    const aiClient = new AiClient({ fetchImpl: geminiAiFetch, baseRetryDelayMs: 1 })
+    const modelList = await aiClient.listModels({
+      provider: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-ai-key'
+    })
+    expect(modelList.ok).toBe(true)
+    expect(modelList.models.map((m) => m.id)).toEqual(['gemini-2.5-pro', 'gemini-3.8-flash'])
+
+    const deltas: string[] = []
+    const summaryText = await aiClient.streamChat(
+      {
+        provider: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        model: 'gemini-3.8-flash',
+        apiKey: 'AIza-ai-key',
+        systemPrompt: 'sys',
+        userPrompt: 'usr'
+      },
+      { onDelta: (d) => deltas.push(d) }
+    )
+    expect(deltas).toEqual(['## 摘要\n', 'Gemini 总结完成 [00:10]'])
+    expect(summaryText).toBe('## 摘要\nGemini 总结完成 [00:10]')
+    expect(summaryText).not.toContain('internal thinking')
+
+    // 3. Topic sanitizer strips markdown, quotes, dates, and rejects generic replies
+    expect(sanitizeGeneratedTopic('「2026-12-21 14:30 华东客户 OceanBase 报价对齐。」')).toBe(
+      '华东客户 OceanBase 报价对齐'
+    )
+    expect(sanitizeGeneratedTopic('OK')).toBe('')
+  })
 })
 
 describe('PipelineManager end-to-end orchestration', () => {
@@ -432,7 +593,9 @@ describe('PipelineManager end-to-end orchestration', () => {
         messages: Array<{ role: string; content: string }>
         stream: boolean
       }
-      capturedSystemPrompt = body.messages.find((m) => m.role === 'system')?.content ?? ''
+      if (body.stream) {
+        capturedSystemPrompt = body.messages.find((m) => m.role === 'system')?.content ?? ''
+      }
       if (!body.stream) {
         return new Response(
           JSON.stringify({ choices: [{ message: { content: '分段要点：确认星云平台报价 [00:01]' } }] }),
@@ -472,6 +635,10 @@ describe('PipelineManager end-to-end orchestration', () => {
     expect(capturedSystemPrompt).toContain('客户核心私有化数据底座')
     expect(completed.summaryMarkdown).toContain('双方确认星云平台报价与 SLA [00:00]')
     expect(streamDeltas.length).toBeGreaterThan(0)
+    // Verify auto-rename updated meeting title with YYYY-MM-DD HH:mm prefix and renamed audio files
+    expect(completed.title).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 确认星云平台报价$/)
+    expect(completed.audioFiles.mic?.filePath.replace(/\\/g, '/')).toMatch(/确认星云平台报价_mic\.wav$/)
+    expect(completed.audioFiles.system?.filePath.replace(/\\/g, '/')).toMatch(/确认星云平台报价_system\.wav$/)
 
     // Verify 2-stage Map-Reduce path when transcript exceeds singlePassCharBudget
     let mapCalls = 0
