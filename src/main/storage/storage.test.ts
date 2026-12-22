@@ -143,19 +143,30 @@ describe('Storage paths & ConfigStore', () => {
     const zeroSilence = store.update({ detection: { silenceAutoStopMinutes: 0 } })
     expect(zeroSilence.detection.silenceAutoStopMinutes).toBe(0)
 
-    // Legacy config.json containing removed `temperature` field loads cleanly without error
+    // Legacy v1 config.json containing removed `temperature` & legacy `business-client` default migrates cleanly to v2 `auto`
     const rawDisk = JSON.parse(readFileSync(store.getConfigPath(), 'utf8')) as Record<string, unknown>
+    rawDisk.version = 1
     ;(rawDisk.ai as Record<string, unknown>).temperature = 0.7
+    ;(rawDisk.ai as Record<string, unknown>).defaultTemplateId = 'business-client'
     writeFileSync(store.getConfigPath(), JSON.stringify(rawDisk, null, 2))
     const reloaded = new ConfigStore({ dataRoot: root }).get()
+    expect(reloaded.version).toBe(2)
     expect(reloaded.recordingMode).toBe('auto')
     expect(reloaded.detection.silenceAutoStopMinutes).toBe(0)
+    expect(reloaded.ai.defaultTemplateId).toBe('auto')
     expect('temperature' in reloaded.ai).toBe(false)
+
+    // Explicit v2 user choice of 'business-client' is preserved across reloads
+    store.reload()
+    store.update({ ai: { defaultTemplateId: 'business-client' } })
+    const explicitReloaded = new ConfigStore({ dataRoot: root }).get()
+    expect(explicitReloaded.ai.defaultTemplateId).toBe('business-client')
 
     // Reset restores factory defaults
     const resetCfg = store.reset()
     expect(resetCfg.recordingMode).toBe('ask')
     expect(resetCfg.asr.chunkSeconds).toBe(120)
+    expect(resetCfg.ai.defaultTemplateId).toBe('auto')
     expect(resetCfg.ai.autoRenameTitle).toBe(true)
   })
 })
@@ -465,7 +476,7 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
 
     const seeded = templates.list()
     expect(seeded).toHaveLength(4)
-    expect(seeded[0].id).toBe('business-client')
+    expect(seeded[0].id).toBe('general-meeting')
     expect(seeded.every((t) => t.isBuiltIn)).toBe(true)
 
     expect(() => templates.delete('business-client')).toThrow(/built-in/i)

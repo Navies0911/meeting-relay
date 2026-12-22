@@ -17,7 +17,7 @@ describe('Meeting Relay scaffold & shared contracts smoke test', () => {
     expect(cfg.locale).toBe('zh-CN')
     expect(cfg.theme).toBe('light')
     expect(cfg.asr.chunkSeconds).toBeGreaterThanOrEqual(60)
-    expect(cfg.ai.defaultTemplateId).toBe('business-client')
+    expect(cfg.ai.defaultTemplateId).toBe('auto')
 
     for (const preset of MEETING_APP_PRESETS) {
       expect(cfg.detection.appRules[preset.id]).toBeDefined()
@@ -50,6 +50,7 @@ describe('Meeting Relay scaffold & shared contracts smoke test', () => {
       ])
     )
     expect(BUILT_IN_SUMMARY_TEMPLATES).toHaveLength(4)
+    expect(BUILT_IN_SUMMARY_TEMPLATES[0].id).toBe('general-meeting')
     expect(IPC_CHANNELS.MEETINGS_SEARCH).toBe('meetings:search')
   })
 

@@ -8,7 +8,7 @@ export const I18N_MESSAGES = {
   'zh-CN': {
     // App Shell & Navigation
     'app.name': 'Meeting Relay',
-    'app.tagline': '纯本地商务会议录制、转写与 AI 纪要助手',
+    'app.tagline': '纯本地跨平台会议录制、转写与 AI 纪要助手',
     'nav.meetings': '会议工作台',
     'nav.corpus': '语料与关键词库',
     'nav.settings': '设置中心',
@@ -122,9 +122,6 @@ export const I18N_MESSAGES = {
     'settings.locale': '界面语言',
     'settings.launchAtLogin': '开机自启动',
     'settings.minimizeToTray': '关闭窗口时最小化到系统托盘',
-    'settings.aboutAttributionTitle': '开源参考与致谢',
-    'settings.aboutAttributionBody':
-      'Meeting Relay 采用 Clean-Room（净室重构）独立实现并以 MIT License 开源，在产品交互、双轨音频采集、会议自动感知状态机与防幻觉机制方面深度参考了开源项目 stevyhacker/LokalBot，谨此致谢。',
 
     // Tray
     'tray.open': '打开 Meeting Relay',
@@ -136,7 +133,7 @@ export const I18N_MESSAGES = {
   'en-US': {
     // App Shell & Navigation
     'app.name': 'Meeting Relay',
-    'app.tagline': 'Local-first business meeting recorder, transcriber & AI summarizer',
+    'app.tagline': 'Local-first cross-platform meeting recorder, transcriber & AI summarizer',
     'nav.meetings': 'Meetings',
     'nav.corpus': 'Vocabulary & Corpus',
     'nav.settings': 'Settings',
@@ -254,9 +251,6 @@ export const I18N_MESSAGES = {
     'settings.locale': 'Language',
     'settings.launchAtLogin': 'Launch at login',
     'settings.minimizeToTray': 'Minimize to system tray on close',
-    'settings.aboutAttributionTitle': 'Open-Source Attribution',
-    'settings.aboutAttributionBody':
-      'Meeting Relay is a clean-room MIT-licensed reimplementation inspired by stevyhacker/LokalBot for local-first dual-track recording, meeting auto-detection state machines, and prompt-echo hallucination filtering.',
 
     // Tray
     'tray.open': 'Open Meeting Relay',

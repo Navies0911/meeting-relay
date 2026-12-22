@@ -12,6 +12,7 @@ import { getMeetingStatusLabel, t } from '../../../shared/i18n'
 import type {
   LocaleCode,
   MeetingRecord,
+  PipelineProgressEvent,
   SearchResult
 } from '../../../shared/types'
 import {
@@ -32,6 +33,7 @@ interface MeetingListProps {
   loading: boolean
   selectedMeetingId: string | null
   onSelectMeeting: (meetingId: string, jumpToSec?: number) => void
+  pipelineByMeeting: Record<string, PipelineProgressEvent>
   locale: LocaleCode
   isRecording: boolean
   recordingBusy: boolean
@@ -74,6 +76,7 @@ export function MeetingList({
   loading,
   selectedMeetingId,
   onSelectMeeting,
+  pipelineByMeeting,
   locale,
   isRecording,
   recordingBusy,
@@ -171,9 +174,9 @@ export function MeetingList({
   }
 
   return (
-    <section className="flex h-full w-[312px] shrink-0 flex-col border-r border-[#E6EAF2] bg-[#F5F7FB]/80 dark:border-white/[0.07] dark:bg-[#0E121B]">
+    <section className="flex h-full w-[272px] shrink-0 flex-col border-r border-[#E6EAF2] bg-[#F5F7FB]/80 xl:w-[312px] dark:border-white/[0.07] dark:bg-[#0E121B]">
       {/* Search + Compact Action Bar */}
-      <div className="flex flex-col gap-2.5 border-b border-[#E6EAF2] bg-white/90 p-3.5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
+      <div className="relative z-10 flex flex-col gap-2.5 border-b border-[#E6EAF2] bg-white/90 p-3.5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#9CA3AF]" />
           <input
@@ -242,7 +245,7 @@ export function MeetingList({
       </div>
 
       {/* Scrollable Meeting List or Search Results */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
+      <div className="relative z-0 min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
         {query.trim() ? (
           // Search Results Mode
           <div className="flex flex-col gap-2">
@@ -351,10 +354,26 @@ export function MeetingList({
                 <div className="flex flex-col gap-1.5">
                   {group.items.map((meeting) => {
                     const isSelected = meeting.id === selectedMeetingId
+                    const livePipe = pipelineByMeeting[meeting.id]
                     const isBusyStatus =
                       meeting.status === 'transcribing' ||
                       meeting.status === 'summarizing' ||
                       meeting.status === 'recording'
+                    const livePct =
+                      livePipe && livePipe.stage !== 'done' && livePipe.stage !== 'error'
+                        ? Math.round(Math.max(1, Math.min(99, livePipe.progress)))
+                        : null
+                    const statusLabel =
+                      livePct !== null &&
+                      (meeting.status === 'transcribing' ||
+                        ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
+                          livePipe?.stage ?? ''
+                        ))
+                        ? ui(locale, 'pipeline.listTranscribing', { pct: livePct })
+                        : livePct !== null &&
+                            (meeting.status === 'summarizing' || livePipe?.stage === 'summarizing')
+                          ? ui(locale, 'pipeline.listSummarizing', { pct: livePct })
+                          : getMeetingStatusLabel(locale, meeting.status)
                     return (
                       <button
                         key={meeting.id}
@@ -376,12 +395,12 @@ export function MeetingList({
                             {meeting.title}
                           </div>
                           <span
-                            className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${getStatusPillClass(meeting.status)}`}
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums ${getStatusPillClass(meeting.status)}`}
                           >
                             {isBusyStatus && (
                               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
                             )}
-                            {getMeetingStatusLabel(locale, meeting.status)}
+                            {statusLabel}
                           </span>
                         </div>
 

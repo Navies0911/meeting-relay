@@ -624,12 +624,16 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
     capturedRequests = []
     const openAiSummary = await pipeline.summarize({ meetingId: meeting.id })
     expect(openAiSummary.status).toBe('completed')
+    expect(openAiSummary.summaryTemplateId).toBeTruthy()
+    expect(openAiSummary.summaryTemplateId).not.toBe('auto')
     expect(openAiSummary.summaryMarkdown).toContain('**OceanBase**')
     expect(openAiSummary.summaryMarkdown).toContain('[00:02]')
     expect(streamChunks.filter((c) => !c.done).length).toBeGreaterThanOrEqual(3)
     expect(streamChunks[streamChunks.length - 1]?.done).toBe(true)
 
-    const openAiReq = capturedRequests.find((r) => r.url === '/v1/chat/completions')
+    const openAiReq = capturedRequests.find(
+      (r) => r.url === '/v1/chat/completions' && r.json?.stream === true
+    )
     expect(openAiReq?.headers.authorization).toBe(`Bearer ${aiSecret}`)
     const openAiMessages = openAiReq?.json?.messages as Array<{ role: string; content: string }>
     expect(openAiMessages[0].role).toBe('system')
@@ -656,7 +660,9 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
     expect(anthropicSummary.summaryMarkdown).toContain('Anthropic Claude 纪要')
     expect(anthropicSummary.summaryMarkdown).toContain('**OceanBase**')
 
-    const anthropicReq = capturedRequests.find((r) => r.url === '/v1/messages')
+    const anthropicReq = capturedRequests.find(
+      (r) => r.url === '/v1/messages' && r.json?.stream === true
+    )
     expect(anthropicReq?.headers['x-api-key']).toBe(aiSecret)
     expect(anthropicReq?.headers['anthropic-version']).toBe('2023-06-01')
     expect(String(anthropicReq?.json?.system ?? '')).toContain('OceanBase')
@@ -933,13 +939,14 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
     expect(aiModels.models.map((m) => m.id)).not.toContain('gemini-transcribe-1')
 
     // 2. Import audio & run Gemini Transcribe -> Gemini Summarize -> Auto-rename
-    const srcWav = join(ws.dataRoot, 'client-call.wav')
+    const srcWav = join(ws.dataRoot, 'weekly-sync.wav')
     writeFileSync(srcWav, makeSpeechToneWav(3.5, 0.25))
     const imported = ws.meetingRepo.importAudio({ filePath: srcWav })
     expect(imported.dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/\d{4}-\d{2}-\d{2}\//)
 
     const completed = await pipeline.transcribe({ meetingId: imported.id })
     expect(completed.status).toBe('completed')
+    expect(completed.summaryTemplateId).toBe('general-meeting')
     expect(completed.segments).toHaveLength(2)
     expect(completed.segments[0].speaker).toBe('说话人 1')
     expect(completed.segments[1].speaker).toBe('说话人 2')

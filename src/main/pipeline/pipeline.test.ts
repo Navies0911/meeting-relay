@@ -21,12 +21,14 @@ import {
   encodeWavPcm16,
   isPromptEcho,
   mergeAndPostProcessTranscript,
+  parseSelectedTemplateId,
   resolveAnthropicMessagesEndpoint,
   resolveAsrEndpoint,
   resolveGeminiChatEndpoint,
   resolveGeminiInteractionsEndpoint,
   resolveOpenAiChatEndpoint,
   sanitizeGeneratedTopic,
+  selectTemplateByHeuristic,
   suppressCrossTrackBleed,
   type FetchLike
 } from './index'
@@ -524,6 +526,62 @@ describe('AsrClient & AiClient', () => {
       '华东客户 OceanBase 报价对齐'
     )
     expect(sanitizeGeneratedTopic('OK')).toBe('')
+
+    // 4. Smart auto-template matcher defaults to general-meeting for ordinary topics & matches specialized/custom templates
+    const db = new MeetingDatabase(':memory:')
+    const tplService = new TemplateService(db)
+    const customInterview = tplService.save({
+      name: '面试评估纪要',
+      description: '候选人面试评价与录用建议',
+      systemPrompt: '你是资深面试官',
+      userPromptTemplate: '{{transcript}}'
+    })
+    const allTpls = tplService.list()
+
+    expect(parseSelectedTemplateId('`requirements-review`', allTpls)?.id).toBe('requirements-review')
+    expect(parseSelectedTemplateId('Template ID: general-meeting', allTpls)?.id).toBe('general-meeting')
+    expect(parseSelectedTemplateId('OK', allTpls)).toBeNull()
+
+    // Ordinary / casual meetings MUST stay general-meeting (never misclassified as business-client)
+    expect(
+      selectTemplateByHeuristic(
+        { title: '2026-12-21 17:56 第一人称游戏体验复盘', transcriptExcerpt: '大家聊聊新版本关卡手感和操作节奏。' },
+        allTpls
+      ).id
+    ).toBe('general-meeting')
+    expect(
+      selectTemplateByHeuristic(
+        { title: '周五例会同步', transcriptExcerpt: '各自同步一下本周进度和下周安排。' },
+        allTpls
+      ).id
+    ).toBe('general-meeting')
+
+    // Specialized scenes match accurately
+    expect(
+      selectTemplateByHeuristic(
+        { title: '订单模块需求评审与技术方案对齐', transcriptExcerpt: '确认 PRD 范围边界、接口设计与研发排期。' },
+        allTpls
+      ).id
+    ).toBe('requirements-review')
+    expect(
+      selectTemplateByHeuristic(
+        { title: '华东客户商务洽谈', transcriptExcerpt: '客户核对年度报价单、SLA 与合同条款。' },
+        allTpls
+      ).id
+    ).toBe('business-client')
+    expect(
+      selectTemplateByHeuristic(
+        { title: '大客户商机复盘', transcriptExcerpt: '梳理采购预算、决策链与客户异议处理。' },
+        allTpls
+      ).id
+    ).toBe('sales-followup')
+    expect(
+      selectTemplateByHeuristic(
+        { title: '前端候选人面试评估', transcriptExcerpt: '评估算法基础与项目经历。' },
+        allTpls
+      ).id
+    ).toBe(customInterview.id)
+    db.close()
   })
 })
 

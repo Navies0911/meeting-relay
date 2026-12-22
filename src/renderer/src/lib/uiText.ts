@@ -80,6 +80,15 @@ const UI_DICT = {
     'detail.openSettingsAi': '前往配置 AI API',
     'detail.recordingInProgressTitle': '正在双轨录制中',
     'detail.recordingInProgressBody': '停止录制后即可回放双轨波形、发起语音转写与生成 AI 纪要。',
+    'pipeline.stepTranscribe': '正在转写',
+    'pipeline.stepTranscribeDone': '转写已完成',
+    'pipeline.stepSummarize': '正在 AI 润色总结',
+    'pipeline.stepSummarizeWaiting': '等待转写完成后 AI 润色总结',
+    'pipeline.listTranscribing': '转写 {pct}%',
+    'pipeline.listSummarizing': '润色 {pct}%',
+    'template.autoName': '智能自动匹配（默认通用会议）',
+    'template.autoShort': '智能自动匹配',
+    'template.autoDesc': '根据会议标题与转写内容自动挑选最合适模板；普通会议默认使用「通用会议纪要」。',
 
     // Audio Player
     'player.mixed': '混合双轨',
@@ -94,7 +103,8 @@ const UI_DICT = {
     'player.singleTrackMe': '单轨（麦克风）',
 
     // Summary View
-    'summary.streaming': 'AI 正在流式生成纪要…',
+    'summary.streaming': '正在 AI 润色总结…',
+    'summary.transcribingWait': '正在转写音频，完成后将自动进入 AI 润色总结…',
     'summary.copyMarkdown': '复制 Markdown',
     'summary.generateNow': '立即生成 AI 纪要',
     'summary.needTranscriptHint': '需先完成语音转写，才能生成结构化 AI 纪要。',
@@ -256,7 +266,7 @@ const UI_DICT = {
 
     // Templates Manager
     'settings.templatesTitle': 'AI 纪要 Prompt 模板管理',
-    'settings.templatesSubtitle': '内置 4 套商务场景模板，支持自定义新建或编辑提示词。',
+    'settings.templatesSubtitle': '默认按会议内容智能匹配（普通会议采用通用纪要），内置 4 套场景模板并支持自定义。',
     'settings.newTemplate': '新建模板',
     'settings.resetTemplates': '恢复内置默认',
     'settings.builtInBadge': '内置',
@@ -277,8 +287,9 @@ const UI_DICT = {
     'settings.privacyTitle': '100% 本地优先 · 零云同步',
     'settings.privacyBody':
       '所有会议录音、SQLite 全文索引、语料库与 Markdown 笔记均只保存在你的本地硬盘中。API 密钥使用操作系统级加密存储（DPAPI / Keychain / Secret Service），仅在你主动发起转写或总结时直连你配置的模型接口。',
-    'settings.openSourceRepo': 'Meeting Relay 开源仓库',
-    'settings.lokalbotLink': '访问 stevyhacker/LokalBot',
+    'settings.openSourceRepo': '查看项目仓库',
+    'settings.aboutTitle': '关于 Meeting Relay',
+    'settings.aboutDesc': '纯本地、跨平台会议录制、高精度语音转写与 AI 纪要整理桌面应用。',
     'settings.runtimeInfo': '运行环境与版本信息',
     'settings.resetAllBtn': '恢复默认配置'
   },
@@ -356,6 +367,15 @@ const UI_DICT = {
     'detail.openSettingsAi': 'Configure AI API',
     'detail.recordingInProgressTitle': 'Dual-track recording in progress',
     'detail.recordingInProgressBody': 'Stop recording to play back dual-track audio, transcribe, and generate an AI summary.',
+    'pipeline.stepTranscribe': 'Transcribing',
+    'pipeline.stepTranscribeDone': 'Transcription complete',
+    'pipeline.stepSummarize': 'AI Polishing & Summarizing',
+    'pipeline.stepSummarizeWaiting': 'Waiting to polish & summarize',
+    'pipeline.listTranscribing': 'ASR {pct}%',
+    'pipeline.listSummarizing': 'AI {pct}%',
+    'template.autoName': 'Auto-Match (Default: General Meeting)',
+    'template.autoShort': 'Auto-Match',
+    'template.autoDesc': 'Automatically picks the best template from the meeting title and transcript, defaulting to General Meeting Notes.',
 
     // Audio Player
     'player.mixed': 'Mixed',
@@ -370,7 +390,8 @@ const UI_DICT = {
     'player.singleTrackMe': 'Single Track (Microphone)',
 
     // Summary View
-    'summary.streaming': 'Streaming AI summary…',
+    'summary.streaming': 'AI polishing & summarizing…',
+    'summary.transcribingWait': 'Transcribing audio — AI summary will start automatically once ready…',
     'summary.copyMarkdown': 'Copy Markdown',
     'summary.generateNow': 'Generate AI Summary',
     'summary.needTranscriptHint': 'Transcribe the meeting first to generate an AI summary.',
@@ -535,7 +556,7 @@ const UI_DICT = {
 
     // Templates Manager
     'settings.templatesTitle': 'Summary Prompt Templates',
-    'settings.templatesSubtitle': '4 built-in business templates plus unlimited custom prompts.',
+    'settings.templatesSubtitle': 'Smart auto-matching defaults to General Meeting Notes; 4 built-in templates plus custom prompts.',
     'settings.newTemplate': 'New Template',
     'settings.resetTemplates': 'Reset Built-ins',
     'settings.builtInBadge': 'Built-in',
@@ -556,8 +577,9 @@ const UI_DICT = {
     'settings.privacyTitle': '100% Local-First · Zero Cloud Sync',
     'settings.privacyBody':
       'Recordings, SQLite FTS5 search index, vocabulary corpus, and Markdown notes live strictly on your local disk. API keys are encrypted via OS secure storage and sent only directly to the ASR/AI endpoints you configure.',
-    'settings.openSourceRepo': 'Meeting Relay Repository',
-    'settings.lokalbotLink': 'Visit stevyhacker/LokalBot',
+    'settings.openSourceRepo': 'Project Repository',
+    'settings.aboutTitle': 'About Meeting Relay',
+    'settings.aboutDesc': 'Local-first cross-platform desktop app for meeting recording, transcription, and AI summaries.',
     'settings.runtimeInfo': 'Version & Runtime',
     'settings.resetAllBtn': 'Reset Default Config'
   }

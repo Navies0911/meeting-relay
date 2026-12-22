@@ -145,7 +145,7 @@ export function Sidebar({
         : t(locale, 'settings.themeSystem')
 
   return (
-    <aside className="flex h-full w-[216px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-4 select-none dark:border-white/[0.07] dark:bg-[#10141F]">
+    <aside className="flex h-full w-[196px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-4 select-none xl:w-[216px] dark:border-white/[0.07] dark:bg-[#10141F]">
       {/* Brand mark */}
       <div className="mb-5 flex items-center gap-2.5 px-2">
         <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#5B54F0] via-[#4F46E5] to-[#7C3AED] text-white shadow-md shadow-indigo-500/25 ring-1 ring-white/20">
@@ -171,7 +171,7 @@ export function Sidebar({
             {t(locale, 'app.name')}
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
-            <span className="font-mono">v{appInfo?.version ?? '0.2.0'}</span>
+            <span className="font-mono">v{appInfo?.version ?? '0.3.0'}</span>
             <span className="text-slate-300 dark:text-slate-700">·</span>
             <span className="rounded bg-emerald-500/10 px-1 py-0.25 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
               Local

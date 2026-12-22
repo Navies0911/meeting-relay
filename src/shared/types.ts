@@ -530,7 +530,6 @@ export interface AppInfo {
   platform: string
   arch: string
   dataRoot: string
-  attributionUrl: string
 }
 
 export interface NavigateEventPayload {

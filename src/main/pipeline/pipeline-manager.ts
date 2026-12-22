@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { AUTO_SUMMARY_TEMPLATE_ID, DEFAULT_FALLBACK_TEMPLATE_ID } from '@shared/presets'
 import type {
   AiModelListOptions,
   AiTestOptions,
@@ -313,6 +314,214 @@ export function extractFallbackTopicFromSummary(summaryMarkdown: string): string
   return ''
 }
 
+function getShortTemplateName(name: string): string {
+  const idx = name.indexOf(' / ')
+  return (idx > 0 ? name.slice(0, idx) : name).trim()
+}
+
+export function parseSelectedTemplateId(
+  raw: string,
+  templates: readonly SummaryTemplate[]
+): SummaryTemplate | null {
+  if (!raw || templates.length === 0) return null
+  const cleaned = raw
+    .trim()
+    .replace(/^```[\w-]*\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/^(?:template(?:\s*id)?|模板\s*(?:id)?)\s*[:：]\s*/i, '')
+    .replace(/^["'`「」《》【】\[\]()（）]+|["'`「」《》【】\[\]()（）.,。!！?？]+$/g, '')
+    .trim()
+    .toLowerCase()
+
+  if (!cleaned) return null
+
+  // 1. Exact ID match
+  const exact = templates.find((t) => t.id.toLowerCase() === cleaned)
+  if (exact) return exact
+
+  // 2. First line exact ID match
+  const firstLine = cleaned.split(/\r?\n/)[0]?.trim() ?? ''
+  const firstLineExact = templates.find((t) => t.id.toLowerCase() === firstLine)
+  if (firstLineExact) return firstLineExact
+
+  // 3. Unique ID mentioned inside reply text
+  const mentioned = templates.filter((t) => {
+    const idLower = t.id.toLowerCase()
+    const escaped = idLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(^|[^a-z0-9_-])${escaped}([^a-z0-9_-]|$)`, 'i').test(cleaned)
+  })
+  if (mentioned.length === 1) {
+    return mentioned[0]
+  }
+
+  return null
+}
+
+function scoreSignals(
+  textLower: string,
+  titleLower: string,
+  strongPhrases: readonly string[],
+  secondaryCues: readonly string[]
+): number {
+  let score = 0
+  for (const phrase of strongPhrases) {
+    if (titleLower.includes(phrase)) {
+      score += 3
+    } else if (textLower.includes(phrase)) {
+      score += 2
+    }
+  }
+  for (const cue of secondaryCues) {
+    if (titleLower.includes(cue)) {
+      score += 2
+    } else if (textLower.includes(cue)) {
+      score += 1
+    }
+  }
+  return score
+}
+
+/**
+ * Conservative heuristic template matcher:
+ * Always defaults to `general-meeting` for ordinary meetings, casual chats, or ambiguous topics;
+ * only picks a specialized template when strong domain signals are unmistakably present.
+ */
+export function selectTemplateByHeuristic(
+  input: { title: string; transcriptExcerpt: string; notes?: string },
+  templates: readonly SummaryTemplate[]
+): SummaryTemplate {
+  const fallback =
+    templates.find((t) => t.id === DEFAULT_FALLBACK_TEMPLATE_ID) ?? templates[0]
+  if (!fallback || templates.length <= 1) {
+    return fallback
+  }
+
+  const titleLower = (input.title || '').toLowerCase()
+  const bodyLower = `${input.transcriptExcerpt || ''}\n${input.notes || ''}`.toLowerCase()
+  const combinedLower = `${titleLower}\n${bodyLower}`
+
+  let bestTemplate: SummaryTemplate = fallback
+  let bestScore = 0
+
+  for (const tpl of templates) {
+    if (tpl.id === DEFAULT_FALLBACK_TEMPLATE_ID) continue
+
+    let score = 0
+    if (tpl.id === 'requirements-review') {
+      score = scoreSignals(
+        combinedLower,
+        titleLower,
+        [
+          '需求评审',
+          '方案评审',
+          '技术方案评审',
+          '架构评审',
+          '产品评审',
+          '交付验收',
+          'prd review',
+          'design review',
+          'architecture review',
+          'rfc review'
+        ],
+        [
+          'prd',
+          '技术方案',
+          '接口设计',
+          'api设计',
+          '原型图',
+          '排期里程碑',
+          '联调',
+          '上线验收',
+          'out of scope',
+          '系统架构',
+          '研发排期'
+        ]
+      )
+    } else if (tpl.id === 'sales-followup') {
+      score = scoreSignals(
+        combinedLower,
+        titleLower,
+        [
+          '销售跟进',
+          '商机复盘',
+          '商机推进',
+          '销售线索',
+          '跟进邮件',
+          'bant',
+          'meddic',
+          'sales follow-up',
+          'deal review',
+          'sales pipeline'
+        ],
+        [
+          '商机',
+          '线索',
+          '成单',
+          '签单',
+          '采购预算',
+          '决策链',
+          '异议处理',
+          '客户异议',
+          '竞品对比',
+          '销售漏斗'
+        ]
+      )
+    } else if (tpl.id === 'business-client') {
+      score = scoreSignals(
+        combinedLower,
+        titleLower,
+        [
+          '商务洽谈',
+          '商务沟通',
+          '商务对接',
+          '客户对接',
+          '商务合作',
+          '年度采购',
+          '合作协议',
+          '商务条款',
+          'client business',
+          'commercial negotiation'
+        ],
+        [
+          '报价单',
+          '报价方案',
+          '年度报价',
+          '私有化报价',
+          '合同条款',
+          '付款方式',
+          'sla',
+          '甲乙双方',
+          '招投标',
+          '采购合同',
+          '客户诉求',
+          '框架协议',
+          '客户预算'
+        ]
+      )
+    } else if (!tpl.isBuiltIn) {
+      // Match user custom templates by their meaningful name stem
+      const stem = getShortTemplateName(tpl.name)
+        .replace(/(?:模板|纪要|总结|会议|template|notes|summary)/gi, '')
+        .trim()
+        .toLowerCase()
+      if (stem.length >= 2) {
+        if (titleLower.includes(stem)) {
+          score += 3
+        } else if (bodyLower.includes(stem)) {
+          score += 2
+        }
+      }
+    }
+
+    if (score >= 2 && score > bestScore) {
+      bestScore = score
+      bestTemplate = tpl
+    }
+  }
+
+  return bestTemplate
+}
+
 function buildSummarySystemPrompt(
   template: SummaryTemplate,
   aiGlossary: string,
@@ -559,47 +768,77 @@ export class PipelineManager extends EventEmitter {
         : []
       const hasDualTracks = Boolean(micPath && sysPath)
       let completedChunks = 0
+      let currentProgress = 18
       this.emitProgress(
         meetingId,
         jobId,
         'transcribing',
-        18,
-        `正在调用 ASR 转写（共 ${tasks.length} 个音频分段）…`,
+        currentProgress,
+        `正在转写音频（共 ${tasks.length} 个分段）…`,
         `0 / ${tasks.length}`
       )
 
-      const chunkSegmentLists = await runWithConcurrency(
-        tasks,
-        this.asrConcurrency,
-        async (task) => {
-          const segs = await this.asrClient.transcribeChunk(task.chunk, task.track, {
-            protocol: config.asr.protocol,
-            baseUrl: config.asr.baseUrl,
-            model: config.asr.model,
-            apiKey: asrApiKey,
-            language: config.asr.language,
-            prompt: injectedPrompt,
-            customVocabulary,
-            customHeaders: config.asr.customHeaders,
-            requestVerboseJson: config.asr.requestVerboseJson,
-            enableDiarization: config.asr.enableDiarization && !(hasDualTracks && task.track === 'mic'),
-            locale: config.locale,
-            signal: controller.signal
-          })
-          completedChunks++
-          const pct = Math.round(18 + (completedChunks / tasks.length) * 64)
+      // Smooth monotonic progress ticker while waiting on network ASR responses
+      const asrTicker = setInterval(() => {
+        if (controller.signal.aborted) return
+        const nextMilestone = Math.min(
+          81,
+          Math.round(18 + ((completedChunks + 0.85) / tasks.length) * 64)
+        )
+        if (currentProgress < nextMilestone) {
+          currentProgress++
           this.emitProgress(
             meetingId,
             jobId,
             'transcribing',
-            pct,
+            currentProgress,
             `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
-            task.chunk.fileName
+            `${completedChunks} / ${tasks.length}`
           )
-          return segs
-        },
-        controller.signal
-      )
+        }
+      }, 750)
+
+      let chunkSegmentLists: RawAsrSegment[][]
+      try {
+        chunkSegmentLists = await runWithConcurrency(
+          tasks,
+          this.asrConcurrency,
+          async (task) => {
+            const segs = await this.asrClient.transcribeChunk(task.chunk, task.track, {
+              protocol: config.asr.protocol,
+              baseUrl: config.asr.baseUrl,
+              model: config.asr.model,
+              apiKey: asrApiKey,
+              language: config.asr.language,
+              prompt: injectedPrompt,
+              customVocabulary,
+              customHeaders: config.asr.customHeaders,
+              requestVerboseJson: config.asr.requestVerboseJson,
+              enableDiarization: config.asr.enableDiarization && !(hasDualTracks && task.track === 'mic'),
+              locale: config.locale,
+              signal: controller.signal
+            })
+            completedChunks++
+            const pct = Math.max(
+              currentProgress,
+              Math.round(18 + (completedChunks / tasks.length) * 64)
+            )
+            currentProgress = pct
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              pct,
+              `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
+              task.chunk.fileName
+            )
+            return segs
+          },
+          controller.signal
+        )
+      } finally {
+        clearInterval(asrTicker)
+      }
 
       const allRawSegments: RawAsrSegment[] = chunkSegmentLists.flat()
 
@@ -717,15 +956,19 @@ export class PipelineManager extends EventEmitter {
       throw new Error('未配置 AI API Key，请前往「设置 -> AI 总结与模板」填写。/ AI API key is not configured.')
     }
 
-    const requestedTemplateId = options.templateId?.trim() || config.ai.defaultTemplateId
-    const template =
-      this.templateService.get(requestedTemplateId) ??
-      this.templateService.get('business-client') ??
-      this.templateService.list()[0]
-
-    if (!template) {
+    const requestedTemplateId =
+      options.templateId?.trim() || config.ai.defaultTemplateId || AUTO_SUMMARY_TEMPLATE_ID
+    const allTemplates = this.templateService.list()
+    if (allTemplates.length === 0) {
       throw new Error('No summary templates available')
     }
+
+    const isAutoTemplate = requestedTemplateId.toLowerCase() === AUTO_SUMMARY_TEMPLATE_ID
+    const defaultFallbackTemplate =
+      this.templateService.get(DEFAULT_FALLBACK_TEMPLATE_ID) ?? allTemplates[0]
+    let template: SummaryTemplate = isAutoTemplate
+      ? defaultFallbackTemplate
+      : (this.templateService.get(requestedTemplateId) ?? defaultFallbackTemplate)
 
     const controller = new AbortController()
     const jobId = randomUUID()
@@ -745,7 +988,6 @@ export class PipelineManager extends EventEmitter {
         errorMessage: null
       })
       this.emitMeetingUpdated(updatedRec)
-      this.emitProgress(meetingId, jobId, 'summarizing', 10, `正在使用「${template.name}」生成 AI 纪要…`)
 
       const defaultSpeakers =
         config.locale === 'en-US'
@@ -756,6 +998,47 @@ export class PipelineManager extends EventEmitter {
         meeting.segments.length > 0
           ? formatTranscriptForLlm(meeting.segments, meeting.speakerAliases, defaultSpeakers)
           : '(无语音转写文本，请结合用户备注生成纪要)'
+
+      let currentSummaryPct = 6
+      if (isAutoTemplate) {
+        this.emitProgress(
+          meetingId,
+          jobId,
+          'summarizing',
+          currentSummaryPct,
+          '正在根据会议标题与转写内容智能匹配纪要模板…'
+        )
+        template = await this.selectAutoSummaryTemplate(
+          {
+            title: meeting.title,
+            transcriptExcerpt: formattedTranscript.slice(0, 2200),
+            notes: meeting.notesMarkdown
+          },
+          allTemplates,
+          config,
+          aiApiKey,
+          controller.signal
+        )
+        currentSummaryPct = 14
+        this.emitProgress(
+          meetingId,
+          jobId,
+          'summarizing',
+          currentSummaryPct,
+          `已智能匹配「${getShortTemplateName(template.name)}」，正在 AI 润色总结…`,
+          getShortTemplateName(template.name)
+        )
+      } else {
+        currentSummaryPct = 10
+        this.emitProgress(
+          meetingId,
+          jobId,
+          'summarizing',
+          currentSummaryPct,
+          `正在使用「${getShortTemplateName(template.name)}」进行 AI 润色总结…`,
+          getShortTemplateName(template.name)
+        )
+      }
 
       const corpusPreview = config.ai.enableCorpusGlossary
         ? this.corpusService.previewInjection()
@@ -768,6 +1051,7 @@ export class PipelineManager extends EventEmitter {
       )
 
       let finalSummary = ''
+      const shortTplName = getShortTemplateName(template.name)
 
       if (formattedTranscript.length <= this.singlePassCharBudget) {
         // Single-pass streaming summarization
@@ -781,52 +1065,84 @@ export class PipelineManager extends EventEmitter {
           customPrompt: options.customPrompt
         })
 
-        let lastProgressEmit = Date.now()
-        finalSummary = await this.aiClient.streamChat(
-          {
-            provider: config.ai.provider,
-            baseUrl: config.ai.baseUrl,
-            model: config.ai.model,
-            apiKey: aiApiKey,
-            systemPrompt,
-            userPrompt,
-            maxTokens: config.ai.maxTokens,
-            customHeaders: config.ai.customHeaders,
-            signal: controller.signal
-          },
-          {
-            onDelta: (delta, accumulated) => {
-              this.emitSummaryStream({
-                meetingId,
-                templateId: template.id,
-                delta,
-                accumulated,
-                done: false
-              })
-              const now = Date.now()
-              if (now - lastProgressEmit >= 400) {
-                lastProgressEmit = now
-                const estProgress = Math.min(95, 20 + Math.floor(accumulated.length / 60))
-                this.emitProgress(meetingId, jobId, 'summarizing', estProgress, '正在流式生成 AI 纪要…')
+        let lastProgressEmit = 0
+        let receivedFirstToken = false
+        const expectedChars = Math.max(900, Math.min(3200, Math.round(formattedTranscript.length * 0.35)))
+        const waitTicker = setInterval(() => {
+          if (receivedFirstToken || controller.signal.aborted) return
+          if (currentSummaryPct < 32) {
+            currentSummaryPct++
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'summarizing',
+              currentSummaryPct,
+              `正在 AI 润色总结（${shortTplName}）…`,
+              shortTplName
+            )
+          }
+        }, 650)
+
+        try {
+          finalSummary = await this.aiClient.streamChat(
+            {
+              provider: config.ai.provider,
+              baseUrl: config.ai.baseUrl,
+              model: config.ai.model,
+              apiKey: aiApiKey,
+              systemPrompt,
+              userPrompt,
+              maxTokens: config.ai.maxTokens,
+              customHeaders: config.ai.customHeaders,
+              signal: controller.signal
+            },
+            {
+              onDelta: (delta, accumulated) => {
+                receivedFirstToken = true
+                this.emitSummaryStream({
+                  meetingId,
+                  templateId: template.id,
+                  delta,
+                  accumulated,
+                  done: false
+                })
+                const now = Date.now()
+                if (now - lastProgressEmit >= 160) {
+                  lastProgressEmit = now
+                  const ratio = Math.min(1, accumulated.length / expectedChars)
+                  const estProgress = Math.min(93, Math.round(20 + ratio * 73))
+                  currentSummaryPct = Math.max(currentSummaryPct, estProgress)
+                  this.emitProgress(
+                    meetingId,
+                    jobId,
+                    'summarizing',
+                    currentSummaryPct,
+                    `正在 AI 润色总结（${shortTplName}）…`,
+                    shortTplName
+                  )
+                }
               }
             }
-          }
-        )
+          )
+        } finally {
+          clearInterval(waitTicker)
+        }
       } else {
         // 2-Stage Map-Reduce for long meetings (> 48,000 chars)
         const chunks = splitTranscriptForMapReduce(formattedTranscript, this.mapChunkCharSize)
+        currentSummaryPct = Math.max(currentSummaryPct, 16)
         this.emitProgress(
           meetingId,
           jobId,
           'summarizing',
-          15,
-          `检测到超长会议，正在启动分段提炼（共 ${chunks.length} 段）…`,
+          currentSummaryPct,
+          `检测到超长会议，正在分段提炼（共 ${chunks.length} 段）…`,
           `Map 0 / ${chunks.length}`
         )
 
         const mapSystemPrompt = [
-          '你是一位严谨的商务会议分析师。你正在执行超长会议纪要的第一阶段（分段提炼）。',
-          '请从当前转写片段中完整、客观地提取：核心议题、客户诉求、报价/排期/数字细节、关键共识与决策、风险阻塞项、以及带负责人的行动项。',
+          '你是一位严谨的会议分析师。你正在执行超长会议纪要的第一阶段（分段提炼）。',
+          '请从当前转写片段中完整、客观地提取：核心议题、主要观点与诉求、关键数字与排期细节、已达成的共识与决策、风险阻塞项、以及带负责人的行动项。',
           '务必保留所有关键事实对应的 [MM:SS] 时间戳引用，切勿遗漏或编造事实。',
           corpusPreview.aiGlossary
             ? `## 领域术语表\n${corpusPreview.aiGlossary}`
@@ -853,13 +1169,17 @@ export class PipelineManager extends EventEmitter {
               signal: controller.signal
             })
             completedMaps++
-            const pct = Math.round(15 + (completedMaps / chunks.length) * 50)
+            const pct = Math.max(
+              currentSummaryPct,
+              Math.round(16 + (completedMaps / chunks.length) * 48)
+            )
+            currentSummaryPct = pct
             this.emitProgress(
               meetingId,
               jobId,
               'summarizing',
               pct,
-              `正在提炼超长会议分段（${completedMaps}/${chunks.length}）…`,
+              `正在分段提炼超长会议（${completedMaps}/${chunks.length}）…`,
               `Map ${completedMaps} / ${chunks.length}`
             )
             return `### 分段提炼 ${idx + 1} / ${chunks.length}\n${extracted.trim()}`
@@ -867,7 +1187,15 @@ export class PipelineManager extends EventEmitter {
           controller.signal
         )
 
-        this.emitProgress(meetingId, jobId, 'summarizing', 68, '正在汇总所有分段并流式生成最终纪要…')
+        currentSummaryPct = Math.max(currentSummaryPct, 66)
+        this.emitProgress(
+          meetingId,
+          jobId,
+          'summarizing',
+          currentSummaryPct,
+          `正在汇总并 AI 润色最终纪要（${shortTplName}）…`,
+          shortTplName
+        )
 
         const combinedExtracts = partialSummaries.join('\n\n')
         const reduceUserPrompt = renderSummaryUserPrompt(template.userPromptTemplate, {
@@ -880,7 +1208,7 @@ export class PipelineManager extends EventEmitter {
           customPrompt: options.customPrompt
         })
 
-        let lastProgressEmit = Date.now()
+        let lastProgressEmit = 0
         finalSummary = await this.aiClient.streamChat(
           {
             provider: config.ai.provider,
@@ -903,10 +1231,18 @@ export class PipelineManager extends EventEmitter {
                 done: false
               })
               const now = Date.now()
-              if (now - lastProgressEmit >= 400) {
+              if (now - lastProgressEmit >= 160) {
                 lastProgressEmit = now
-                const estProgress = Math.min(96, 70 + Math.floor(accumulated.length / 80))
-                this.emitProgress(meetingId, jobId, 'summarizing', estProgress, '正在流式输出最终汇总纪要…')
+                const estProgress = Math.min(93, 68 + Math.floor(accumulated.length / 75))
+                currentSummaryPct = Math.max(currentSummaryPct, estProgress)
+                this.emitProgress(
+                  meetingId,
+                  jobId,
+                  'summarizing',
+                  currentSummaryPct,
+                  `正在 AI 润色汇总最终纪要（${shortTplName}）…`,
+                  shortTplName
+                )
               }
             }
           }
@@ -991,6 +1327,66 @@ export class PipelineManager extends EventEmitter {
     } finally {
       this.activeJobs.delete(meetingId)
     }
+  }
+
+  private async selectAutoSummaryTemplate(
+    input: { title: string; transcriptExcerpt: string; notes: string },
+    templates: SummaryTemplate[],
+    config: ReturnType<ConfigStore['get']>,
+    aiApiKey: string | null,
+    signal?: AbortSignal
+  ): Promise<SummaryTemplate> {
+    const fallback =
+      templates.find((t) => t.id === DEFAULT_FALLBACK_TEMPLATE_ID) ?? templates[0]
+    if (templates.length <= 1) {
+      return fallback
+    }
+
+    const templateCatalog = templates
+      .map((tpl) => `- ${tpl.id}: ${tpl.name} — ${tpl.description.slice(0, 120)}`)
+      .join('\n')
+
+    const systemPrompt = [
+      '你是会议纪要模板路由助手。请根据会议标题、备注与转写内容片段，从候选模板列表中挑选最合适的一个模板 ID。',
+      `核心原则：默认优先选择 "${fallback.id}"（通用会议纪要）。仅当会议内容非常明确属于商务客户报价/合同洽谈、B2B 销售商机跟进、产品/技术需求方案评审，或明确契合某个用户自定义模板时，才选择对应的专属模板；日常讨论、普通会议、闲聊、个人备忘或不确定的情况，一律返回 "${fallback.id}"。`,
+      '严格要求：只输出一个候选模板的 id 本身（例如 general-meeting），不要输出解释、标点或 Markdown。'
+    ].join('\n')
+
+    const userPrompt = [
+      '候选模板列表：',
+      templateCatalog,
+      '',
+      `会议标题：${input.title}`,
+      input.notes.trim() ? `补充备注：${input.notes.trim().slice(0, 400)}` : '',
+      '转写内容节选：',
+      input.transcriptExcerpt || '(无)'
+    ]
+      .filter(Boolean)
+      .join('\n')
+
+    try {
+      const raw = await this.aiClient.completeChat({
+        provider: config.ai.provider,
+        baseUrl: config.ai.baseUrl,
+        model: config.ai.model,
+        apiKey: aiApiKey,
+        systemPrompt,
+        userPrompt,
+        maxTokens: 48,
+        customHeaders: config.ai.customHeaders,
+        timeoutMs: 12_000,
+        maxRetries: 0,
+        signal
+      })
+      const parsed = parseSelectedTemplateId(raw, templates)
+      if (parsed) {
+        return parsed
+      }
+    } catch {
+      // Fall back to deterministic heuristic matching when offline/timeout/error
+    }
+
+    return selectTemplateByHeuristic(input, templates)
   }
 
   private async generateMeetingTopic(

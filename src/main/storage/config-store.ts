@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { createDefaultAppRules, createDefaultConfig } from '@shared/presets'
+import {
+  AUTO_SUMMARY_TEMPLATE_ID,
+  CURRENT_CONFIG_VERSION,
+  createDefaultAppRules,
+  createDefaultConfig
+} from '@shared/presets'
 import type {
   AiPresetId,
   AiProviderType,
@@ -420,7 +425,20 @@ export class ConfigStore {
     try {
       const rawText = readFileSync(this.configPath, 'utf8')
       const parsed: unknown = JSON.parse(rawText)
-      return normalizeConfig(parsed)
+      const rawObj = isPlainObject(parsed) ? parsed : null
+      const rawVersion = typeof rawObj?.version === 'number' ? rawObj.version : 1
+      const normalized = normalizeConfig(parsed)
+
+      if (rawVersion < CURRENT_CONFIG_VERSION) {
+        // v1 -> v2 migration: switch legacy factory default 'business-client' to smart auto ('auto', fallback general-meeting)
+        if (normalized.ai.defaultTemplateId === 'business-client') {
+          normalized.ai.defaultTemplateId = AUTO_SUMMARY_TEMPLATE_ID
+        }
+        normalized.version = CURRENT_CONFIG_VERSION
+        atomicWriteFileSync(this.configPath, `${JSON.stringify(normalized, null, 2)}\n`)
+      }
+
+      return normalized
     } catch {
       const defaults = createDefaultConfig()
       return defaults

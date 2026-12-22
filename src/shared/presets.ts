@@ -12,7 +12,9 @@ import type {
   SummaryTemplate
 } from './types'
 
-export const LOKALBOT_ATTRIBUTION_URL = 'https://github.com/stevyhacker/LokalBot'
+export const CURRENT_CONFIG_VERSION = 2
+export const AUTO_SUMMARY_TEMPLATE_ID = 'auto'
+export const DEFAULT_FALLBACK_TEMPLATE_ID = 'general-meeting'
 
 export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   {
@@ -374,6 +376,77 @@ const BUILT_IN_TEMPLATE_UPDATED_AT = '2026-12-20T00:00:00.000Z'
 
 export const BUILT_IN_SUMMARY_TEMPLATES: readonly SummaryTemplate[] = [
   {
+    id: 'general-meeting',
+    name: '通用会议纪要 / General Meeting Notes',
+    description:
+      '默认适用日常会议、项目同步、讨论复盘与个人记录：涵盖核心概览、分议题讨论要点、已确认结论及后续待办。',
+    systemPrompt: `你是一位严谨高效的会议秘书。请根据会议转写与术语表提炼结构清晰、重点突出、去芜存菁的 Markdown 会议纪要。
+
+核心要求：
+1. 过滤口头禅与寒暄，只保留高信息密度内容。
+2. 严守事实边界，不凭空臆测；严格遵守术语表规范。
+3. 重要观点与结论尽量附带时间戳引用（如 [12:30]）。`,
+    userPromptTemplate: `请为以下会议生成通用会议纪要：
+
+会议标题：{{title}}
+会议来源：{{appName}}
+时间：{{startedAt}}（时长 {{duration}}）
+{{#if notes}}
+补充备注：
+{{notes}}
+{{/if}}
+
+请按以下 Markdown 结构输出：
+## 一、核心概览
+## 二、分议题讨论要点
+（按主题小节归纳主要观点、论据与数据，附时间戳）
+## 三、已确认决议
+## 四、后续待办（Action Items）
+- [ ] **事项** — 负责人 / 截止时间（如有）
+
+---
+完整转写记录：
+{{transcript}}`,
+    isBuiltIn: true,
+    updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
+  },
+  {
+    id: 'requirements-review',
+    name: '需求与方案评审 / Requirements & Solution Review',
+    description:
+      '面向产品需求评审、技术方案对齐与交付验收：清晰记录功能范围、接口/约束边界、变更项、未决阻塞问题与排期里程碑。',
+    systemPrompt: `你是一位资深产品架构师与技术项目经理。请将需求或技术方案评审录音整理为严谨的工程级 Markdown 评审纪要。
+
+核心要求：
+1. 准确区分「已确认需求」「明确不做（Out of Scope）」与「待评估变更」。
+2. 保留关键技术指标、系统名称、接口约束与术语表专有名词。
+3. 关键变更决策附带时间戳引用（如 [18:20]）。`,
+    userPromptTemplate: `请基于以下评审会议记录生成需求与方案评审纪要：
+
+会议标题：{{title}}
+会议来源：{{appName}}
+时间：{{startedAt}}（时长 {{duration}}）
+{{#if notes}}
+会中备注：
+{{notes}}
+{{/if}}
+
+请按以下 Markdown 结构输出：
+## 一、评审结论与范围摘要
+## 二、确认的需求与方案要点
+## 三、范围边界（明确不做 / 延后项）
+## 四、技术风险、依赖与未决阻塞项（Open Questions）
+## 五、交付里程碑与任务分工
+| 模块 / 任务 | 负责人 | 预期节点 | 备注 |
+| --- | --- | --- | --- |
+
+---
+完整转写记录：
+{{transcript}}`,
+    isBuiltIn: true,
+    updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
+  },
+  {
     id: 'business-client',
     name: '商务客户沟通纪要 / Client Business Meeting',
     description:
@@ -420,41 +493,6 @@ export const BUILT_IN_SUMMARY_TEMPLATES: readonly SummaryTemplate[] = [
     updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
   },
   {
-    id: 'general-meeting',
-    name: '通用会议纪要 / General Meeting Notes',
-    description:
-      '适用于日常例会、跨部门同步与项目沟通：涵盖背景概览、议题讨论要点、决议清单及后续待办。',
-    systemPrompt: `你是一位严谨高效的会议秘书。请根据会议转写与术语表提炼结构清晰、重点突出、去芜存菁的 Markdown 会议纪要。
-
-核心要求：
-1. 过滤口头禅与寒暄，只保留高信息密度内容。
-2. 严守事实边界，不凭空臆测；严格遵守术语表规范。
-3. 重要观点与结论尽量附带时间戳引用（如 [12:30]）。`,
-    userPromptTemplate: `请为以下会议生成通用会议纪要：
-
-会议标题：{{title}}
-会议来源：{{appName}}
-时间：{{startedAt}}（时长 {{duration}}）
-{{#if notes}}
-补充备注：
-{{notes}}
-{{/if}}
-
-请按以下 Markdown 结构输出：
-## 一、核心概览
-## 二、分议题讨论要点
-（按主题小节归纳主要观点、论据与数据，附时间戳）
-## 三、已确认决议
-## 四、后续待办（Action Items）
-- [ ] **事项** — 负责人 / 截止时间（如有）
-
----
-完整转写记录：
-{{transcript}}`,
-    isBuiltIn: true,
-    updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
-  },
-  {
     id: 'sales-followup',
     name: '销售跟进与行动项 / Sales Follow-up & Deal Notes',
     description:
@@ -493,42 +531,6 @@ export const BUILT_IN_SUMMARY_TEMPLATES: readonly SummaryTemplate[] = [
 {{transcript}}`,
     isBuiltIn: true,
     updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
-  },
-  {
-    id: 'requirements-review',
-    name: '需求与方案评审 / Requirements & Solution Review',
-    description:
-      '面向产品需求评审、技术方案对齐与交付验收：清晰记录功能范围、接口/约束边界、变更项、未决阻塞问题与排期里程碑。',
-    systemPrompt: `你是一位资深产品架构师与技术项目经理。请将需求或技术方案评审录音整理为严谨的工程级 Markdown 评审纪要。
-
-核心要求：
-1. 准确区分「已确认需求」「明确不做（Out of Scope）」与「待评估变更」。
-2. 保留关键技术指标、系统名称、接口约束与术语表专有名词。
-3. 关键变更决策附带时间戳引用（如 [18:20]）。`,
-    userPromptTemplate: `请基于以下评审会议记录生成需求与方案评审纪要：
-
-会议标题：{{title}}
-会议来源：{{appName}}
-时间：{{startedAt}}（时长 {{duration}}）
-{{#if notes}}
-会中备注：
-{{notes}}
-{{/if}}
-
-请按以下 Markdown 结构输出：
-## 一、评审结论与范围摘要
-## 二、确认的需求与方案要点
-## 三、范围边界（明确不做 / 延后项）
-## 四、技术风险、依赖与未决阻塞项（Open Questions）
-## 五、交付里程碑与任务分工
-| 模块 / 任务 | 负责人 | 预期节点 | 备注 |
-| --- | --- | --- | --- |
-
----
-完整转写记录：
-{{transcript}}`,
-    isBuiltIn: true,
-    updatedAt: BUILT_IN_TEMPLATE_UPDATED_AT
   }
 ]
 
@@ -548,7 +550,7 @@ export function createDefaultConfig(): AppConfig {
   const defaultAsr = getAsrPreset('openai-whisper') ?? ASR_PROVIDER_PRESETS[0]
   const defaultAi = getAiPreset('deepseek') ?? AI_PROVIDER_PRESETS[0]
   return {
-    version: 1,
+    version: CURRENT_CONFIG_VERSION,
     recordingMode: 'ask',
     detection: {
       enabled: true,
@@ -595,7 +597,7 @@ export function createDefaultConfig(): AppConfig {
       model: defaultAi.defaultModel,
       maxTokens: 4096,
       language: 'zh-CN',
-      defaultTemplateId: 'business-client',
+      defaultTemplateId: AUTO_SUMMARY_TEMPLATE_ID,
       autoSummarize: true,
       autoRenameTitle: true,
       customHeaders: {},

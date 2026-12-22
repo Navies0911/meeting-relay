@@ -28,6 +28,7 @@ import type {
 import { getErrorMessage } from '../lib/format'
 import { ui } from '../lib/uiText'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { FloatingPopover } from '../components/FloatingPopover'
 import { useToast } from '../components/Toast'
 
 interface CorpusPageProps {
@@ -96,15 +97,7 @@ export function CorpusPage({ locale }: CorpusPageProps) {
     void loadEntries()
   }, [loadEntries])
 
-  useEffect(() => {
-    const onMouseDown = (e: MouseEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
-        setExportMenuOpen(false)
-      }
-    }
-    window.addEventListener('mousedown', onMouseDown)
-    return () => window.removeEventListener('mousedown', onMouseDown)
-  }, [])
+  const closeExportMenu = useCallback(() => setExportMenuOpen(false), [])
 
   // Escape closes modals/drawers
   useEffect(() => {
@@ -330,7 +323,7 @@ export function CorpusPage({ locale }: CorpusPageProps) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[#F5F7FB] dark:bg-[#0B0E15]">
       {/* Page Header */}
-      <header className="shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
+      <header className="relative z-20 shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
         <div className="mx-auto flex max-w-6xl flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
@@ -385,24 +378,29 @@ export function CorpusPage({ locale }: CorpusPageProps) {
                 <span>{ui(locale, 'corpus.exportBtn')}</span>
                 <ChevronDown className="h-3 w-3 opacity-60" />
               </button>
-              {exportMenuOpen && (
-                <div className="animate-mr-fade-in absolute right-0 z-30 mt-1.5 w-36 rounded-xl border border-[#E5E7EB] bg-white p-1 shadow-lg dark:border-[#252A36] dark:bg-[#161922]">
-                  <button
-                    type="button"
-                    onClick={() => void handleExport('json')}
-                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8F9FB] dark:text-slate-200 dark:hover:bg-[#1C202B]"
-                  >
-                    {t(locale, 'corpus.exportJson')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExport('csv')}
-                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8F9FB] dark:text-slate-200 dark:hover:bg-[#1C202B]"
-                  >
-                    {t(locale, 'corpus.exportCsv')}
-                  </button>
-                </div>
-              )}
+              <FloatingPopover
+                open={exportMenuOpen}
+                anchorRef={exportMenuRef}
+                onClose={closeExportMenu}
+                align="right"
+                minWidth={148}
+                className="w-36 rounded-xl border border-[#E5E7EB] bg-white p-1 shadow-xl shadow-slate-900/12 dark:border-[#252A36] dark:bg-[#161922] dark:shadow-black/50"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleExport('json')}
+                  className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8F9FB] dark:text-slate-200 dark:hover:bg-[#1C202B]"
+                >
+                  {t(locale, 'corpus.exportJson')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport('csv')}
+                  className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#374151] hover:bg-[#F8F9FB] dark:text-slate-200 dark:hover:bg-[#1C202B]"
+                >
+                  {t(locale, 'corpus.exportCsv')}
+                </button>
+              </FloatingPopover>
             </div>
 
             <button
@@ -429,7 +427,7 @@ export function CorpusPage({ locale }: CorpusPageProps) {
       </header>
 
       {/* Filters & Content */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      <div className="relative z-0 min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto flex max-w-6xl flex-col gap-4">
           {/* Search + Category Filter Chips */}
           <div className="flex flex-wrap items-center justify-between gap-3">

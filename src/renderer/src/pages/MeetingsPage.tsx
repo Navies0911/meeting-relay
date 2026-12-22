@@ -180,6 +180,7 @@ export function MeetingsPage({
         loading={loadingMeetings}
         selectedMeetingId={selectedMeetingId}
         onSelectMeeting={handleSelectFromList}
+        pipelineByMeeting={pipelineByMeeting}
         locale={locale}
         isRecording={isRecording}
         recordingBusy={recordingBusy}

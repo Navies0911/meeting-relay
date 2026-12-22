@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   Calendar,
   Check,
+  CheckCircle2,
   ChevronDown,
   Clock,
   Download,
@@ -20,6 +21,7 @@ import {
   X
 } from 'lucide-react'
 import { getMeetingStatusLabel, t } from '../../../shared/i18n'
+import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
 import type {
   LocaleCode,
   MeetingDetail,
@@ -38,6 +40,7 @@ import { ui } from '../lib/uiText'
 import { AppBadge } from './AppBadge'
 import { AudioPlayer } from './AudioPlayer'
 import { ConfirmDialog } from './ConfirmDialog'
+import { FloatingPopover } from './FloatingPopover'
 import { SummaryView } from './SummaryView'
 import { useToast } from './Toast'
 import { TranscriptView } from './TranscriptView'
@@ -77,18 +80,20 @@ export function MeetingDetailView({
 
   const [activeTab, setActiveTab] = useState<DetailTab>('summary')
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
-    meeting.summaryTemplateId || defaultTemplateId || templates[0]?.id || 'business-client'
+    meeting.summaryTemplateId || defaultTemplateId || AUTO_SUMMARY_TEMPLATE_ID
   )
 
   // Inline title editing
   const [editingTitle, setEditingTitle] = useState(false)
   const [draftTitle, setDraftTitle] = useState(meeting.title)
 
-  // Dropdown menus
+  // Dropdown menus (Portal-rendered via FloatingPopover to prevent z-index/backdrop-blur clipping)
   const [showTemplateMenu, setShowTemplateMenu] = useState(false)
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const templateMenuRef = useRef<HTMLDivElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  const closeTemplateMenu = useCallback(() => setShowTemplateMenu(false), [])
+  const closeMoreMenu = useCallback(() => setShowMoreMenu(false), [])
 
   // Audio player seek & current time
   const [seekRequest, setSeekRequest] = useState<{ sec: number; nonce: number } | null>(null)
@@ -136,9 +141,16 @@ export function MeetingDetailView({
     setCurrentAudioSec(0)
     setSeekRequest(null)
     setSelectedTemplateId(
-      meeting.summaryTemplateId || defaultTemplateId || templates[0]?.id || 'business-client'
+      meeting.summaryTemplateId || defaultTemplateId || AUTO_SUMMARY_TEMPLATE_ID
     )
   }, [meeting.id])
+
+  // Sync template selector when a concrete summary template is recorded after summarization
+  useEffect(() => {
+    if (meeting.summaryTemplateId) {
+      setSelectedTemplateId(meeting.summaryTemplateId)
+    }
+  }, [meeting.summaryTemplateId])
 
   // Keep draftTitle synchronized if updated externally while not editing
   useEffect(() => {
@@ -152,20 +164,6 @@ export function MeetingDetailView({
       setActiveTab('transcript')
     }
   }, [initialJumpSec, meeting.id])
-
-  // Close menus on outside click
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (templateMenuRef.current && !templateMenuRef.current.contains(e.target as Node)) {
-        setShowTemplateMenu(false)
-      }
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setShowMoreMenu(false)
-      }
-    }
-    window.addEventListener('mousedown', onPointerDown)
-    return () => window.removeEventListener('mousedown', onPointerDown)
-  }, [])
 
   // Flush pending notes on unmount
   useEffect(() => {
@@ -195,19 +193,20 @@ export function MeetingDetailView({
     meeting.status === 'transcribing' ||
     meeting.status === 'summarizing'
 
-  const isTranscribing =
-    meeting.status === 'transcribing' ||
-    Boolean(
-      pipelineProgress &&
-        ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
-          pipelineProgress.stage
-        )
-    )
-
   const isSummarizing =
     meeting.status === 'summarizing' ||
     pipelineProgress?.stage === 'summarizing' ||
     streamingSummary !== null
+
+  const isTranscribing =
+    !isSummarizing &&
+    (meeting.status === 'transcribing' ||
+      Boolean(
+        pipelineProgress &&
+          ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
+            pipelineProgress.stage
+          )
+      ))
 
   const jumpToTimestamp = (sec: number) => {
     setSeekRequest({ sec, nonce: Date.now() })
@@ -300,6 +299,9 @@ export function MeetingDetailView({
         meetingId: meeting.id,
         templateId
       })
+      if (updated.summaryTemplateId) {
+        setSelectedTemplateId(updated.summaryTemplateId)
+      }
       onMeetingDetailChange(updated)
     } catch (err) {
       toast.error(getErrorMessage(err))
@@ -379,8 +381,8 @@ export function MeetingDetailView({
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F5F7FB] dark:bg-[#0B0E15]">
-      {/* Sticky Glass Header */}
-      <header className="shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
+      {/* Sticky Glass Header (explicit z-20 above scrollable body z-0) */}
+      <header className="relative z-20 shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
         <div className="flex flex-wrap items-start justify-between gap-3">
           {/* Editable Title & Metadata */}
           <div className="min-w-0 flex-1">
@@ -497,35 +499,64 @@ export function MeetingDetailView({
                 <ChevronDown className="h-3.5 w-3.5" />
               </button>
 
-              {showTemplateMenu && (
-                <div className="animate-mr-fade-in absolute top-full right-0 z-30 mt-1.5 w-72 rounded-xl border border-[#E5E7EB] bg-white p-1.5 shadow-lg dark:border-[#252A36] dark:bg-[#161922]">
-                  <div className="px-2.5 py-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#9CA3AF]">
-                    {t(locale, 'workspace.templateLabel')}
-                  </div>
-                  {templates.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => void handleSummarize(tpl.id)}
-                      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        tpl.id === selectedTemplateId
-                          ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/15 dark:text-indigo-300'
-                          : 'text-[#374151] hover:bg-[#F8F9FB] dark:text-slate-200 dark:hover:bg-[#1C202B]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium">{tpl.name}</div>
-                        <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                          {tpl.description}
-                        </div>
-                      </div>
-                      {tpl.id === selectedTemplateId && (
-                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                      )}
-                    </button>
-                  ))}
+              <FloatingPopover
+                open={showTemplateMenu}
+                anchorRef={templateMenuRef}
+                onClose={closeTemplateMenu}
+                align="right"
+                minWidth={288}
+                maxHeight={380}
+                className="w-80 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+              >
+                <div className="px-2.5 py-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#9CA3AF]">
+                  {t(locale, 'workspace.templateLabel')}
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => void handleSummarize(AUTO_SUMMARY_TEMPLATE_ID)}
+                  className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                    selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID
+                      ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
+                      : 'text-[#374151] hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#4F46E5] dark:text-indigo-400" />
+                      <span className="truncate">{ui(locale, 'template.autoName')}</span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                      {ui(locale, 'template.autoDesc')}
+                    </div>
+                  </div>
+                  {selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID && (
+                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
+                </button>
+                <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+                {templates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => void handleSummarize(tpl.id)}
+                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      tpl.id === selectedTemplateId
+                        ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
+                        : 'text-[#374151] hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium">{tpl.name}</div>
+                      <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                        {tpl.description}
+                      </div>
+                    </div>
+                    {tpl.id === selectedTemplateId && (
+                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                  </button>
+                ))}
+              </FloatingPopover>
             </div>
 
             {/* Export Markdown */}
@@ -560,79 +591,138 @@ export function MeetingDetailView({
                 <MoreHorizontal className="h-4 w-4" />
               </button>
 
-              {showMoreMenu && (
-                <div className="animate-mr-fade-in absolute top-full right-0 z-30 mt-1.5 w-56 rounded-xl border border-[#E5E7EB] bg-white p-1.5 shadow-lg dark:border-[#252A36] dark:bg-[#161922]">
-                  <button
-                    type="button"
-                    disabled={isRecordingThisMeeting || !hasAnyAudio}
-                    onClick={() => {
-                      setShowMoreMenu(false)
-                      setConfirmDeleteAudio(true)
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-[#1C202B]"
-                  >
-                    <VolumeX className="h-3.5 w-3.5 text-amber-500" />
-                    <span>{t(locale, 'workspace.deleteAudioOnly')}</span>
-                  </button>
-                  <div className="my-1 h-px bg-[#ECEEF2] dark:bg-[#252A36]" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreMenu(false)
-                      setConfirmDeleteMeeting(true)
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>{t(locale, 'action.delete')}</span>
-                  </button>
-                </div>
-              )}
+              <FloatingPopover
+                open={showMoreMenu}
+                anchorRef={moreMenuRef}
+                onClose={closeMoreMenu}
+                align="right"
+                minWidth={224}
+                className="w-56 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+              >
+                <button
+                  type="button"
+                  disabled={isRecordingThisMeeting || !hasAnyAudio}
+                  onClick={() => {
+                    setShowMoreMenu(false)
+                    setConfirmDeleteAudio(true)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#374151] transition-colors hover:bg-[#F5F7FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                >
+                  <VolumeX className="h-3.5 w-3.5 text-amber-500" />
+                  <span>{t(locale, 'workspace.deleteAudioOnly')}</span>
+                </button>
+                <div className="my-1 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false)
+                    setConfirmDeleteMeeting(true)
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{t(locale, 'action.delete')}</span>
+                </button>
+              </FloatingPopover>
             </div>
           </div>
         </div>
       </header>
 
-      {/* Scrollable Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      {/* Scrollable Body (explicit z-0 below sticky header) */}
+      <div className="relative z-0 min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
-          {/* Active Pipeline Progress Bar */}
-          {isActivePipeline && pipelineProgress && (
-            <div className="animate-mr-fade-in rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-xs dark:border-indigo-500/30 dark:bg-[#161922]">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#4F46E5] dark:text-indigo-400" />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                      <span>{getPipelineStageLabel(pipelineProgress.stage, locale)}</span>
-                      <span className="font-mono text-[#4F46E5] tabular-nums dark:text-indigo-400">
-                        {Math.round(Math.max(0, Math.min(100, pipelineProgress.progress)))}%
+          {/* Active Two-Stage Pipeline Progress Bar */}
+          {isActivePipeline && (() => {
+            const rawPct = pipelineProgress?.progress ?? (isSummarizing ? 10 : 6)
+            const activePct = Math.round(Math.max(4, Math.min(99, rawPct)))
+            const headline = isSummarizing
+              ? ui(locale, 'pipeline.stepSummarize')
+              : pipelineProgress
+                ? getPipelineStageLabel(pipelineProgress.stage, locale)
+                : ui(locale, 'pipeline.stepTranscribe')
+            return (
+              <div className="animate-mr-fade-in rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-sm shadow-indigo-950/[0.04] dark:border-indigo-500/30 dark:bg-[#121622]">
+                {/* Two-Stage Status Pills */}
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium tabular-nums ${
+                        isTranscribing
+                          ? 'bg-indigo-50 text-[#4338CA] ring-1 ring-indigo-200/80 dark:bg-indigo-500/18 dark:text-indigo-200 dark:ring-indigo-500/35'
+                          : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                      }`}
+                    >
+                      {isTranscribing ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3 w-3" />
+                      )}
+                      <span>
+                        {isTranscribing
+                          ? `${ui(locale, 'pipeline.stepTranscribe')} ${activePct}%`
+                          : ui(locale, 'pipeline.stepTranscribeDone')}
                       </span>
-                    </div>
-                    <p className="mt-0.5 truncate text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                      {pipelineProgress.message}
-                    </p>
+                    </span>
+
+                    <span className="text-[#CBD5E1] dark:text-slate-700">→</span>
+
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium tabular-nums ${
+                        isSummarizing
+                          ? 'bg-indigo-50 text-[#4338CA] ring-1 ring-indigo-200/80 dark:bg-indigo-500/18 dark:text-indigo-200 dark:ring-indigo-500/35'
+                          : 'bg-slate-100 text-[#64748B] dark:bg-white/[0.05] dark:text-slate-400'
+                      }`}
+                    >
+                      {isSummarizing ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 opacity-60" />
+                      )}
+                      <span>
+                        {isSummarizing
+                          ? `${ui(locale, 'pipeline.stepSummarize')} ${activePct}%`
+                          : ui(locale, 'pipeline.stepSummarizeWaiting')}
+                      </span>
+                    </span>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelPipeline()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-rose-600 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-slate-300 dark:hover:text-rose-400"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>{t(locale, 'action.cancel')}</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCancelPipeline()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-rose-600 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-300 dark:hover:text-rose-400"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  <span>{t(locale, 'action.cancel')}</span>
-                </button>
+
+                {/* Progress Bar & Live Percentage */}
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                      {headline}
+                    </span>
+                    {pipelineProgress?.message && (
+                      <span className="ml-2 truncate text-[#64748B] dark:text-[#94A3B8]">
+                        {pipelineProgress.message}
+                      </span>
+                    )}
+                  </div>
+                  <span className="shrink-0 font-mono text-[13px] font-bold text-[#4F46E5] tabular-nums dark:text-indigo-400">
+                    {activePct}%
+                  </span>
+                </div>
+
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/75">
+                  <div
+                    style={{ width: `${activePct}%` }}
+                    className="mr-progress-bar h-full rounded-full transition-all duration-300"
+                  />
+                </div>
               </div>
-              <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/70">
-                <div
-                  style={{
-                    width: `${Math.max(4, Math.min(100, pipelineProgress.progress))}%`
-                  }}
-                  className="mr-progress-bar h-full rounded-full transition-all duration-300"
-                />
-              </div>
-            </div>
-          )}
+            )
+          })()}
 
           {/* Error Notice */}
           {meeting.status === 'error' && meeting.errorMessage && !isActivePipeline && (
@@ -753,7 +843,9 @@ export function MeetingDetailView({
                 selectedTemplateId={selectedTemplateId}
                 onSelectTemplateId={setSelectedTemplateId}
                 streamingText={streamingSummary}
+                isTranscribing={isTranscribing}
                 isSummarizing={isSummarizing}
+                pipelineProgress={pipelineProgress}
                 hasAiKeyWarning={hasAiKeyWarning}
                 onSummarize={(tplId) => void handleSummarize(tplId)}
                 onJumpToTimestamp={jumpToTimestamp}
@@ -767,6 +859,7 @@ export function MeetingDetailView({
                 locale={locale}
                 currentAudioSec={currentAudioSec}
                 isTranscribing={isTranscribing}
+                pipelineProgress={pipelineProgress}
                 hasAsrKeyWarning={hasAsrKeyWarning}
                 onJumpToTimestamp={jumpToTimestamp}
                 onRenameSpeaker={handleRenameSpeaker}

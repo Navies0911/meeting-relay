@@ -5,6 +5,7 @@ import {
   Copy,
   FileText,
   Key,
+  Loader2,
   PenLine,
   Search,
   Sparkles,
@@ -15,6 +16,7 @@ import { t } from '../../../shared/i18n'
 import type {
   LocaleCode,
   MeetingDetail,
+  PipelineProgressEvent,
   TermCorrection,
   TranscriptSegment
 } from '../../../shared/types'
@@ -27,6 +29,7 @@ interface TranscriptViewProps {
   locale: LocaleCode
   currentAudioSec: number
   isTranscribing: boolean
+  pipelineProgress: PipelineProgressEvent | null
   hasAsrKeyWarning: boolean
   onJumpToTimestamp: (sec: number) => void
   onRenameSpeaker: (speakerKey: string, newName: string) => Promise<void>
@@ -173,6 +176,7 @@ export function TranscriptView({
   locale,
   currentAudioSec,
   isTranscribing,
+  pipelineProgress,
   hasAsrKeyWarning,
   onJumpToTimestamp,
   onRenameSpeaker,
@@ -260,6 +264,34 @@ export function TranscriptView({
   }
 
   if (segments.length === 0) {
+    if (isTranscribing) {
+      const pct = Math.round(Math.max(5, Math.min(99, pipelineProgress?.progress ?? 10)))
+      return (
+        <div className="mr-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">
+          <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
+            <Loader2 className="h-5 w-5 animate-spin" />
+          </div>
+          <div className="flex items-center gap-2 text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+            <span>{ui(locale, 'pipeline.stepTranscribe')}</span>
+            <span className="font-mono text-[#4F46E5] tabular-nums dark:text-indigo-400">
+              {pct}%
+            </span>
+          </div>
+          {pipelineProgress?.message && (
+            <p className="mt-1.5 max-w-md text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+              {pipelineProgress.message}
+            </p>
+          )}
+          <div className="mt-5 h-2 w-full max-w-sm overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950/70">
+            <div
+              style={{ width: `${pct}%` }}
+              className="mr-progress-bar h-full rounded-full transition-all duration-300"
+            />
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#D1D5DB] bg-white/70 px-6 py-14 text-center dark:border-[#2A3040] dark:bg-[#161922]/60">
         <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">

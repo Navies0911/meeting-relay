@@ -11,7 +11,6 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { IPC_CHANNELS } from '@shared/ipc'
-import { LOKALBOT_ATTRIBUTION_URL } from '@shared/presets'
 import type {
   AiModelListOptions,
   AiTestOptions,
@@ -292,8 +291,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       nodeVersion: process.versions.node,
       platform: process.platform,
       arch: process.arch,
-      dataRoot: runtimeDataRoot,
-      attributionUrl: LOKALBOT_ATTRIBUTION_URL
+      dataRoot: runtimeDataRoot
     }
   })
 

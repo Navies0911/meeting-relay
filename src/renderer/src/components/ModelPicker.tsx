@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Check, ChevronDown, Loader2, RefreshCw, Sparkles } from 'lucide-react'
 import type { LocaleCode, ModelOption } from '../../../shared/types'
 import { ui } from '../lib/uiText'
+import { FloatingPopover } from './FloatingPopover'
 
 interface ModelPickerProps {
   locale: LocaleCode
@@ -36,7 +37,12 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [filterText, setFilterText] = useState('')
-  const containerRef = useRef<HTMLDivElement | null>(null)
+  const anchorRef = useRef<HTMLDivElement | null>(null)
+
+  const closeDropdown = useCallback(() => {
+    setDropdownOpen(false)
+    setFilterText('')
+  }, [])
 
   useEffect(() => {
     if (autoOpenNonce > 0 && fetchedModels.length > 0) {
@@ -44,17 +50,6 @@ export function ModelPicker({
       setDropdownOpen(true)
     }
   }, [autoOpenNonce, fetchedModels.length])
-
-  useEffect(() => {
-    const onMouseDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setDropdownOpen(false)
-        setFilterText('')
-      }
-    }
-    window.addEventListener('mousedown', onMouseDown)
-    return () => window.removeEventListener('mousedown', onMouseDown)
-  }, [])
 
   const allDropdownOptions = useMemo(() => {
     const map = new Map<string, ModelOption>()
@@ -87,7 +82,7 @@ export function ModelPicker({
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div className="relative">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <label className="text-xs font-medium text-[#374151] dark:text-slate-300">
@@ -118,7 +113,7 @@ export function ModelPicker({
       </div>
 
       {/* Combobox Input + Dropdown Trigger */}
-      <div className="relative">
+      <div ref={anchorRef} className="relative">
         <input
           type="text"
           data-testid={testIdPrefix ? `${testIdPrefix}-model-input` : undefined}
@@ -173,53 +168,58 @@ export function ModelPicker({
           />
         </button>
 
-        {/* Searchable Model Dropdown */}
-        {dropdownOpen && (
-          <div className="animate-mr-fade-in absolute right-0 left-0 z-30 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-[#E2E5EC] bg-white p-1.5 shadow-xl shadow-slate-900/10 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/40">
-            {filteredOptions.length === 0 ? (
-              <div className="px-3 py-3 text-center text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
-                {ui(locale, 'settings.noMatchedModels')}
-              </div>
-            ) : (
-              filteredOptions.map((opt) => {
-                const isSelected = value.trim() === opt.id
-                const isRecommended = recommendedModelId === opt.id
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault()
-                      selectModel(opt.id)
-                    }}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      isSelected
-                        ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
-                        : 'text-[#1F2937] hover:bg-[#F3F5F9] dark:text-slate-200 dark:hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-mono text-xs font-medium">{opt.id}</span>
-                        {isRecommended && (
-                          <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.25 text-[10px] font-semibold text-[#4338CA] dark:bg-indigo-500/25 dark:text-indigo-300">
-                            {ui(locale, 'settings.recommendedBadge')}
-                          </span>
-                        )}
-                      </div>
-                      {opt.displayName && opt.displayName !== opt.id && (
-                        <div className="mt-0.5 truncate text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                          {opt.displayName}
-                        </div>
+        {/* Searchable Model Dropdown (Portal-rendered to prevent any z-index clipping) */}
+        <FloatingPopover
+          open={dropdownOpen}
+          anchorRef={anchorRef}
+          onClose={closeDropdown}
+          align="match-width"
+          maxHeight={260}
+          className="rounded-xl border border-[#E2E5EC] bg-white p-1.5 shadow-xl shadow-slate-900/12 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/50"
+        >
+          {filteredOptions.length === 0 ? (
+            <div className="px-3 py-3 text-center text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+              {ui(locale, 'settings.noMatchedModels')}
+            </div>
+          ) : (
+            filteredOptions.map((opt) => {
+              const isSelected = value.trim() === opt.id
+              const isRecommended = recommendedModelId === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    selectModel(opt.id)
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                    isSelected
+                      ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
+                      : 'text-[#1F2937] hover:bg-[#F3F5F9] dark:text-slate-200 dark:hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-mono text-xs font-medium">{opt.id}</span>
+                      {isRecommended && (
+                        <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.25 text-[10px] font-semibold text-[#4338CA] dark:bg-indigo-500/25 dark:text-indigo-300">
+                          {ui(locale, 'settings.recommendedBadge')}
+                        </span>
                       )}
                     </div>
-                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-[#4F46E5] dark:text-indigo-400" />}
-                  </button>
-                )
-              })
-            )}
-          </div>
-        )}
+                    {opt.displayName && opt.displayName !== opt.id && (
+                      <div className="mt-0.5 truncate text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                        {opt.displayName}
+                      </div>
+                    )}
+                  </div>
+                  {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-[#4F46E5] dark:text-indigo-400" />}
+                </button>
+              )
+            })
+          )}
+        </FloatingPopover>
       </div>
 
       {/* Fetch error inline notice */}

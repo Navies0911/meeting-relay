@@ -11,7 +11,6 @@ import {
   EyeOff,
   FolderOpen,
   HardDrive,
-  Heart,
   Info,
   Key,
   Loader2,
@@ -35,7 +34,7 @@ import { t } from '../../../shared/i18n'
 import {
   AI_PROVIDER_PRESETS,
   ASR_PROVIDER_PRESETS,
-  LOKALBOT_ATTRIBUTION_URL,
+  AUTO_SUMMARY_TEMPLATE_ID,
   MEETING_APP_PRESETS,
   getAiPreset,
   getAsrPreset
@@ -2005,6 +2004,47 @@ export function SettingsPage({
                 </div>
 
                 <div className="divide-y divide-[#F1F3F5] dark:divide-[#1F2430]">
+                  {/* Smart Auto-Match Default Row */}
+                  {(() => {
+                    const isAutoDefault = config.ai.defaultTemplateId === AUTO_SUMMARY_TEMPLATE_ID
+                    return (
+                      <div className="flex flex-wrap items-start justify-between gap-3 bg-indigo-50/40 px-5 py-3.5 dark:bg-indigo-500/[0.06]">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Sparkles className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
+                            <span className="text-[13px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                              {ui(locale, 'template.autoName')}
+                            </span>
+                            <span className="rounded-md bg-indigo-100/90 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#4338CA] dark:bg-indigo-500/25 dark:text-indigo-200">
+                              {ui(locale, 'settings.recommendedBadge')}
+                            </span>
+                            {isAutoDefault && (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                <Check className="h-2.5 w-2.5" />
+                                {ui(locale, 'settings.defaultTemplateBadge')}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                            {ui(locale, 'template.autoDesc')}
+                          </p>
+                        </div>
+
+                        {!isAutoDefault && (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void patchAi({ defaultTemplateId: AUTO_SUMMARY_TEMPLATE_ID })}
+                              className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#4338CA] hover:bg-indigo-50 dark:border-indigo-500/35 dark:bg-[#1C202B] dark:text-indigo-300 dark:hover:bg-indigo-500/15"
+                            >
+                              {ui(locale, 'settings.setAsDefault')}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
+
                   {templates.map((tpl) => {
                     const isDefault = config.ai.defaultTemplateId === tpl.id
                     return (
@@ -2196,56 +2236,44 @@ export function SettingsPage({
                 </div>
               </div>
 
-              {/* Open-Source Attribution Card (Explicitly crediting LokalBot) */}
+              {/* About Meeting Relay & Runtime Info */}
               <div className="rounded-2xl border border-[#ECEEF2] bg-white p-5 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
-                <div className="flex items-start gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
-                    <Heart className="h-4.5 w-4.5" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h3 className="text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                      {t(locale, 'settings.aboutAttributionTitle')}
-                    </h3>
-                    <p className="mt-1.5 text-xs leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">
-                      {t(locale, 'settings.aboutAttributionBody')}
-                    </p>
-                    <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void openExternal(appInfo?.attributionUrl || LOKALBOT_ATTRIBUTION_URL)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs font-medium text-[#4338CA] transition-colors hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>{ui(locale, 'settings.lokalbotLink')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void openExternal(MEETING_RELAY_REPO_URL)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>{ui(locale, 'settings.openSourceRepo')}</span>
-                      </button>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
+                      <Cpu className="h-4.5 w-4.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                        {ui(locale, 'settings.aboutTitle')}
+                      </h3>
+                      <p className="mt-1 text-xs leading-relaxed text-[#4B5563] dark:text-[#9CA3AF]">
+                        {ui(locale, 'settings.aboutDesc')}
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                        <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                          Meeting Relay v{appInfo?.version ?? '0.3.0'}
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono text-[11px]">
+                          Electron {appInfo?.electronVersion ?? '—'} · Node{' '}
+                          {appInfo?.nodeVersion ?? '—'} · {appInfo?.platform ?? 'desktop'}/
+                          {appInfo?.arch ?? 'x64'}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Version & Platform Info + Reset Config */}
                 <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#ECEEF2] pt-4 dark:border-[#252A36]">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                    <Cpu className="h-3.5 w-3.5" />
-                    <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                      Meeting Relay v{appInfo?.version ?? '0.2.0'}
-                    </span>
-                    <span>·</span>
-                    <span className="font-mono text-[11px]">
-                      Electron {appInfo?.electronVersion ?? '—'} · Node{' '}
-                      {appInfo?.nodeVersion ?? '—'} · {appInfo?.platform ?? 'desktop'}/
-                      {appInfo?.arch ?? 'x64'}
-                    </span>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void openExternal(MEETING_RELAY_REPO_URL)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E7EB] bg-white px-3 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>{ui(locale, 'settings.openSourceRepo')}</span>
+                  </button>
 
                   <button
                     type="button"
@@ -2255,13 +2283,6 @@ export function SettingsPage({
                     <RotateCcw className="h-3.5 w-3.5" />
                     <span>{ui(locale, 'settings.resetAllBtn')}</span>
                   </button>
-                </div>
-
-                <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                  <Info className="h-3 w-3 shrink-0" />
-                  <span className="truncate font-mono">
-                    {LOKALBOT_ATTRIBUTION_URL}
-                  </span>
                 </div>
               </div>
             </>

@@ -65,9 +65,11 @@ export {
 export {
   extractFallbackTopicFromSummary,
   formatTranscriptForLlm,
+  parseSelectedTemplateId,
   PipelineManager,
   renderSummaryUserPrompt,
   sanitizeGeneratedTopic,
+  selectTemplateByHeuristic,
   splitTranscriptForMapReduce,
   type PipelineManagerDeps
 } from './pipeline-manager'

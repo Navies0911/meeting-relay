@@ -257,17 +257,13 @@ export function getPipelineStageLabel(stage: PipelineStage, locale: LocaleCode):
   const isZh = locale === 'zh-CN'
   switch (stage) {
     case 'preparing':
-      return isZh ? '准备音频中' : 'Preparing audio'
     case 'vad':
-      return isZh ? '智能静音分片' : 'Voice activity chunking'
     case 'transcribing':
-      return isZh ? '语音转写中' : 'Transcribing'
     case 'merging':
-      return isZh ? '合并双轨时间线' : 'Merging dual tracks'
     case 'correcting':
-      return isZh ? '语料库自动纠偏' : 'Applying vocabulary fixes'
+      return isZh ? '正在转写' : 'Transcribing'
     case 'summarizing':
-      return isZh ? '生成 AI 纪要' : 'Generating AI summary'
+      return isZh ? '正在 AI 润色总结' : 'AI Polishing & Summarizing'
     case 'done':
       return isZh ? '处理完成' : 'Completed'
     case 'error':
