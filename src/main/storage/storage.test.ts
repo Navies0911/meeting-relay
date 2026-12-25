@@ -14,11 +14,15 @@ import {
   buildMeetingDirPath,
   computeWavPeaks,
   formatMeetingTitleWithDateTime,
+  formatTagFilePrefix,
+  formatTaggedFileNameBase,
   resolveDefaultStorageRoot,
   resolveStorageRoot,
   sanitizeFileNameBase,
+  sanitizeTagForFileName,
   slugifyForPath,
   stripLeadingDateTimePrefix,
+  stripLeadingTagPrefixes,
   type SafeStorageAdapter
 } from './index'
 
@@ -89,6 +93,18 @@ describe('Storage paths & ConfigStore', () => {
 
     const dirPath = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '飞书会议', 'a1b2c3d4-9999')
     expect(dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/2026-12-20\/2026-12-20 09-05 飞书会议$/)
+
+    // Tag filename prefix helpers
+    expect(sanitizeTagForFileName('星云/科技:【测试】')).toBe('星云 科技 测试')
+    expect(formatTagFilePrefix(['内部', '星云科技', '内部'])).toBe('【内部】【星云科技】')
+    expect(stripLeadingTagPrefixes('【内部】【客户】2026-12-20 09:05 周会')).toBe('2026-12-20 09:05 周会')
+    expect(
+      formatTaggedFileNameBase('2026-12-20T09:05:00', '2026-12-20 09:05 周会', ['内部'])
+    ).toBe('【内部】2026-12-20 09-05 周会')
+    const taggedDir = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '周会', 'id1', ['内部', '星云科技'])
+    expect(taggedDir.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/2026-12-20\/【内部】【星云科技】2026-12-20 09-05 周会$/
+    )
   })
 
   it('persists config.json atomically with deep merge, numeric clamps, Gemini protocol & reset', () => {
@@ -143,30 +159,35 @@ describe('Storage paths & ConfigStore', () => {
     const zeroSilence = store.update({ detection: { silenceAutoStopMinutes: 0 } })
     expect(zeroSilence.detection.silenceAutoStopMinutes).toBe(0)
 
-    // Legacy v1 config.json containing removed `temperature` & legacy `business-client` default migrates cleanly to v2 `auto`
+    // Legacy v1 config.json containing removed `temperature`, legacy `business-client` default, and 4096 maxTokens migrates cleanly to v3
     const rawDisk = JSON.parse(readFileSync(store.getConfigPath(), 'utf8')) as Record<string, unknown>
     rawDisk.version = 1
     ;(rawDisk.ai as Record<string, unknown>).temperature = 0.7
     ;(rawDisk.ai as Record<string, unknown>).defaultTemplateId = 'business-client'
+    ;(rawDisk.ai as Record<string, unknown>).maxTokens = 4096
     writeFileSync(store.getConfigPath(), JSON.stringify(rawDisk, null, 2))
     const reloaded = new ConfigStore({ dataRoot: root }).get()
-    expect(reloaded.version).toBe(2)
+    expect(reloaded.version).toBe(3)
     expect(reloaded.recordingMode).toBe('auto')
     expect(reloaded.detection.silenceAutoStopMinutes).toBe(0)
     expect(reloaded.ai.defaultTemplateId).toBe('auto')
+    expect(reloaded.ai.maxTokens).toBe(16384)
+    expect(reloaded.integrations.feishu.enabled).toBe(false)
     expect('temperature' in reloaded.ai).toBe(false)
 
-    // Explicit v2 user choice of 'business-client' is preserved across reloads
+    // Explicit v3 user choice of 'business-client' & custom maxTokens is preserved across reloads
     store.reload()
-    store.update({ ai: { defaultTemplateId: 'business-client' } })
+    store.update({ ai: { defaultTemplateId: 'business-client', maxTokens: 32768 } })
     const explicitReloaded = new ConfigStore({ dataRoot: root }).get()
     expect(explicitReloaded.ai.defaultTemplateId).toBe('business-client')
+    expect(explicitReloaded.ai.maxTokens).toBe(32768)
 
     // Reset restores factory defaults
     const resetCfg = store.reset()
     expect(resetCfg.recordingMode).toBe('ask')
     expect(resetCfg.asr.chunkSeconds).toBe(120)
     expect(resetCfg.ai.defaultTemplateId).toBe('auto')
+    expect(resetCfg.ai.maxTokens).toBe(16384)
     expect(resetCfg.ai.autoRenameTitle).toBe(true)
   })
 })
@@ -179,6 +200,7 @@ describe('SecretStore', () => {
     expect(secrets.getStatus()).toEqual({
       hasAsrApiKey: false,
       hasAiApiKey: false,
+      hasFeishuAppSecret: false,
       storageBackend: 'encryptedFile'
     })
 
@@ -188,6 +210,7 @@ describe('SecretStore', () => {
     expect(secrets.getStatus()).toEqual({
       hasAsrApiKey: true,
       hasAiApiKey: true,
+      hasFeishuAppSecret: false,
       storageBackend: 'encryptedFile'
     })
 
@@ -382,11 +405,43 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(renamedMicPath!.replace(/\\/g, '/')).toMatch(/华东客户私有化报价评审_mic\.wav$/)
     expect(existsSync(renamedMicPath!)).toBe(true)
 
+    // Attaching tags prefixes folder and audio filenames with 【标签】 AND makes tags searchable
+    const taggedDetail = repo.update(m1.id, { tags: ['内部', '星云科技'] })
+    expect(taggedDetail.tags).toEqual(['内部', '星云科技'])
+    expect(taggedDetail.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/\d{4}-\d{2}-\d{2}\/【内部】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审$/
+    )
+    const taggedMicPath = repo.getAudioFilePath(m1.id, 'mic')
+    expect(taggedMicPath).toBeTruthy()
+    expect(taggedMicPath!.replace(/\\/g, '/')).toMatch(
+      /【内部】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审_mic\.wav$/
+    )
+    expect(existsSync(taggedMicPath!)).toBe(true)
+
+    // Search matches 2-char Chinese tag (LIKE) and 4-char tag (FTS5)
+    const tagHitShort = repo.search('内部')
+    expect(tagHitShort.some((h) => h.meetingId === m1.id && h.matchSource === 'tags')).toBe(true)
+    const tagHitLong = repo.search('星云科技')
+    expect(tagHitLong.some((h) => h.meetingId === m1.id && h.matchSource === 'tags')).toBe(true)
+
+    // Re-renaming title preserves existing 【标签】 prefix on disk
+    const renamedWithTags = repo.renameMeetingWithFiles(m1.id, '2026-12-21 14:30 最终报价定稿')
+    expect(renamedWithTags.dirPath.replace(/\\/g, '/')).toMatch(/【内部】【星云科技】.*最终报价定稿$/)
+
+    // Clearing tags cleanly removes 【标签】 prefix on disk
+    const untaggedDetail = repo.update(m1.id, { tags: [] })
+    expect(untaggedDetail.tags).toBeUndefined()
+    expect(untaggedDetail.dirPath).not.toContain('【内部】')
+    const untaggedMicPath = repo.getAudioFilePath(m1.id, 'mic')
+    expect(untaggedMicPath).toBeTruthy()
+    expect(untaggedMicPath!).not.toContain('【内部】')
+    expect(existsSync(untaggedMicPath!)).toBe(true)
+
     const afterAudioDelete = repo.deleteAudio(m1.id)
     expect(afterAudioDelete.hasMicAudio).toBe(false)
     expect(afterAudioDelete.segments).toHaveLength(1)
     expect(afterAudioDelete.summaryMarkdown).toContain('SLA 保障')
-    expect(existsSync(renamedMicPath!)).toBe(false)
+    expect(existsSync(untaggedMicPath!)).toBe(false)
 
     // Import audio (WAV + non-WAV fallback peaks)
     const srcWav = join(root, 'external-call.wav')
@@ -415,6 +470,39 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     repo.delete(m2.id)
     expect(repo.get(m2.id)).toBeNull()
     expect(existsSync(m2.dirPath)).toBe(false)
+
+    // Verify seamless migration of legacy SQLite DB whose meetings_fts lacks `tags_text`
+    const legacyDbPath = join(root, 'legacy-fts.sqlite')
+    const legacyDb = new MeetingDatabase(legacyDbPath)
+    const legacyRepo = new MeetingRepo(legacyDb, root)
+    const lm = legacyRepo.createMeeting({
+      title: '旧版数据库测试会议',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'completed',
+      tags: ['极光集团']
+    })
+    // Simulate legacy FTS5 table without tags_text column
+    legacyDb.connection.exec('DROP TABLE meetings_fts;')
+    legacyDb.connection.exec(`
+      CREATE VIRTUAL TABLE meetings_fts USING fts5(
+        meeting_id UNINDEXED,
+        title,
+        app_name,
+        transcript_text,
+        summary_text,
+        notes_text,
+        tokenize='trigram'
+      );
+    `)
+    legacyDb.close()
+
+    const migratedDb = new MeetingDatabase(legacyDbPath)
+    const migratedHits = migratedDb.search('极光集团')
+    expect(migratedHits).toHaveLength(1)
+    expect(migratedHits[0].meetingId).toBe(lm.id)
+    expect(migratedHits[0].matchSource).toBe('tags')
+    migratedDb.close()
 
     db.close()
   })

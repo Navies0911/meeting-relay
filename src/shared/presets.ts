@@ -12,9 +12,10 @@ import type {
   SummaryTemplate
 } from './types'
 
-export const CURRENT_CONFIG_VERSION = 2
+export const CURRENT_CONFIG_VERSION = 3
 export const AUTO_SUMMARY_TEMPLATE_ID = 'auto'
 export const DEFAULT_FALLBACK_TEMPLATE_ID = 'general-meeting'
+export const DEFAULT_AI_MAX_TOKENS = 16384
 
 export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   {
@@ -595,13 +596,22 @@ export function createDefaultConfig(): AppConfig {
       provider: defaultAi.provider,
       baseUrl: defaultAi.baseUrl,
       model: defaultAi.defaultModel,
-      maxTokens: 4096,
+      maxTokens: DEFAULT_AI_MAX_TOKENS,
       language: 'zh-CN',
       defaultTemplateId: AUTO_SUMMARY_TEMPLATE_ID,
       autoSummarize: true,
       autoRenameTitle: true,
       customHeaders: {},
       enableCorpusGlossary: true
+    },
+    integrations: {
+      feishu: {
+        enabled: false,
+        appId: '',
+        defaultFolderToken: '',
+        webhookUrl: '',
+        defaultTarget: 'cloud-doc'
+      }
     },
     storageRoot: '',
     theme: 'light',

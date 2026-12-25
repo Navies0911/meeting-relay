@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Key, Loader2, Mic, Sparkles, Upload } from 'lucide-react'
 import { t } from '../../../shared/i18n'
 import { getAiPreset, getAsrPreset } from '../../../shared/presets'
@@ -32,7 +32,7 @@ interface MeetingsPageProps {
   isRecording: boolean
   recordingBusy: boolean
   onToggleRecording: () => void
-  onOpenSettingsTab: (tab: 'asr' | 'ai') => void
+  onOpenSettingsTab: (tab: 'asr' | 'ai' | 'integrations') => void
   detailRefreshNonce: number
 }
 
@@ -74,6 +74,30 @@ export function MeetingsPage({
   const hasAiKeyWarning = Boolean(
     secretStatus && (aiPreset?.requiresApiKey ?? true) && !secretStatus.hasAiApiKey
   )
+
+  // Collect all tags used across meetings (sorted by usage count, then locale alphabetical)
+  const allTags = useMemo(() => {
+    const counts = new Map<string, { name: string; count: number }>()
+    for (const m of meetings) {
+      for (const raw of m.tags ?? []) {
+        const clean = raw.trim()
+        if (!clean) continue
+        const key = clean.toLowerCase()
+        const existing = counts.get(key)
+        if (existing) {
+          existing.count++
+        } else {
+          counts.set(key, { name: clean, count: 1 })
+        }
+      }
+    }
+    return Array.from(counts.values()).sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name, locale)
+    )
+  }, [meetings, locale])
+
+  const feishuEnabled = Boolean(config.integrations?.feishu?.enabled)
+  const feishuWebhookConfigured = Boolean(config.integrations?.feishu?.webhookUrl?.trim())
 
   // Fetch full meeting detail whenever selectedMeetingId or external update nonce changes
   useEffect(() => {
@@ -177,6 +201,7 @@ export function MeetingsPage({
       {/* Left Column: Meeting List */}
       <MeetingList
         meetings={meetings}
+        allTags={allTags}
         loading={loadingMeetings}
         selectedMeetingId={selectedMeetingId}
         onSelectMeeting={handleSelectFromList}
@@ -192,7 +217,7 @@ export function MeetingsPage({
       {/* Right Column: Meeting Detail or Empty Canvas */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {loadingDetail && (!selectedDetail || selectedDetail.id !== selectedMeetingId) ? (
-          <div className="flex flex-1 items-center justify-center bg-[#F8F9FB] dark:bg-[#0F1117]">
+          <div className="flex flex-1 items-center justify-center bg-[#F7F8FA] dark:bg-[#0B0E14]">
             <Loader2 className="h-5 w-5 animate-spin text-[#4F46E5] dark:text-indigo-400" />
           </div>
         ) : selectedDetail ? (
@@ -200,7 +225,10 @@ export function MeetingsPage({
             meeting={selectedDetail}
             locale={locale}
             templates={templates}
+            allTags={allTags}
             defaultTemplateId={config.ai.defaultTemplateId}
+            feishuEnabled={feishuEnabled}
+            feishuWebhookConfigured={feishuWebhookConfigured}
             pipelineProgress={pipelineByMeeting[selectedDetail.id] ?? null}
             streamingSummary={streamingByMeeting[selectedDetail.id] ?? null}
             initialJumpSec={pendingJumpSec}

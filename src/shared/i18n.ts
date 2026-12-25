@@ -103,6 +103,7 @@ export const I18N_MESSAGES = {
     'settings.tabAudio': '音频与本地存储',
     'settings.tabAsr': '转录 API (ASR)',
     'settings.tabAi': 'AI 总结与模板',
+    'settings.tabIntegrations': '集成扩展 (飞书)',
     'settings.tabGeneral': '通用与关于',
 
     // Settings Details
@@ -232,6 +233,7 @@ export const I18N_MESSAGES = {
     'settings.tabAudio': 'Audio & Local Storage',
     'settings.tabAsr': 'Transcription API (ASR)',
     'settings.tabAi': 'AI Summary & Templates',
+    'settings.tabIntegrations': 'Integrations (Feishu)',
     'settings.tabGeneral': 'General & About',
 
     // Settings Details

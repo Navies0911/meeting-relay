@@ -41,9 +41,9 @@ import {
   ensureBaseDirectories,
   formatDateTimePrefix,
   formatMeetingTitleWithDateTime,
+  formatTaggedFileNameBase,
   getMeetingsRoot,
-  resolveUniqueDirPath,
-  sanitizeFileNameBase
+  resolveUniqueDirPath
 } from './paths'
 
 export const SUPPORTED_IMPORT_EXTENSIONS = new Set([
@@ -743,6 +743,30 @@ function cleanupEmptyParentDirsWithin(childPath: string, stopAtRoot: string): vo
   }
 }
 
+function normalizeTagsList(rawTags?: readonly string[]): string[] {
+  if (!Array.isArray(rawTags)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of rawTags) {
+    if (typeof item !== 'string') continue
+    const clean = item.trim().replace(/\s+/g, ' ')
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(clean)
+  }
+  return result
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 function rowToMeetingRecord(row: MeetingDbRow): MeetingRecord {
   const tags = parseJsonSafe<string[]>(row.tags_json, [])
   return {
@@ -788,11 +812,9 @@ export class MeetingRepo {
     const status: MeetingStatus = input.status ?? 'recording'
     const cleanTitle = input.title.trim() || '未命名会议'
     const slugHint = input.slugHint || cleanTitle || input.appName || input.appId
-    const dirPath = createMeetingDir(dataRoot, startedAt, slugHint, id)
+    const tags = normalizeTagsList(input.tags)
+    const dirPath = createMeetingDir(dataRoot, startedAt, slugHint, id, tags)
     const speakerAliases: SpeakerAliasMap = { ...(input.speakerAliases ?? {}) }
-    const tags = Array.isArray(input.tags)
-      ? input.tags.map((t) => t.trim()).filter(Boolean)
-      : []
 
     const row: MeetingDbRow = {
       id,
@@ -865,6 +887,7 @@ export class MeetingRepo {
         meetingId: row.id,
         title: row.title,
         appName: row.app_name,
+        tagsText: tags.join(' '),
         transcriptText: '',
         summaryText: '',
         notesText: ''
@@ -941,15 +964,16 @@ export class MeetingRepo {
     const now = new Date().toISOString()
 
     const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title
+    const existingTags = normalizeTagsList(parseJsonSafe<string[]>(existing.tags_json, []))
+    const tags = patch.tags !== undefined ? normalizeTagsList(patch.tags) : existingTags
+    const titleChanged = patch.title !== undefined && title !== existing.title
+    const tagsChanged = patch.tags !== undefined && !areStringArraysEqual(existingTags, tags)
+
     let activeDirPath = existing.dir_path
-    if (patch.title !== undefined && title !== existing.title && existing.status !== 'recording') {
-      activeDirPath = this.syncMeetingStoragePaths(existing, title)
+    if ((titleChanged || tagsChanged) && existing.status !== 'recording') {
+      activeDirPath = this.syncMeetingStoragePaths(existing, title, tags)
     }
 
-    const tags =
-      patch.tags !== undefined
-        ? patch.tags.map((t) => t.trim()).filter(Boolean)
-        : parseJsonSafe<string[]>(existing.tags_json, [])
     const speakerAliases =
       patch.speakerAliases !== undefined
         ? { ...patch.speakerAliases }
@@ -1018,9 +1042,10 @@ export class MeetingRepo {
       return this.hydrateDetail(existing)
     }
 
+    const existingTags = normalizeTagsList(parseJsonSafe<string[]>(existing.tags_json, []))
     const activeDirPath =
       existing.status !== 'recording'
-        ? this.syncMeetingStoragePaths(existing, cleanTitle)
+        ? this.syncMeetingStoragePaths(existing, cleanTitle, existingTags)
         : existing.dir_path
 
     const now = new Date().toISOString()
@@ -1419,16 +1444,23 @@ export class MeetingRepo {
     return normalizeRow<MeetingDbRow>(raw)
   }
 
-  private syncMeetingStoragePaths(row: MeetingDbRow, nextTitle: string): string {
+  private syncMeetingStoragePaths(
+    row: MeetingDbRow,
+    nextTitle: string,
+    nextTags?: readonly string[]
+  ): string {
     const currentDir = row.dir_path
     if (!currentDir || !existsSync(currentDir)) {
       return currentDir
     }
 
-    const formattedTitle = formatMeetingTitleWithDateTime(row.started_at, nextTitle)
-    const safeBase = sanitizeFileNameBase(formattedTitle, 64)
+    const resolvedTags =
+      nextTags !== undefined
+        ? normalizeTagsList(nextTags)
+        : normalizeTagsList(parseJsonSafe<string[]>(row.tags_json, []))
+    const safeBase = formatTaggedFileNameBase(row.started_at, nextTitle, resolvedTags)
 
-    // 1. Rename persisted audio source files inside current meeting folder to match `日期时间 + 主题`
+    // 1. Rename persisted audio source files inside current meeting folder to match `[【标签】]日期时间 + 主题`
     const located = locateAudioFilesInDir(currentDir)
     if (located.mic && existsSync(located.mic)) {
       const targetMic = join(currentDir, buildAudioFileName(safeBase, 'mic', extname(located.mic) || '.wav'))
@@ -1445,14 +1477,20 @@ export class MeetingRepo {
       }
     }
 
-    // 2. Rename / organize meeting folder under `meetings/YYYY-MM-DD/YYYY-MM-DD HH-mm 主题`
+    // 2. Rename / organize meeting folder under `meetings/YYYY-MM-DD/[【标签】]YYYY-MM-DD HH-mm 主题`
     const meetingsRoot = getMeetingsRoot(this.getDataRoot())
     const relToRoot = relative(resolve(meetingsRoot), resolve(currentDir))
     if (!relToRoot || relToRoot.startsWith('..') || isAbsolute(relToRoot)) {
       return currentDir
     }
 
-    const desiredDir = buildMeetingDirPath(this.getDataRoot(), row.started_at, nextTitle, row.id)
+    const desiredDir = buildMeetingDirPath(
+      this.getDataRoot(),
+      row.started_at,
+      nextTitle,
+      row.id,
+      resolvedTags
+    )
     const targetDir = resolveUniqueDirPath(desiredDir, currentDir)
 
     if (resolve(currentDir) !== resolve(targetDir)) {
@@ -1521,6 +1559,7 @@ export class MeetingRepo {
         meetingId: row.id,
         title: row.title,
         appName: row.app_name,
+        tagsText: normalizeTagsList(parseJsonSafe<string[]>(row.tags_json, [])).join(' '),
         transcriptText: row.transcript_text,
         summaryText: row.summary_text,
         notesText: row.notes_text

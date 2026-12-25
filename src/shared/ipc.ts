@@ -22,6 +22,10 @@ import type {
   DetectorStatus,
   ExportMarkdownOptions,
   ExportResult,
+  FeishuIntegrationStatus,
+  FeishuShareOptions,
+  FeishuShareResult,
+  FeishuTestOptions,
   ImportAudioOptions,
   MeetingDetail,
   MeetingRecord,
@@ -105,6 +109,11 @@ export const IPC_CHANNELS = {
   TEMPLATES_DELETE: 'templates:delete',
   TEMPLATES_RESET_BUILT_INS: 'templates:resetBuiltIns',
 
+  // Third-Party Integrations (Reserved Feishu Interface)
+  INTEGRATIONS_FEISHU_STATUS: 'integrations:feishuStatus',
+  INTEGRATIONS_FEISHU_SHARE: 'integrations:feishuShare',
+  INTEGRATIONS_FEISHU_TEST: 'integrations:feishuTest',
+
   // Main -> Renderer Push Events
   EVENT_DETECTOR_STATUS: 'event:detector-status',
   EVENT_RECORDING_STATE: 'event:recording-state',
@@ -186,6 +195,13 @@ export interface ElectronAPI {
     save(input: SummaryTemplateInput): Promise<SummaryTemplate>
     delete(id: string): Promise<void>
     resetBuiltIns(): Promise<SummaryTemplate[]>
+  }
+  integrations: {
+    feishu: {
+      getStatus(): Promise<FeishuIntegrationStatus>
+      share(options: FeishuShareOptions): Promise<FeishuShareResult>
+      testConnection(options?: FeishuTestOptions): Promise<ConnectionTestResult>
+    }
   }
   events: {
     onDetectorStatus(listener: (status: DetectorStatus) => void): Unsubscribe

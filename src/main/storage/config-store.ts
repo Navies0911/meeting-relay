@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import {
   AUTO_SUMMARY_TEMPLATE_ID,
   CURRENT_CONFIG_VERSION,
+  DEFAULT_AI_MAX_TOKENS,
   createDefaultAppRules,
   createDefaultConfig
 } from '@shared/presets'
@@ -17,6 +18,7 @@ import type {
   AudioRetentionMode,
   AudioScope,
   DeepPartial,
+  FeishuShareTarget,
   LocaleCode,
   RecordingMode,
   ThemeMode
@@ -63,6 +65,10 @@ const VALID_AI_PRESETS: ReadonlySet<AiPresetId> = new Set([
 ])
 const VALID_THEMES: ReadonlySet<ThemeMode> = new Set(['light', 'dark', 'system'])
 const VALID_LOCALES: ReadonlySet<LocaleCode> = new Set(['zh-CN', 'en-US'])
+const VALID_FEISHU_TARGETS: ReadonlySet<FeishuShareTarget> = new Set([
+  'cloud-doc',
+  'webhook-card'
+])
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -196,6 +202,8 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
   const rawAudio = isPlainObject(raw.audio) ? raw.audio : {}
   const rawAsr = isPlainObject(raw.asr) ? raw.asr : {}
   const rawAi = isPlainObject(raw.ai) ? raw.ai : {}
+  const rawIntegrations = isPlainObject(raw.integrations) ? raw.integrations : {}
+  const rawFeishu = isPlainObject(rawIntegrations.feishu) ? rawIntegrations.feishu : {}
 
   const asrProvider = asEnum(rawAsr.provider, VALID_ASR_PROVIDERS, defaults.asr.provider)
   const inferredAsrProtocol: AsrProtocolType =
@@ -317,7 +325,7 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
       provider: asEnum(rawAi.provider, VALID_AI_PROVIDERS, defaults.ai.provider),
       baseUrl: asTrimmedString(rawAi.baseUrl, defaults.ai.baseUrl),
       model: asTrimmedString(rawAi.model, defaults.ai.model),
-      maxTokens: clampInteger(rawAi.maxTokens, defaults.ai.maxTokens, 256, 32768),
+      maxTokens: clampInteger(rawAi.maxTokens, defaults.ai.maxTokens, 256, 65536),
       language: asTrimmedString(rawAi.language, defaults.ai.language) || 'auto',
       defaultTemplateId:
         asTrimmedString(rawAi.defaultTemplateId, defaults.ai.defaultTemplateId) ||
@@ -332,6 +340,22 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
         rawAi.enableCorpusGlossary,
         defaults.ai.enableCorpusGlossary
       )
+    },
+    integrations: {
+      feishu: {
+        enabled: asBoolean(rawFeishu.enabled, defaults.integrations.feishu.enabled),
+        appId: asTrimmedString(rawFeishu.appId, defaults.integrations.feishu.appId),
+        defaultFolderToken: asTrimmedString(
+          rawFeishu.defaultFolderToken,
+          defaults.integrations.feishu.defaultFolderToken
+        ),
+        webhookUrl: asTrimmedString(rawFeishu.webhookUrl, defaults.integrations.feishu.webhookUrl),
+        defaultTarget: asEnum(
+          rawFeishu.defaultTarget,
+          VALID_FEISHU_TARGETS,
+          defaults.integrations.feishu.defaultTarget
+        )
+      }
     },
     storageRoot: asString(raw.storageRoot, defaults.storageRoot).trim(),
     theme: asEnum(raw.theme, VALID_THEMES, defaults.theme),
@@ -431,8 +455,12 @@ export class ConfigStore {
 
       if (rawVersion < CURRENT_CONFIG_VERSION) {
         // v1 -> v2 migration: switch legacy factory default 'business-client' to smart auto ('auto', fallback general-meeting)
-        if (normalized.ai.defaultTemplateId === 'business-client') {
+        if (rawVersion < 2 && normalized.ai.defaultTemplateId === 'business-client') {
           normalized.ai.defaultTemplateId = AUTO_SUMMARY_TEMPLATE_ID
+        }
+        // v1/v2 -> v3 migration: raise legacy 4096 maxTokens cap to 16384 to prevent summary truncation on long meetings / thinking models
+        if (rawVersion < 3 && normalized.ai.maxTokens === 4096) {
+          normalized.ai.maxTokens = DEFAULT_AI_MAX_TOKENS
         }
         normalized.version = CURRENT_CONFIG_VERSION
         atomicWriteFileSync(this.configPath, `${JSON.stringify(normalized, null, 2)}\n`)

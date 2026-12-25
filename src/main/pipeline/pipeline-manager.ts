@@ -32,7 +32,7 @@ import {
 import { formatMeetingTitleWithDateTime, stripLeadingDateTimePrefix } from '../storage/paths'
 import type { SecretStore } from '../storage/secret-store'
 import type { TemplateService } from '../storage/template-service'
-import { AiClient } from './ai-client'
+import { AiClient, type AiChatMessage } from './ai-client'
 import { AsrClient, isAbortError, isLocalEndpointUrl } from './asr-client'
 import {
   mergeAndPostProcessTranscript,
@@ -69,6 +69,55 @@ const DEFAULT_ASR_CONCURRENCY = 3
 const DEFAULT_MAP_CONCURRENCY = 2
 const DEFAULT_SINGLE_PASS_CHAR_BUDGET = 48_000
 const DEFAULT_MAP_CHUNK_CHAR_SIZE = 32_000
+const MAX_SUMMARY_CONTINUATION_ROUNDS = 3
+const MAX_MAP_CONTINUATION_ROUNDS = 2
+
+const CONTINUATION_USER_PROMPT =
+  '你刚才的输出因长度限制或流式中断未能完整结束。请严格从上一个字符中断的位置无缝接着输出剩余全部内容，切勿重复已经输出的内容，不要添加任何解释或寒暄，保持原有的 Markdown 结构与 [MM:SS] 时间戳，直至完整收尾。'
+
+/**
+ * Seamlessly stitches a continuation chunk onto an already-generated partial Markdown summary,
+ * removing any duplicated suffix/prefix overlap at the boundary and fixing Markdown list/task
+ * spacing (e.g. `- [ ]` + `**Action**` -> `- [ ] **Action**`).
+ */
+export function mergeContinuationText(existing: string, continuation: string): string {
+  if (!continuation) return existing
+  if (!existing) return continuation
+
+  // 1. Check exact suffix-prefix overlap (up to 240 chars) on raw existing & trimmed-leading continuation
+  const maxCheck = Math.min(240, existing.length, continuation.length)
+  for (let len = maxCheck; len >= 4; len--) {
+    if (existing.endsWith(continuation.slice(0, len))) {
+      return existing + continuation.slice(len)
+    }
+  }
+
+  // 2. Check overlap when continuation starts with whitespace/newlines before echoing the interrupted trailing line
+  const trimmedCont = continuation.trimStart()
+  if (trimmedCont.length > 0 && trimmedCont.length < continuation.length) {
+    const maxTrimCheck = Math.min(240, existing.length, trimmedCont.length)
+    for (let len = maxTrimCheck; len >= 4; len--) {
+      if (existing.endsWith(trimmedCont.slice(0, len))) {
+        return existing + trimmedCont.slice(len)
+      }
+    }
+  }
+
+  // 3. Check exact match against the last non-empty line (e.g. existing ends with "- [ ]" or "- [ ] " and continuation repeats "- [ ] ...")
+  const existingTrimmedEnd = existing.trimEnd()
+  const lastNewline = existingTrimmedEnd.lastIndexOf('\n')
+  const lastLine = existingTrimmedEnd.slice(lastNewline + 1)
+  if (lastLine.length >= 3 && trimmedCont.startsWith(lastLine)) {
+    return existingTrimmedEnd + trimmedCont.slice(lastLine.length)
+  }
+
+  // 4. Preserve clean spacing when interrupted right after a Markdown checkbox/bullet ("- [ ]" + "**任务**")
+  if (/(?:^|\n)\s*[-*+]\s*\[[ xX]?\]$/.test(existing) && /^[^\s\r\n]/.test(continuation)) {
+    return `${existing} ${continuation}`
+  }
+
+  return existing + continuation
+}
 
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -1054,7 +1103,7 @@ export class PipelineManager extends EventEmitter {
       const shortTplName = getShortTemplateName(template.name)
 
       if (formattedTranscript.length <= this.singlePassCharBudget) {
-        // Single-pass streaming summarization
+        // Single-pass streaming summarization with automatic truncation recovery
         const userPrompt = renderSummaryUserPrompt(template.userPromptTemplate, {
           title: meeting.title,
           appName: meeting.appName,
@@ -1067,7 +1116,7 @@ export class PipelineManager extends EventEmitter {
 
         let lastProgressEmit = 0
         let receivedFirstToken = false
-        const expectedChars = Math.max(900, Math.min(3200, Math.round(formattedTranscript.length * 0.35)))
+        const expectedChars = Math.max(900, Math.min(3600, Math.round(formattedTranscript.length * 0.35)))
         const waitTicker = setInterval(() => {
           if (receivedFirstToken || controller.signal.aborted) return
           if (currentSummaryPct < 32) {
@@ -1084,46 +1133,40 @@ export class PipelineManager extends EventEmitter {
         }, 650)
 
         try {
-          finalSummary = await this.aiClient.streamChat(
-            {
-              provider: config.ai.provider,
-              baseUrl: config.ai.baseUrl,
-              model: config.ai.model,
-              apiKey: aiApiKey,
-              systemPrompt,
-              userPrompt,
-              maxTokens: config.ai.maxTokens,
-              customHeaders: config.ai.customHeaders,
-              signal: controller.signal
-            },
-            {
-              onDelta: (delta, accumulated) => {
-                receivedFirstToken = true
-                this.emitSummaryStream({
+          finalSummary = await this.streamSummaryWithAutoContinue({
+            meetingId,
+            jobId,
+            templateId: template.id,
+            shortTplName,
+            config,
+            aiApiKey,
+            systemPrompt,
+            userPrompt,
+            signal: controller.signal,
+            onProgressUpdate: (accumulated, continuationRound) => {
+              receivedFirstToken = true
+              const now = Date.now()
+              if (now - lastProgressEmit >= 160 || continuationRound > 0) {
+                lastProgressEmit = now
+                const ratio = Math.min(1, accumulated.length / expectedChars)
+                const estProgress =
+                  continuationRound > 0
+                    ? Math.min(95, Math.max(88, currentSummaryPct + 1))
+                    : Math.min(93, Math.round(20 + ratio * 73))
+                currentSummaryPct = Math.max(currentSummaryPct, estProgress)
+                this.emitProgress(
                   meetingId,
-                  templateId: template.id,
-                  delta,
-                  accumulated,
-                  done: false
-                })
-                const now = Date.now()
-                if (now - lastProgressEmit >= 160) {
-                  lastProgressEmit = now
-                  const ratio = Math.min(1, accumulated.length / expectedChars)
-                  const estProgress = Math.min(93, Math.round(20 + ratio * 73))
-                  currentSummaryPct = Math.max(currentSummaryPct, estProgress)
-                  this.emitProgress(
-                    meetingId,
-                    jobId,
-                    'summarizing',
-                    currentSummaryPct,
-                    `正在 AI 润色总结（${shortTplName}）…`,
-                    shortTplName
-                  )
-                }
+                  jobId,
+                  'summarizing',
+                  currentSummaryPct,
+                  continuationRound > 0
+                    ? `正在续写剩余纪要内容（防截断 #${continuationRound}）…`
+                    : `正在 AI 润色总结（${shortTplName}）…`,
+                  shortTplName
+                )
               }
             }
-          )
+          })
         } finally {
           clearInterval(waitTicker)
         }
@@ -1151,21 +1194,19 @@ export class PipelineManager extends EventEmitter {
           .filter(Boolean)
           .join('\n\n')
 
+        const mapMaxTokens = Math.min(8192, Math.max(4096, config.ai.maxTokens))
         let completedMaps = 0
         const partialSummaries = await runWithConcurrency(
           chunks,
           this.mapConcurrency,
           async (chunkText, idx) => {
             const partPrompt = `会议标题：${meeting.title}\n当前片段：第 ${idx + 1} / ${chunks.length} 段\n\n请提炼本段的结构化会议要点（保留所有 [MM:SS] 时间戳）：\n\n${chunkText}`
-            const extracted = await this.aiClient.completeChat({
-              provider: config.ai.provider,
-              baseUrl: config.ai.baseUrl,
-              model: config.ai.model,
-              apiKey: aiApiKey,
+            const extracted = await this.completeMapChunkWithAutoContinue({
+              config,
+              aiApiKey,
               systemPrompt: mapSystemPrompt,
               userPrompt: partPrompt,
-              maxTokens: Math.min(2048, config.ai.maxTokens),
-              customHeaders: config.ai.customHeaders,
+              maxTokens: mapMaxTokens,
               signal: controller.signal
             })
             completedMaps++
@@ -1197,7 +1238,34 @@ export class PipelineManager extends EventEmitter {
           shortTplName
         )
 
-        const combinedExtracts = partialSummaries.join('\n\n')
+        let combinedExtracts = partialSummaries.join('\n\n')
+        // Hierarchical consolidation if ultra-long meeting extracts still exceed single-pass budget
+        if (combinedExtracts.length > this.singlePassCharBudget) {
+          const extractGroups = splitTranscriptForMapReduce(
+            combinedExtracts,
+            this.mapChunkCharSize
+          )
+          const consolidated = await runWithConcurrency(
+            extractGroups,
+            this.mapConcurrency,
+            async (groupText, gIdx) => {
+              const consolidatePrompt = `会议标题：${meeting.title}\n请将以下第 ${gIdx + 1} / ${extractGroups.length} 组分段提炼要点进行去重合并，完整保留所有关键决议、数据、待办及 [MM:SS] 时间戳：\n\n${groupText}`
+              return this.completeMapChunkWithAutoContinue({
+                config,
+                aiApiKey,
+                systemPrompt: mapSystemPrompt,
+                userPrompt: consolidatePrompt,
+                maxTokens: mapMaxTokens,
+                signal: controller.signal
+              })
+            },
+            controller.signal
+          )
+          combinedExtracts = consolidated
+            .map((c, idx) => `### 合并提炼 ${idx + 1} / ${consolidated.length}\n${c.trim()}`)
+            .join('\n\n')
+        }
+
         const reduceUserPrompt = renderSummaryUserPrompt(template.userPromptTemplate, {
           title: meeting.title,
           appName: meeting.appName,
@@ -1209,44 +1277,38 @@ export class PipelineManager extends EventEmitter {
         })
 
         let lastProgressEmit = 0
-        finalSummary = await this.aiClient.streamChat(
-          {
-            provider: config.ai.provider,
-            baseUrl: config.ai.baseUrl,
-            model: config.ai.model,
-            apiKey: aiApiKey,
-            systemPrompt,
-            userPrompt: reduceUserPrompt,
-            maxTokens: config.ai.maxTokens,
-            customHeaders: config.ai.customHeaders,
-            signal: controller.signal
-          },
-          {
-            onDelta: (delta, accumulated) => {
-              this.emitSummaryStream({
+        finalSummary = await this.streamSummaryWithAutoContinue({
+          meetingId,
+          jobId,
+          templateId: template.id,
+          shortTplName,
+          config,
+          aiApiKey,
+          systemPrompt,
+          userPrompt: reduceUserPrompt,
+          signal: controller.signal,
+          onProgressUpdate: (accumulated, continuationRound) => {
+            const now = Date.now()
+            if (now - lastProgressEmit >= 160 || continuationRound > 0) {
+              lastProgressEmit = now
+              const estProgress =
+                continuationRound > 0
+                  ? Math.min(95, Math.max(90, currentSummaryPct + 1))
+                  : Math.min(93, 68 + Math.floor(accumulated.length / 75))
+              currentSummaryPct = Math.max(currentSummaryPct, estProgress)
+              this.emitProgress(
                 meetingId,
-                templateId: template.id,
-                delta,
-                accumulated,
-                done: false
-              })
-              const now = Date.now()
-              if (now - lastProgressEmit >= 160) {
-                lastProgressEmit = now
-                const estProgress = Math.min(93, 68 + Math.floor(accumulated.length / 75))
-                currentSummaryPct = Math.max(currentSummaryPct, estProgress)
-                this.emitProgress(
-                  meetingId,
-                  jobId,
-                  'summarizing',
-                  currentSummaryPct,
-                  `正在 AI 润色汇总最终纪要（${shortTplName}）…`,
-                  shortTplName
-                )
-              }
+                jobId,
+                'summarizing',
+                currentSummaryPct,
+                continuationRound > 0
+                  ? `正在续写剩余最终纪要（防截断 #${continuationRound}）…`
+                  : `正在 AI 润色汇总最终纪要（${shortTplName}）…`,
+                shortTplName
+              )
             }
           }
-        )
+        })
       }
 
       const trimmedSummary = finalSummary.trim()
@@ -1329,6 +1391,224 @@ export class PipelineManager extends EventEmitter {
     }
   }
 
+  private async streamSummaryWithAutoContinue(params: {
+    meetingId: string
+    jobId: string
+    templateId: string
+    shortTplName: string
+    config: ReturnType<ConfigStore['get']>
+    aiApiKey: string | null
+    systemPrompt: string
+    userPrompt: string
+    signal: AbortSignal
+    onProgressUpdate: (accumulated: string, continuationRound: number) => void
+  }): Promise<string> {
+    const {
+      meetingId,
+      templateId,
+      config,
+      aiApiKey,
+      systemPrompt,
+      userPrompt,
+      signal,
+      onProgressUpdate
+    } = params
+
+    // For Gemini 2.5/3.x thinking models, `maxOutputTokens` includes internal thoughts;
+    // ensure a generous minimum floor for full summaries so output is never prematurely cut off.
+    const effectiveMaxTokens =
+      config.ai.provider === 'gemini'
+        ? Math.max(16384, config.ai.maxTokens)
+        : Math.max(4096, config.ai.maxTokens)
+
+    const initialResult = await this.aiClient.streamChatWithResult(
+      {
+        provider: config.ai.provider,
+        baseUrl: config.ai.baseUrl,
+        model: config.ai.model,
+        apiKey: aiApiKey,
+        systemPrompt,
+        userPrompt,
+        maxTokens: effectiveMaxTokens,
+        customHeaders: config.ai.customHeaders,
+        signal
+      },
+      {
+        onDelta: (delta, accumulated) => {
+          this.emitSummaryStream({
+            meetingId,
+            templateId,
+            delta,
+            accumulated,
+            done: false
+          })
+          onProgressUpdate(accumulated, 0)
+        }
+      }
+    )
+
+    let totalSummary = initialResult.text
+    let needsContinue = initialResult.truncated
+
+    for (
+      let round = 1;
+      needsContinue &&
+      round <= MAX_SUMMARY_CONTINUATION_ROUNDS &&
+      totalSummary.trim().length > 0 &&
+      !signal.aborted;
+      round++
+    ) {
+      onProgressUpdate(totalSummary, round)
+
+      const baseBeforeRound = totalSummary
+      let seamResolved = false
+      let seamBuffer = ''
+      let liveMerged = baseBeforeRound
+
+      const messages: AiChatMessage[] = [
+        { role: 'user', content: userPrompt },
+        { role: 'assistant', content: baseBeforeRound },
+        { role: 'user', content: CONTINUATION_USER_PROMPT }
+      ]
+
+      const contResult = await this.aiClient.streamChatWithResult(
+        {
+          provider: config.ai.provider,
+          baseUrl: config.ai.baseUrl,
+          model: config.ai.model,
+          apiKey: aiApiKey,
+          systemPrompt,
+          userPrompt: CONTINUATION_USER_PROMPT,
+          messages,
+          maxTokens: effectiveMaxTokens,
+          customHeaders: config.ai.customHeaders,
+          signal
+        },
+        {
+          onDelta: (delta) => {
+            if (!seamResolved) {
+              seamBuffer += delta
+              if (seamBuffer.length < 48 && !seamBuffer.includes('\n')) {
+                return
+              }
+              seamResolved = true
+              const merged = mergeContinuationText(baseBeforeRound, seamBuffer)
+              const netDelta = merged.slice(liveMerged.length)
+              liveMerged = merged
+              if (netDelta) {
+                this.emitSummaryStream({
+                  meetingId,
+                  templateId,
+                  delta: netDelta,
+                  accumulated: liveMerged,
+                  done: false
+                })
+                onProgressUpdate(liveMerged, round)
+              }
+              return
+            }
+
+            liveMerged += delta
+            this.emitSummaryStream({
+              meetingId,
+              templateId,
+              delta,
+              accumulated: liveMerged,
+              done: false
+            })
+            onProgressUpdate(liveMerged, round)
+          }
+        }
+      )
+
+      if (!contResult.text.trim()) {
+        break
+      }
+
+      const finalMerged = mergeContinuationText(baseBeforeRound, contResult.text)
+      if (finalMerged.length <= baseBeforeRound.length) {
+        break
+      }
+
+      if (finalMerged !== liveMerged) {
+        const tailDelta = finalMerged.startsWith(liveMerged)
+          ? finalMerged.slice(liveMerged.length)
+          : ''
+        this.emitSummaryStream({
+          meetingId,
+          templateId,
+          delta: tailDelta,
+          accumulated: finalMerged,
+          done: false
+        })
+      }
+
+      totalSummary = finalMerged
+      needsContinue = contResult.truncated
+    }
+
+    return totalSummary
+  }
+
+  private async completeMapChunkWithAutoContinue(params: {
+    config: ReturnType<ConfigStore['get']>
+    aiApiKey: string | null
+    systemPrompt: string
+    userPrompt: string
+    maxTokens: number
+    signal: AbortSignal
+  }): Promise<string> {
+    const { config, aiApiKey, systemPrompt, userPrompt, maxTokens, signal } = params
+    const effectiveMaxTokens =
+      config.ai.provider === 'gemini' ? Math.max(8192, maxTokens) : maxTokens
+
+    const initial = await this.aiClient.completeChatWithResult({
+      provider: config.ai.provider,
+      baseUrl: config.ai.baseUrl,
+      model: config.ai.model,
+      apiKey: aiApiKey,
+      systemPrompt,
+      userPrompt,
+      maxTokens: effectiveMaxTokens,
+      customHeaders: config.ai.customHeaders,
+      signal
+    })
+
+    let combined = initial.text
+    let truncated = initial.truncated
+
+    for (
+      let round = 1;
+      truncated && round <= MAX_MAP_CONTINUATION_ROUNDS && combined.trim().length > 0 && !signal.aborted;
+      round++
+    ) {
+      const next = await this.aiClient.completeChatWithResult({
+        provider: config.ai.provider,
+        baseUrl: config.ai.baseUrl,
+        model: config.ai.model,
+        apiKey: aiApiKey,
+        systemPrompt,
+        userPrompt: CONTINUATION_USER_PROMPT,
+        messages: [
+          { role: 'user', content: userPrompt },
+          { role: 'assistant', content: combined },
+          { role: 'user', content: CONTINUATION_USER_PROMPT }
+        ],
+        maxTokens: effectiveMaxTokens,
+        customHeaders: config.ai.customHeaders,
+        signal
+      })
+
+      if (!next.text.trim()) break
+      const merged = mergeContinuationText(combined, next.text)
+      if (merged.length <= combined.length) break
+      combined = merged
+      truncated = next.truncated
+    }
+
+    return combined
+  }
+
   private async selectAutoSummaryTemplate(
     input: { title: string; transcriptExcerpt: string; notes: string },
     templates: SummaryTemplate[],
@@ -1372,7 +1652,7 @@ export class PipelineManager extends EventEmitter {
         apiKey: aiApiKey,
         systemPrompt,
         userPrompt,
-        maxTokens: 48,
+        maxTokens: config.ai.provider === 'gemini' ? 512 : 48,
         customHeaders: config.ai.customHeaders,
         timeoutMs: 12_000,
         maxRetries: 0,
@@ -1409,7 +1689,7 @@ export class PipelineManager extends EventEmitter {
         apiKey: aiApiKey,
         systemPrompt,
         userPrompt: `请为以下会议纪要提炼会议主题：\n\n${excerpt}`,
-        maxTokens: 64,
+        maxTokens: config.ai.provider === 'gemini' ? 512 : 64,
         customHeaders: config.ai.customHeaders,
         timeoutMs: 15_000,
         maxRetries: 1,

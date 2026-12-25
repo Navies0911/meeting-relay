@@ -49,6 +49,7 @@ import {
   TemplateService
 } from './storage'
 import { PipelineManager } from './pipeline'
+import { FeishuService } from './integrations'
 import {
   LinuxAudioDetector,
   MeetingDetectorEngine,
@@ -93,6 +94,7 @@ let meetingRepo: MeetingRepo | null = null
 let corpusService: CorpusService | null = null
 let templateService: TemplateService | null = null
 let pipelineManager: PipelineManager | null = null
+let feishuService: FeishuService | null = null
 let platformProvider: PlatformDetectorProvider | null = null
 let detectorEngine: MeetingDetectorEngine | null = null
 let recorderManager: RecorderManager | null = null
@@ -511,6 +513,11 @@ function initializeApp(): void {
     templateService,
     db
   })
+  feishuService = new FeishuService({
+    configStore,
+    secretStore,
+    meetingRepo
+  })
 
   // Recover any interrupted recordings/jobs from a previous unexpected exit
   recoverStaleMeetingsOnStartup(meetingRepo)
@@ -651,6 +658,7 @@ function initializeApp(): void {
     corpusService,
     templateService,
     pipelineManager,
+    feishuService,
     platformProvider,
     detectorEngine,
     recorderManager,

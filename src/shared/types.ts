@@ -47,11 +47,12 @@ export type MeetingStatus =
   | 'completed'
   | 'error'
 
-export type SecretKeyName = 'asrApiKey' | 'aiApiKey'
+export type SecretKeyName = 'asrApiKey' | 'aiApiKey' | 'feishuAppSecret'
 
 export interface SecretStatus {
   hasAsrApiKey: boolean
   hasAiApiKey: boolean
+  hasFeishuAppSecret: boolean
   storageBackend: 'safeStorage' | 'encryptedFile'
 }
 
@@ -142,6 +143,58 @@ export interface AiSummaryConfig {
   enableCorpusGlossary: boolean
 }
 
+export type FeishuShareTarget = 'cloud-doc' | 'webhook-card'
+
+export interface FeishuIntegrationConfig {
+  enabled: boolean
+  /** Reserved Feishu Open Platform App ID (cli_xxx) for personal Cloud Docs OAuth / docx API. */
+  appId: string
+  /** Optional target Feishu Drive folder token for personal Cloud Docs import. */
+  defaultFolderToken: string
+  /** Optional Feishu Custom Bot Webhook URL for one-click interactive card sharing. */
+  webhookUrl: string
+  /** Preferred default share target. */
+  defaultTarget: FeishuShareTarget
+}
+
+export interface IntegrationsConfig {
+  feishu: FeishuIntegrationConfig
+}
+
+export interface FeishuShareOptions {
+  meetingId: string
+  target?: FeishuShareTarget
+  includeSummary?: boolean
+  includeNotes?: boolean
+  includeTranscript?: boolean
+  folderToken?: string
+}
+
+export interface FeishuShareResult {
+  ok: boolean
+  /** Indicates the target Feishu Open API capability is currently reserved for future activation. */
+  reserved?: boolean
+  target: FeishuShareTarget
+  docUrl?: string
+  message: string
+}
+
+export interface FeishuTestOptions {
+  target?: FeishuShareTarget
+  appId?: string
+  appSecret?: string
+  webhookUrl?: string
+}
+
+export interface FeishuIntegrationStatus {
+  enabled: boolean
+  hasAppId: boolean
+  hasAppSecret: boolean
+  hasWebhookUrl: boolean
+  cloudDocApiReserved: boolean
+  defaultTarget: FeishuShareTarget
+}
+
 export interface AppConfig {
   version: number
   recordingMode: RecordingMode
@@ -149,6 +202,7 @@ export interface AppConfig {
   audio: AudioConfig
   asr: AsrConfig
   ai: AiSummaryConfig
+  integrations: IntegrationsConfig
   /** Custom data directory path; empty string uses OS default data directory. */
   storageRoot: string
   theme: ThemeMode
@@ -481,7 +535,7 @@ export interface SearchResult {
   startedAt: string
   durationSec: number
   status: MeetingStatus
-  matchSource: 'title' | 'transcript' | 'summary' | 'notes'
+  matchSource: 'title' | 'tags' | 'transcript' | 'summary' | 'notes'
   snippet: string
   segmentId?: string
   startSec?: number
@@ -535,7 +589,7 @@ export interface AppInfo {
 export interface NavigateEventPayload {
   view: 'meetings' | 'corpus' | 'settings'
   meetingId?: string
-  settingsTab?: 'detection' | 'audio' | 'asr' | 'ai' | 'general'
+  settingsTab?: 'detection' | 'audio' | 'asr' | 'ai' | 'integrations' | 'general'
 }
 
 // --- Preset Definition Shapes ---

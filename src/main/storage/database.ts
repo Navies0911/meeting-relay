@@ -83,6 +83,7 @@ interface SearchRow {
   started_at: string
   duration_sec: number
   status: MeetingStatus
+  tags_json: string
   transcript_text: string
   summary_text: string
   notes_text: string
@@ -163,6 +164,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
   meeting_id UNINDEXED,
   title,
   app_name,
+  tags_text,
   transcript_text,
   summary_text,
   notes_text,
@@ -237,16 +239,31 @@ function extractSnippet(text: string, tokens: string[], maxLength = 120): string
   return `${prefix}${collapsed.slice(start, end).trim()}${suffix}`
 }
 
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : []
+  } catch {
+    return []
+  }
+}
+
 function resolveMatchField(
-  row: Pick<SearchRow, 'title' | 'summary_text' | 'transcript_text' | 'notes_text'>,
+  row: Pick<SearchRow, 'title' | 'tags_json' | 'summary_text' | 'transcript_text' | 'notes_text'>,
   tokens: string[]
 ): { source: SearchResult['matchSource']; snippet: string; priorityBoost: number } {
+  const tags = parseTagsJson(row.tags_json)
+  const tagsDisplay = tags.map((tag) => `【${tag}】`).join(' ')
   const fields: Array<{
     source: SearchResult['matchSource']
     text: string
     priorityBoost: number
   }> = [
     { source: 'title', text: row.title, priorityBoost: 100 },
+    { source: 'tags', text: tagsDisplay, priorityBoost: 85 },
     { source: 'summary', text: row.summary_text, priorityBoost: 70 },
     { source: 'transcript', text: row.transcript_text, priorityBoost: 55 },
     { source: 'notes', text: row.notes_text, priorityBoost: 45 }
@@ -258,7 +275,7 @@ function resolveMatchField(
     if (tokens.some((tok) => lower.includes(tok.toLowerCase()))) {
       return {
         source: field.source,
-        snippet: extractSnippet(field.text, tokens),
+        snippet: field.source === 'tags' ? field.text : extractSnippet(field.text, tokens),
         priorityBoost: field.priorityBoost
       }
     }
@@ -301,6 +318,59 @@ export class MeetingDatabase {
 
   private initializeSchema(): void {
     this.connection.exec(SCHEMA_SQL)
+    this.migrateFtsTagsColumnIfNeeded()
+  }
+
+  private migrateFtsTagsColumnIfNeeded(): void {
+    const cols = normalizeRows<{ name: string }>(
+      this.connection.prepare('PRAGMA table_info(meetings_fts)').all()
+    )
+    const hasTagsText = cols.some((c) => c.name === 'tags_text')
+    if (hasTagsText) return
+
+    this.transaction(() => {
+      this.connection.exec('DROP TABLE IF EXISTS meetings_fts;')
+      this.connection.exec(`
+        CREATE VIRTUAL TABLE meetings_fts USING fts5(
+          meeting_id UNINDEXED,
+          title,
+          app_name,
+          tags_text,
+          transcript_text,
+          summary_text,
+          notes_text,
+          tokenize='trigram'
+        );
+      `)
+      const existingRows = normalizeRows<
+        Pick<
+          MeetingDbRow,
+          'id' | 'title' | 'app_name' | 'tags_json' | 'transcript_text' | 'summary_text' | 'notes_text'
+        >
+      >(
+        this.connection
+          .prepare(
+            'SELECT id, title, app_name, tags_json, transcript_text, summary_text, notes_text FROM meetings'
+          )
+          .all()
+      )
+      const insertStmt = this.connection.prepare(
+        `INSERT INTO meetings_fts (
+           meeting_id, title, app_name, tags_text, transcript_text, summary_text, notes_text
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      for (const row of existingRows) {
+        insertStmt.run(
+          row.id,
+          row.title,
+          row.app_name,
+          parseTagsJson(row.tags_json).join(' '),
+          row.transcript_text,
+          row.summary_text,
+          row.notes_text
+        )
+      }
+    })
   }
 
   /**
@@ -334,6 +404,7 @@ export class MeetingDatabase {
     meetingId: string
     title: string
     appName: string
+    tagsText?: string
     transcriptText: string
     summaryText: string
     notesText: string
@@ -345,13 +416,14 @@ export class MeetingDatabase {
       this.connection
         .prepare(
           `INSERT INTO meetings_fts (
-             meeting_id, title, app_name, transcript_text, summary_text, notes_text
-           ) VALUES (?, ?, ?, ?, ?, ?)`
+             meeting_id, title, app_name, tags_text, transcript_text, summary_text, notes_text
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           entry.meetingId,
           entry.title,
           entry.appName,
+          entry.tagsText ?? '',
           entry.transcriptText,
           entry.summaryText,
           entry.notesText
@@ -393,10 +465,11 @@ export class MeetingDatabase {
                m.started_at,
                m.duration_sec,
                m.status,
+               m.tags_json,
                m.transcript_text,
                m.summary_text,
                m.notes_text,
-               (-bm25(meetings_fts, 0.0, 10.0, 2.0, 4.0, 6.0, 3.0)) AS score
+               (-bm25(meetings_fts, 0.0, 10.0, 2.0, 8.0, 4.0, 6.0, 3.0)) AS score
              FROM meetings_fts
              JOIN meetings m ON m.id = meetings_fts.meeting_id
              WHERE meetings_fts MATCH ?
@@ -437,9 +510,9 @@ export class MeetingDatabase {
     for (const token of tokens) {
       const pattern = `%${escapeLikePattern(token)}%`
       clauses.push(
-        `(title LIKE ? ESCAPE '\\' OR app_name LIKE ? ESCAPE '\\' OR transcript_text LIKE ? ESCAPE '\\' OR summary_text LIKE ? ESCAPE '\\' OR notes_text LIKE ? ESCAPE '\\')`
+        `(title LIKE ? ESCAPE '\\' OR app_name LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\' OR transcript_text LIKE ? ESCAPE '\\' OR summary_text LIKE ? ESCAPE '\\' OR notes_text LIKE ? ESCAPE '\\')`
       )
-      params.push(pattern, pattern, pattern, pattern, pattern)
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern)
     }
 
     const sql = `
@@ -450,6 +523,7 @@ export class MeetingDatabase {
         started_at,
         duration_sec,
         status,
+        tags_json,
         transcript_text,
         summary_text,
         notes_text,

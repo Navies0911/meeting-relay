@@ -2,7 +2,9 @@ import {
   Children,
   cloneElement,
   isValidElement,
+  useCallback,
   useMemo,
+  useRef,
   useState,
   type ReactElement,
   type ReactNode
@@ -15,8 +17,10 @@ import {
   Copy,
   Key,
   Loader2,
+  Plus,
   RefreshCw,
-  Sparkles
+  Sparkles,
+  Tag
 } from 'lucide-react'
 import { t } from '../../../shared/i18n'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
@@ -27,13 +31,16 @@ import type {
   SummaryTemplate
 } from '../../../shared/types'
 import { parseTimestampToSec } from '../lib/format'
+import { getTagColor } from '../lib/tagColors'
 import { ui } from '../lib/uiText'
+import { TagManagerPopover } from './TagManagerPopover'
 import { useToast } from './Toast'
 
 interface SummaryViewProps {
   meeting: MeetingDetail
   locale: LocaleCode
   templates: SummaryTemplate[]
+  allTags: Array<{ name: string; count: number }>
   selectedTemplateId: string
   onSelectTemplateId: (templateId: string) => void
   streamingText: string | null
@@ -41,6 +48,8 @@ interface SummaryViewProps {
   isSummarizing: boolean
   pipelineProgress: PipelineProgressEvent | null
   hasAiKeyWarning: boolean
+  tagsBusy?: boolean
+  onUpdateTags: (nextTags: string[]) => void
   onSummarize: (templateId: string) => void
   onJumpToTimestamp: (sec: number) => void
   onOpenAiSettings: () => void
@@ -99,6 +108,7 @@ export function SummaryView({
   meeting,
   locale,
   templates,
+  allTags,
   selectedTemplateId,
   onSelectTemplateId,
   streamingText,
@@ -106,12 +116,21 @@ export function SummaryView({
   isSummarizing,
   pipelineProgress,
   hasAiKeyWarning,
+  tagsBusy = false,
+  onUpdateTags,
   onSummarize,
   onJumpToTimestamp,
   onOpenAiSettings
 }: SummaryViewProps) {
   const toast = useToast()
   const [copied, setCopied] = useState(false)
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
+  const [bottomTagPopoverOpen, setBottomTagPopoverOpen] = useState(false)
+  const summaryTagBtnRef = useRef<HTMLButtonElement | null>(null)
+  const bottomTagBtnRef = useRef<HTMLButtonElement | null>(null)
+  const closeTagPopover = useCallback(() => setTagPopoverOpen(false), [])
+  const closeBottomTagPopover = useCallback(() => setBottomTagPopoverOpen(false), [])
+  const currentTags = meeting.tags ?? []
 
   const displayMarkdown = streamingText !== null ? streamingText : meeting.summaryMarkdown || ''
   const hasContent = displayMarkdown.trim().length > 0
@@ -203,6 +222,45 @@ export function SummaryView({
         </div>
 
         <div className="flex items-center gap-2">
+          {hasContent && !isSummarizing && (
+            <>
+              <button
+                ref={summaryTagBtnRef}
+                type="button"
+                onClick={() => setTagPopoverOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+              >
+                {currentTags.length > 0 ? (
+                  <>
+                    <span
+                      className={`h-2 w-2 rounded-full ${getTagColor(currentTags[0]).dot}`}
+                    />
+                    <span>
+                      {currentTags[0]}
+                      {currentTags.length > 1 ? ` +${currentTags.length - 1}` : ''}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3.5 w-3.5 text-[#64748B]" />
+                    <span>{ui(locale, 'tags.addTag')}</span>
+                  </>
+                )}
+              </button>
+              <TagManagerPopover
+                open={tagPopoverOpen}
+                anchorRef={summaryTagBtnRef}
+                onClose={closeTagPopover}
+                align="right"
+                locale={locale}
+                selectedTags={currentTags}
+                allTags={allTags}
+                busy={tagsBusy}
+                onChangeTags={onUpdateTags}
+              />
+            </>
+          )}
+
           {hasContent && (
             <button
               type="button"
@@ -264,7 +322,6 @@ export function SummaryView({
       {/* Markdown Card, Active Progress State, or Empty State */}
       {hasContent ? (
         <article className="mr-card relative overflow-hidden rounded-2xl p-6 sm:p-7">
-          <div className="pointer-events-none absolute top-0 right-0 left-0 h-[3px] bg-gradient-to-r from-[#4F46E5] via-[#7C3AED] to-[#06B6D4] opacity-75" />
           <div className="mr-markdown">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
               {displayMarkdown}
@@ -273,6 +330,33 @@ export function SummaryView({
               <span className="animate-mr-caret ml-1 inline-block h-4 w-2 rounded-xs bg-[#4F46E5] align-middle dark:bg-[#6366F1]" />
             )}
           </div>
+          {!isSummarizing && currentTags.length === 0 && (
+            <div className="mt-6 flex items-center justify-between gap-2 border-t border-[#ECEEF2] pt-3.5 text-xs text-[#64748B] dark:border-white/[0.07] dark:text-[#94A3B8]">
+              <span className="inline-flex items-center gap-1.5">
+                <Tag className="h-3.5 w-3.5 opacity-70" />
+                <span>{ui(locale, 'tags.prefixSyncHint')}</span>
+              </span>
+              <button
+                ref={bottomTagBtnRef}
+                type="button"
+                onClick={() => setBottomTagPopoverOpen((v) => !v)}
+                className="shrink-0 font-medium text-[#4F46E5] hover:underline dark:text-indigo-400"
+              >
+                + {ui(locale, 'tags.addTag')}
+              </button>
+              <TagManagerPopover
+                open={bottomTagPopoverOpen}
+                anchorRef={bottomTagBtnRef}
+                onClose={closeBottomTagPopover}
+                align="right"
+                locale={locale}
+                selectedTags={currentTags}
+                allTags={allTags}
+                busy={tagsBusy}
+                onChangeTags={onUpdateTags}
+              />
+            </div>
+          )}
         </article>
       ) : isTranscribing || isSummarizing ? (
         <div className="mr-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">

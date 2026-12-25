@@ -13,6 +13,11 @@ import {
   resolveOpenAiModelsEndpoint
 } from './asr-client'
 
+export interface AiChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
 export interface AiChatRequest {
   provider: AiProviderType
   baseUrl: string
@@ -20,11 +25,19 @@ export interface AiChatRequest {
   apiKey?: string | null
   systemPrompt: string
   userPrompt: string
+  /** Optional multi-turn conversation messages (overrides `userPrompt` when non-empty). */
+  messages?: AiChatMessage[]
   maxTokens?: number
   customHeaders?: Record<string, string>
   timeoutMs?: number
   maxRetries?: number
   signal?: AbortSignal
+}
+
+export interface AiCompletionResult {
+  text: string
+  finishReason: string | null
+  truncated: boolean
 }
 
 export interface AiStreamCallbacks {
@@ -56,10 +69,11 @@ export interface AiClientOptions {
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
-const DEFAULT_TIMEOUT_MS = 180_000
+const DEFAULT_TIMEOUT_MS = 300_000
 const DEFAULT_TEST_TIMEOUT_MS = 20_000
 const DEFAULT_MODELS_TIMEOUT_MS = 20_000
 const DEFAULT_MAX_RETRIES = 3
+const DEFAULT_MAX_OUTPUT_TOKENS = 16384
 const ANTHROPIC_API_VERSION = '2023-06-01'
 
 export function resolveOpenAiChatEndpoint(baseUrl: string): string {
@@ -236,10 +250,16 @@ function formatAiHttpDiagnostic(status: number, detail: string): string {
   return `AI 请求失败 (HTTP ${status})：${detail}`
 }
 
+interface BuildRequestOverrides {
+  maxTokens?: number
+  useMaxCompletionTokens?: boolean
+}
+
 function buildProviderRequest(
   req: AiChatRequest,
-  stream: boolean
-): { endpoint: string; headers: Record<string, string>; body: string } {
+  stream: boolean,
+  overrides?: BuildRequestOverrides
+): { endpoint: string; headers: Record<string, string>; body: string; effectiveMaxTokens: number } {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json'
   }
@@ -264,7 +284,14 @@ function buildProviderRequest(
   }
 
   const trimmedKey = req.apiKey?.trim()
-  const maxTokens = Math.max(16, Math.round(req.maxTokens ?? 4096))
+  const maxTokens = Math.max(
+    16,
+    Math.round(overrides?.maxTokens ?? req.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS)
+  )
+  const turns: AiChatMessage[] =
+    req.messages && req.messages.length > 0
+      ? req.messages
+      : [{ role: 'user', content: req.userPrompt }]
 
   if (req.provider === 'gemini') {
     const endpoint = resolveGeminiChatEndpoint(req.baseUrl, req.model, stream)
@@ -272,12 +299,10 @@ function buildProviderRequest(
       headers['x-goog-api-key'] = trimmedKey
     }
     const payload: Record<string, unknown> = {
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: req.userPrompt }]
-        }
-      ],
+      contents: turns.map((turn) => ({
+        role: turn.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: turn.content }]
+      })),
       generationConfig: {
         maxOutputTokens: maxTokens
       }
@@ -287,7 +312,7 @@ function buildProviderRequest(
         parts: [{ text: req.systemPrompt }]
       }
     }
-    return { endpoint, headers, body: JSON.stringify(payload) }
+    return { endpoint, headers, body: JSON.stringify(payload), effectiveMaxTokens: maxTokens }
   }
 
   if (req.provider === 'anthropic') {
@@ -302,12 +327,12 @@ function buildProviderRequest(
       model: req.model.trim(),
       max_tokens: maxTokens,
       stream,
-      messages: [{ role: 'user', content: req.userPrompt }]
+      messages: turns.map((turn) => ({ role: turn.role, content: turn.content }))
     }
     if (req.systemPrompt.trim()) {
       payload.system = req.systemPrompt
     }
-    return { endpoint, headers, body: JSON.stringify(payload) }
+    return { endpoint, headers, body: JSON.stringify(payload), effectiveMaxTokens: maxTokens }
   }
 
   // OpenAI-compatible `/chat/completions` (deliberately omits `temperature` for full latest/reasoning model compatibility)
@@ -320,16 +345,121 @@ function buildProviderRequest(
   if (req.systemPrompt.trim()) {
     messages.push({ role: 'system', content: req.systemPrompt })
   }
-  messages.push({ role: 'user', content: req.userPrompt })
-
-  const payload = {
-    model: req.model.trim(),
-    messages,
-    max_tokens: maxTokens,
-    stream
+  for (const turn of turns) {
+    messages.push({ role: turn.role, content: turn.content })
   }
 
-  return { endpoint, headers, body: JSON.stringify(payload) }
+  const payload: Record<string, unknown> = {
+    model: req.model.trim(),
+    messages,
+    stream
+  }
+  if (overrides?.useMaxCompletionTokens) {
+    payload.max_completion_tokens = maxTokens
+  } else {
+    payload.max_tokens = maxTokens
+  }
+
+  return { endpoint, headers, body: JSON.stringify(payload), effectiveMaxTokens: maxTokens }
+}
+
+function isTruncatedFinishReason(provider: AiProviderType, reason: string | null): boolean {
+  if (!reason) return false
+  const norm = reason.trim().toLowerCase()
+  if (provider === 'gemini') {
+    return norm === 'max_tokens'
+  }
+  if (provider === 'anthropic') {
+    return norm === 'max_tokens'
+  }
+  return norm === 'length' || norm === 'max_tokens'
+}
+
+function isNormalStopFinishReason(provider: AiProviderType, reason: string | null): boolean {
+  if (!reason) return false
+  const norm = reason.trim().toLowerCase()
+  if (provider === 'gemini') {
+    return norm === 'stop'
+  }
+  if (provider === 'anthropic') {
+    return norm === 'end_turn' || norm === 'stop_sequence'
+  }
+  return norm === 'stop'
+}
+
+/**
+ * Heuristic detector for unmistakable mid-structure Markdown cutoffs (e.g. trailing `- [ ]`,
+ * dangling heading, unclosed code fence, or incomplete punctuation when no normal stop reason
+ * was delivered by the upstream provider or proxy).
+ */
+export function looksAbruptlyTruncated(text: string): boolean {
+  const trimmedEnd = text.trimEnd()
+  if (!trimmedEnd) return false
+
+  // 1. Dangling empty task item / bullet (e.g. "- [ ]", "- [", "-", "*")
+  if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s*(?:\[\s*[xX]?\s*\]?)?$/.test(trimmedEnd)) {
+    return true
+  }
+
+  // 2. Dangling empty Markdown heading ("## ", "###")
+  if (/(?:^|\n)#{1,6}\s*$/.test(trimmedEnd)) {
+    return true
+  }
+
+  // 3. Unclosed fenced code block
+  const fenceMatches = trimmedEnd.match(/```/g)
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    return true
+  }
+
+  // 4. Unclosed strong emphasis or trailing open delimiter/punctuation on longer outputs
+  if (trimmedEnd.length >= 120) {
+    const lastLine = trimmedEnd.slice(trimmedEnd.lastIndexOf('\n') + 1)
+    const boldMarkers = lastLine.match(/\*\*/g)
+    if (boldMarkers && boldMarkers.length % 2 === 1) {
+      return true
+    }
+    if (/[,，、:：;；—–\-(（\[【|]$/.test(trimmedEnd)) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function parseSuggestedMaxTokensCap(errorText: string, currentMax: number): number | null {
+  const lower = errorText.toLowerCase()
+  const mentionsTokens =
+    lower.includes('max_tokens') ||
+    lower.includes('max_output_tokens') ||
+    lower.includes('max_completion_tokens') ||
+    lower.includes('output token') ||
+    lower.includes('maximum context')
+
+  if (!mentionsTokens) return null
+
+  // Match patterns like "between 1 and 8192", "range [1, 8192]", "<= 8192", "maximum is 8192", "不能超过 8192"
+  const patterns = [
+    /(?:between\s+\d+\s+and|range[^\d]*\d+\s*(?:,|to|-|~)\s*|<=|at\s+most|up\s+to|max(?:imum)?(?:\s+is|\s+of|:)?|limit(?:\s+is|\s+of|:)?|exceeds?|不能超过|最大(?:为|不超过)?|到)\s*(\d{3,6})/i,
+    /\[1\s*,\s*(\d{3,6})\]/i
+  ]
+
+  for (const re of patterns) {
+    const m = re.exec(errorText)
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10)
+      if (Number.isFinite(parsed) && parsed >= 1024 && parsed < currentMax) {
+        return parsed
+      }
+    }
+  }
+
+  // Step down along common provider ceilings (65536 -> 32768 -> 16384 -> 8192 -> 4096)
+  if (currentMax > 32768) return 32768
+  if (currentMax > 16384) return 16384
+  if (currentMax > 8192) return 8192
+  if (currentMax > 4096) return 4096
+  return null
 }
 
 function extractGeminiCandidateText(obj: Record<string, unknown>): string {
@@ -349,38 +479,65 @@ function extractGeminiCandidateText(obj: Record<string, unknown>): string {
     .join('')
 }
 
-function extractNonStreamingContent(provider: AiProviderType, rawJson: string): string {
+function extractGeminiFinishReason(obj: Record<string, unknown>): string | null {
+  const candidates = obj.candidates
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return null
+  }
+  const first = candidates[0] as { finishReason?: string }
+  return typeof first?.finishReason === 'string' && first.finishReason.trim()
+    ? first.finishReason.trim()
+    : null
+}
+
+function extractNonStreamingResult(provider: AiProviderType, rawJson: string): AiCompletionResult {
   const parsedUnknown: unknown = JSON.parse(rawJson)
 
   if (provider === 'gemini') {
+    let text = ''
+    let finishReason: string | null = null
     if (Array.isArray(parsedUnknown)) {
-      return parsedUnknown
-        .map((chunk) =>
-          chunk && typeof chunk === 'object'
-            ? extractGeminiCandidateText(chunk as Record<string, unknown>)
-            : ''
-        )
-        .join('')
+      for (const chunk of parsedUnknown) {
+        if (chunk && typeof chunk === 'object') {
+          const obj = chunk as Record<string, unknown>
+          text += extractGeminiCandidateText(obj)
+          const r = extractGeminiFinishReason(obj)
+          if (r) finishReason = r
+        }
+      }
+    } else if (parsedUnknown && typeof parsedUnknown === 'object') {
+      const obj = parsedUnknown as Record<string, unknown>
+      text = extractGeminiCandidateText(obj)
+      finishReason = extractGeminiFinishReason(obj)
     }
-    if (parsedUnknown && typeof parsedUnknown === 'object') {
-      return extractGeminiCandidateText(parsedUnknown as Record<string, unknown>)
+    return {
+      text,
+      finishReason,
+      truncated: isTruncatedFinishReason(provider, finishReason)
     }
-    return ''
   }
 
   const parsed = parsedUnknown as Record<string, unknown>
   if (provider === 'anthropic') {
     const contentBlocks = parsed.content
-    if (Array.isArray(contentBlocks)) {
-      return contentBlocks
-        .map((block) =>
-          block && typeof block === 'object' && (block as { type?: string }).type === 'text'
-            ? String((block as { text?: string }).text ?? '')
-            : ''
-        )
-        .join('')
+    const text = Array.isArray(contentBlocks)
+      ? contentBlocks
+          .map((block) =>
+            block && typeof block === 'object' && (block as { type?: string }).type === 'text'
+              ? String((block as { text?: string }).text ?? '')
+              : ''
+          )
+          .join('')
+      : ''
+    const finishReason =
+      typeof parsed.stop_reason === 'string' && parsed.stop_reason.trim()
+        ? parsed.stop_reason.trim()
+        : null
+    return {
+      text,
+      finishReason,
+      truncated: isTruncatedFinishReason(provider, finishReason)
     }
-    return ''
   }
 
   const choices = parsed.choices
@@ -388,24 +545,33 @@ function extractNonStreamingContent(provider: AiProviderType, rawJson: string): 
     const first = choices[0] as {
       message?: { content?: string | Array<{ text?: string }> }
       text?: string
+      finish_reason?: string | null
     }
+    let text = ''
     if (typeof first.message?.content === 'string') {
-      return first.message.content
+      text = first.message.content
+    } else if (Array.isArray(first.message?.content)) {
+      text = first.message.content.map((part) => part.text ?? '').join('')
+    } else if (typeof first.text === 'string') {
+      text = first.text
     }
-    if (Array.isArray(first.message?.content)) {
-      return first.message.content.map((part) => part.text ?? '').join('')
-    }
-    if (typeof first.text === 'string') {
-      return first.text
+    const finishReason =
+      typeof first.finish_reason === 'string' && first.finish_reason.trim()
+        ? first.finish_reason.trim()
+        : null
+    return {
+      text,
+      finishReason,
+      truncated: isTruncatedFinishReason(provider, finishReason)
     }
   }
-  return ''
+  return { text: '', finishReason: null, truncated: false }
 }
 
 function parseSseDataEvent(
   provider: AiProviderType,
   dataStr: string
-): { delta?: string; done?: boolean; error?: string } {
+): { delta?: string; finishReason?: string; done?: boolean; error?: string } {
   const trimmed = dataStr.trim()
   if (!trimmed) return {}
   if (trimmed === '[DONE]') {
@@ -421,8 +587,9 @@ function parseSseDataEvent(
         return { error: typeof errObj === 'string' ? errObj : errObj.message || 'Gemini stream error' }
       }
       const delta = extractGeminiCandidateText(parsed)
-      if (delta) {
-        return { delta }
+      const finishReason = extractGeminiFinishReason(parsed) ?? undefined
+      if (delta || finishReason) {
+        return { delta: delta || undefined, finishReason }
       }
       return {}
     }
@@ -435,6 +602,12 @@ function parseSseDataEvent(
       if (eventType === 'error') {
         const errObj = parsed.error as { message?: string } | undefined
         return { error: errObj?.message || 'Anthropic stream error' }
+      }
+      if (eventType === 'message_delta') {
+        const deltaObj = parsed.delta as { stop_reason?: string | null } | undefined
+        if (typeof deltaObj?.stop_reason === 'string' && deltaObj.stop_reason.trim()) {
+          return { finishReason: deltaObj.stop_reason.trim() }
+        }
       }
       if (eventType === 'content_block_delta') {
         const deltaObj = parsed.delta as { type?: string; text?: string } | undefined
@@ -455,10 +628,18 @@ function parseSseDataEvent(
       const first = choices[0] as {
         delta?: { content?: string | null }
         message?: { content?: string | null }
+        finish_reason?: string | null
       }
       const chunkText = first.delta?.content ?? first.message?.content
-      if (typeof chunkText === 'string' && chunkText.length > 0) {
-        return { delta: chunkText }
+      const finishReason =
+        typeof first.finish_reason === 'string' && first.finish_reason.trim()
+          ? first.finish_reason.trim()
+          : undefined
+      if ((typeof chunkText === 'string' && chunkText.length > 0) || finishReason) {
+        return {
+          delta: typeof chunkText === 'string' && chunkText.length > 0 ? chunkText : undefined,
+          finishReason
+        }
       }
     }
   } catch {
@@ -602,46 +783,42 @@ export class AiClient {
   }
 
   /**
-   * Executes a non-streaming chat completion (ideal for Map-stage chunks, topic naming, and lightweight pings).
+   * Executes a non-streaming chat completion and returns text + finishReason + truncated flag.
+   * Automatically adapts to provider `max_tokens` ceilings or `max_completion_tokens` requirements on HTTP 400.
    */
-  async completeChat(req: AiChatRequest): Promise<string> {
-    const built = buildProviderRequest(req, false)
-    const response = await this.postWithRetry(
-      built.endpoint,
-      built.headers,
-      built.body,
-      req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      req.maxRetries ?? DEFAULT_MAX_RETRIES,
-      req.signal
-    )
-
-    const bodyText = await response.text()
+  async completeChatWithResult(req: AiChatRequest): Promise<AiCompletionResult> {
+    const { response, errorBody } = await this.postWithAdaptiveTokenFallback(req, false)
     if (!response.ok) {
+      const bodyText = errorBody ?? (await response.text())
       const detail = extractApiError(bodyText, response.status)
       throw new Error(formatAiHttpDiagnostic(response.status, detail))
     }
 
-    return extractNonStreamingContent(req.provider, bodyText)
+    const bodyText = await response.text()
+    return extractNonStreamingResult(req.provider, bodyText)
+  }
+
+  /**
+   * Executes a non-streaming chat completion (ideal for Map-stage chunks, topic naming, and lightweight pings).
+   */
+  async completeChat(req: AiChatRequest): Promise<string> {
+    const result = await this.completeChatWithResult(req)
+    return result.text
   }
 
   /**
    * Executes a streaming chat completion over SSE (OpenAI, Anthropic, or Gemini), invoking `callbacks.onDelta`
-   * on each token delta and returning the full accumulated text.
-   * Gracefully falls back to parsing standard JSON if the server responds without SSE.
+   * on each token delta and returning full accumulated text alongside `finishReason` and `truncated` metadata.
+   * Automatically adapts to provider `max_tokens` limits on HTTP 400 and falls back to JSON when non-SSE.
    */
-  async streamChat(req: AiChatRequest, callbacks?: AiStreamCallbacks): Promise<string> {
-    const built = buildProviderRequest(req, true)
-    const response = await this.postWithRetry(
-      built.endpoint,
-      built.headers,
-      built.body,
-      req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      req.maxRetries ?? DEFAULT_MAX_RETRIES,
-      req.signal
-    )
+  async streamChatWithResult(
+    req: AiChatRequest,
+    callbacks?: AiStreamCallbacks
+  ): Promise<AiCompletionResult> {
+    const { response, errorBody } = await this.postWithAdaptiveTokenFallback(req, true)
 
     if (!response.ok) {
-      const errText = await response.text()
+      const errText = errorBody ?? (await response.text())
       const detail = extractApiError(errText, response.status)
       throw new Error(formatAiHttpDiagnostic(response.status, detail))
     }
@@ -652,17 +829,19 @@ export class AiClient {
       (contentType.includes('application/json') && !contentType.includes('text/event-stream'))
     ) {
       const jsonText = await response.text()
-      const content = extractNonStreamingContent(req.provider, jsonText)
-      if (content) {
-        callbacks?.onDelta?.(content, content)
+      const nonStream = extractNonStreamingResult(req.provider, jsonText)
+      if (nonStream.text) {
+        callbacks?.onDelta?.(nonStream.text, nonStream.text)
       }
-      return content
+      return nonStream
     }
 
     const reader = response.body.getReader()
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
     let accumulated = ''
+    let finishReason: string | null = null
+    let sawDoneMarker = false
 
     const processLine = (rawLine: string): boolean => {
       const line = rawLine.trimEnd()
@@ -677,11 +856,18 @@ export class AiClient {
       if (evt.error) {
         throw new Error(evt.error)
       }
+      if (evt.finishReason) {
+        finishReason = evt.finishReason
+      }
       if (evt.delta) {
         accumulated += evt.delta
         callbacks?.onDelta?.(evt.delta, accumulated)
       }
-      return Boolean(evt.done)
+      if (evt.done) {
+        sawDoneMarker = true
+        return true
+      }
+      return false
     }
 
     try {
@@ -701,17 +887,24 @@ export class AiClient {
           buffer = buffer.slice(newlineIdx + 1)
           const isFinished = processLine(line)
           if (isFinished) {
-            return accumulated
+            break
           }
           newlineIdx = buffer.indexOf('\n')
+        }
+        if (sawDoneMarker) {
+          break
         }
       }
 
       // Flush final decoder bytes and trailing buffered line
-      buffer += decoder.decode()
-      if (buffer.trim()) {
-        for (const trailingLine of buffer.split(/\r?\n/)) {
-          processLine(trailingLine)
+      if (!sawDoneMarker) {
+        buffer += decoder.decode()
+        if (buffer.trim()) {
+          for (const trailingLine of buffer.split(/\r?\n/)) {
+            if (processLine(trailingLine)) {
+              break
+            }
+          }
         }
       }
     } finally {
@@ -722,7 +915,86 @@ export class AiClient {
       }
     }
 
-    return accumulated
+    const truncatedByReason = isTruncatedFinishReason(req.provider, finishReason)
+    const normalStop = isNormalStopFinishReason(req.provider, finishReason)
+    const truncatedByAbruptEof =
+      !normalStop && (!sawDoneMarker || !finishReason) && looksAbruptlyTruncated(accumulated)
+
+    return {
+      text: accumulated,
+      finishReason,
+      truncated: truncatedByReason || truncatedByAbruptEof
+    }
+  }
+
+  /**
+   * Executes a streaming chat completion over SSE (OpenAI, Anthropic, or Gemini), invoking `callbacks.onDelta`
+   * on each token delta and returning the full accumulated text.
+   */
+  async streamChat(req: AiChatRequest, callbacks?: AiStreamCallbacks): Promise<string> {
+    const result = await this.streamChatWithResult(req, callbacks)
+    return result.text
+  }
+
+  private async postWithAdaptiveTokenFallback(
+    req: AiChatRequest,
+    stream: boolean
+  ): Promise<{ response: Response; errorBody?: string }> {
+    let overrideMaxTokens = req.maxTokens
+    let useMaxCompletionTokens = false
+
+    for (let adaptAttempt = 0; adaptAttempt < 4; adaptAttempt++) {
+      const built = buildProviderRequest(req, stream, {
+        maxTokens: overrideMaxTokens,
+        useMaxCompletionTokens
+      })
+      const response = await this.postWithRetry(
+        built.endpoint,
+        built.headers,
+        built.body,
+        req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        req.maxRetries ?? DEFAULT_MAX_RETRIES,
+        req.signal
+      )
+
+      if (response.ok || response.status !== 400 || adaptAttempt === 3) {
+        return { response }
+      }
+
+      const errorBody = await response.text()
+      const lowerErr = errorBody.toLowerCase()
+
+      if (
+        req.provider === 'openai' &&
+        !useMaxCompletionTokens &&
+        lowerErr.includes('max_completion_tokens')
+      ) {
+        useMaxCompletionTokens = true
+        continue
+      }
+
+      const loweredCap = parseSuggestedMaxTokensCap(errorBody, built.effectiveMaxTokens)
+      if (loweredCap !== null && loweredCap < built.effectiveMaxTokens) {
+        overrideMaxTokens = loweredCap
+        continue
+      }
+
+      return { response, errorBody }
+    }
+
+    const built = buildProviderRequest(req, stream, {
+      maxTokens: overrideMaxTokens,
+      useMaxCompletionTokens
+    })
+    const response = await this.postWithRetry(
+      built.endpoint,
+      built.headers,
+      built.body,
+      req.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      req.maxRetries ?? DEFAULT_MAX_RETRIES,
+      req.signal
+    )
+    return { response }
   }
 
   /**

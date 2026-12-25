@@ -27,6 +27,10 @@ import type {
   DetectorStatus,
   ExportMarkdownOptions,
   ExportResult,
+  FeishuIntegrationStatus,
+  FeishuShareOptions,
+  FeishuShareResult,
+  FeishuTestOptions,
   ImportAudioOptions,
   MeetingDetail,
   MeetingRecord,
@@ -47,12 +51,13 @@ import type {
 import {
   type ConfigStore,
   type CorpusService,
+  formatTaggedFileNameBase,
   getMeetingsRoot,
   type MeetingRepo,
-  sanitizeFileNameBase,
   type SecretStore,
   type TemplateService
 } from './storage'
+import type { FeishuService } from './integrations'
 import { isLocalEndpointUrl, type PipelineManager } from './pipeline'
 import type { MeetingDetectorEngine, PlatformDetectorProvider } from './platform'
 import type { RecorderManager } from './audio'
@@ -66,6 +71,7 @@ export interface IpcHandlerDeps {
   corpusService: CorpusService
   templateService: TemplateService
   pipelineManager: PipelineManager
+  feishuService: FeishuService
   platformProvider: PlatformDetectorProvider | null
   detectorEngine: MeetingDetectorEngine | null
   recorderManager: RecorderManager
@@ -218,6 +224,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
     corpusService,
     templateService,
     pipelineManager,
+    feishuService,
     platformProvider,
     detectorEngine,
     recorderManager,
@@ -502,7 +509,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       }
 
       const cfg = configStore.get()
-      const safeFileName = `${sanitizeFileNameBase(detail.title, 64)}.md`
+      const safeFileName = `${formatTaggedFileNameBase(detail.startedAt, detail.title, detail.tags)}.md`
       const win = getMainWindow()
       const saveOpts: Electron.SaveDialogOptions = {
         title: cfg.locale === 'en-US' ? 'Export Meeting Markdown' : '导出会议 Markdown 纪要',
@@ -676,4 +683,24 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   ipcMain.handle(IPC_CHANNELS.TEMPLATES_RESET_BUILT_INS, () => {
     return templateService.resetBuiltIns()
   })
+
+  // --- Third-Party Integrations (Reserved Feishu Interface) ---
+
+  ipcMain.handle(IPC_CHANNELS.INTEGRATIONS_FEISHU_STATUS, (): FeishuIntegrationStatus => {
+    return feishuService.getStatus()
+  })
+
+  ipcMain.handle(
+    IPC_CHANNELS.INTEGRATIONS_FEISHU_SHARE,
+    async (_event, options: FeishuShareOptions): Promise<FeishuShareResult> => {
+      return feishuService.shareMeeting(options)
+    }
+  )
+
+  ipcMain.handle(
+    IPC_CHANNELS.INTEGRATIONS_FEISHU_TEST,
+    async (_event, options?: FeishuTestOptions) => {
+      return feishuService.testConnection(options)
+    }
+  )
 }

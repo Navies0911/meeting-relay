@@ -1,5 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Filter,
   Loader2,
   Mic,
   Radio,
@@ -20,16 +24,19 @@ import {
   formatDuration,
   formatShortDate,
   formatTimeOfDay,
-  getDateGroupKey,
+  getAppVisual,
+  getCleanDisplayTitle,
   getErrorMessage,
-  getStatusPillClass,
-  type DateGroupKey
+  getMeetingBucketMeta,
+  getStatusPillClass
 } from '../lib/format'
+import { getTagColor } from '../lib/tagColors'
 import { ui } from '../lib/uiText'
-import { AppBadge } from './AppBadge'
+import { FloatingPopover } from './FloatingPopover'
 
 interface MeetingListProps {
   meetings: MeetingRecord[]
+  allTags: Array<{ name: string; count: number }>
   loading: boolean
   selectedMeetingId: string | null
   onSelectMeeting: (meetingId: string, jumpToSec?: number) => void
@@ -41,6 +48,9 @@ interface MeetingListProps {
   onImportAudio: () => void
   importingAudio: boolean
 }
+
+const UNTAGGED_FILTER_KEY = '__untagged__'
+const MAX_INLINE_TAGS = 4
 
 function HighlightSnippet({ text, query }: { text: string; query: string }): ReactNode {
   const cleanText = text.replace(/<\/?mark>/gi, '')
@@ -69,10 +79,9 @@ function HighlightSnippet({ text, query }: { text: string; query: string }): Rea
   })
 }
 
-const GROUP_ORDER: DateGroupKey[] = ['today', 'yesterday', 'last7days', 'earlier']
-
 export function MeetingList({
   meetings,
+  allTags,
   loading,
   selectedMeetingId,
   onSelectMeeting,
@@ -89,12 +98,55 @@ export function MeetingList({
   const [searchResults, setSearchResults] = useState<SearchResult[] | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
 
-  const meetingIdSet = useMemo(() => new Set(meetings.map((m) => m.id)), [meetings])
+  // Tag filter & collapsible date groups
+  const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null)
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false)
+  const [tagFilterSearch, setTagFilterSearch] = useState('')
+  const moreTagsBtnRef = useRef<HTMLButtonElement | null>(null)
+  const closeTagPopover = useCallback(() => {
+    setTagPopoverOpen(false)
+    setTagFilterSearch('')
+  }, [])
+
+  // Clear active tag filter automatically if the tag no longer exists on any meeting
+  useEffect(() => {
+    if (!activeTagFilter || activeTagFilter === UNTAGGED_FILTER_KEY) return
+    const exists = allTags.some((tag) => tag.name.toLowerCase() === activeTagFilter.toLowerCase())
+    if (!exists) {
+      setActiveTagFilter(null)
+    }
+  }, [allTags, activeTagFilter])
+
+  const untaggedCount = useMemo(
+    () => meetings.filter((m) => !m.tags || m.tags.length === 0).length,
+    [meetings]
+  )
+
+  const filteredMeetings = useMemo(() => {
+    if (!activeTagFilter) return meetings
+    if (activeTagFilter === UNTAGGED_FILTER_KEY) {
+      return meetings.filter((m) => !m.tags || m.tags.length === 0)
+    }
+    const target = activeTagFilter.toLowerCase()
+    return meetings.filter((m) => (m.tags ?? []).some((tag) => tag.toLowerCase() === target))
+  }, [meetings, activeTagFilter])
+
+  const meetingById = useMemo(() => {
+    const map = new Map<string, MeetingRecord>()
+    for (const m of meetings) map.set(m.id, m)
+    return map
+  }, [meetings])
+
+  const filteredMeetingIdSet = useMemo(
+    () => new Set(filteredMeetings.map((m) => m.id)),
+    [filteredMeetings]
+  )
 
   const visibleSearchResults = useMemo(() => {
     if (!searchResults) return null
-    return searchResults.filter((hit) => meetingIdSet.has(hit.meetingId))
-  }, [searchResults, meetingIdSet])
+    return searchResults.filter((hit) => filteredMeetingIdSet.has(hit.meetingId))
+  }, [searchResults, filteredMeetingIdSet])
 
   // Fingerprint meeting IDs + updatedAt so search results refresh cleanly if meetings change/delete
   const meetingsVersion = useMemo(
@@ -119,7 +171,7 @@ export function MeetingList({
         return
       }
       window.meetingRelay.meetings
-        .search(trimmed, 40)
+        .search(trimmed, 60)
         .then((res) => {
           if (cancelled) return
           setSearchResults(res)
@@ -133,7 +185,7 @@ export function MeetingList({
         .finally(() => {
           if (!cancelled) setSearching(false)
         })
-    }, 200)
+    }, 180)
 
     return () => {
       cancelled = true
@@ -141,29 +193,61 @@ export function MeetingList({
     }
   }, [query, meetingsVersion])
 
+  // Smart date/month buckets (preserving newest-first order)
   const groupedMeetings = useMemo(() => {
     const now = new Date()
-    const buckets: Record<DateGroupKey, MeetingRecord[]> = {
-      today: [],
-      yesterday: [],
-      last7days: [],
-      earlier: []
+    const order: string[] = []
+    const map = new Map<
+      string,
+      { key: string; label: string; isRecent: boolean; items: MeetingRecord[] }
+    >()
+
+    for (const m of filteredMeetings) {
+      const meta = getMeetingBucketMeta(m.startedAt || m.createdAt, locale, now)
+      let bucket = map.get(meta.key)
+      if (!bucket) {
+        bucket = { key: meta.key, label: meta.label, isRecent: meta.isRecent, items: [] }
+        map.set(meta.key, bucket)
+        order.push(meta.key)
+      }
+      bucket.items.push(m)
     }
-    for (const m of meetings) {
-      const key = getDateGroupKey(m.startedAt || m.createdAt, now)
-      buckets[key].push(m)
+
+    return order.map((key) => map.get(key)!)
+  }, [filteredMeetings, locale])
+
+  // Inline top tag chips (always include active tag if selected from overflow)
+  const inlineTags = useMemo(() => {
+    const top = allTags.slice(0, MAX_INLINE_TAGS)
+    if (
+      activeTagFilter &&
+      activeTagFilter !== UNTAGGED_FILTER_KEY &&
+      !top.some((t) => t.name.toLowerCase() === activeTagFilter.toLowerCase())
+    ) {
+      const found = allTags.find((t) => t.name.toLowerCase() === activeTagFilter.toLowerCase())
+      if (found) {
+        return [found, ...top.slice(0, MAX_INLINE_TAGS - 1)]
+      }
     }
-    return GROUP_ORDER.map((key) => ({
-      key,
-      label: ui(locale, `date.${key}` as const),
-      items: buckets[key]
-    })).filter((g) => g.items.length > 0)
-  }, [meetings, locale])
+    return top
+  }, [allTags, activeTagFilter])
+
+  const popoverFilteredTags = useMemo(() => {
+    const q = tagFilterSearch.trim().toLowerCase()
+    if (!q) return allTags
+    return allTags.filter((tag) => tag.name.toLowerCase().includes(q))
+  }, [allTags, tagFilterSearch])
+
+  const toggleGroupCollapsed = (key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
 
   const getMatchSourceLabel = (src: SearchResult['matchSource']): string => {
     switch (src) {
       case 'title':
         return ui(locale, 'list.matchTitle')
+      case 'tags':
+        return ui(locale, 'list.matchTags')
       case 'transcript':
         return ui(locale, 'list.matchTranscript')
       case 'summary':
@@ -174,25 +258,26 @@ export function MeetingList({
   }
 
   return (
-    <section className="flex h-full w-[272px] shrink-0 flex-col border-r border-[#E6EAF2] bg-[#F5F7FB]/80 xl:w-[312px] dark:border-white/[0.07] dark:bg-[#0E121B]">
-      {/* Search + Compact Action Bar */}
-      <div className="relative z-10 flex flex-col gap-2.5 border-b border-[#E6EAF2] bg-white/90 p-3.5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
+    <section className="flex h-full w-[280px] shrink-0 flex-col border-r border-[#E6E9F0] bg-[#F7F8FA] xl:w-[316px] dark:border-white/[0.07] dark:bg-[#0F131C]">
+      {/* Sticky Top Control Header: Search + Compact Actions + Tag Filter Strip */}
+      <div className="relative z-10 flex flex-col gap-2.5 border-b border-[#E6E9F0] bg-white/95 px-3.5 pt-3.5 pb-3 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#111520]/95">
+        {/* Search Input */}
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#9CA3AF]" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
           <input
             type="text"
             data-testid="meeting-search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={ui(locale, 'list.searchPlaceholderShort')}
-            className="w-full rounded-xl border border-[#E5E7EB] bg-[#F8F9FB] py-2 pr-8 pl-8.5 text-[12.5px] text-[#111827] placeholder-[#9CA3AF] transition-all focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-[#252A36] dark:bg-[#0F1117] dark:text-[#F3F4F6] dark:placeholder-[#6B7280] dark:focus:border-indigo-500 dark:focus:bg-[#161922]"
+            className="w-full rounded-lg border border-[#E5E8EF] bg-[#F7F8FA] py-1.5 pr-7 pl-8 text-[12.5px] text-[#0F172A] placeholder-[#94A3B8] transition-colors focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/12 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F1F5F9] dark:placeholder-[#64748B] dark:focus:border-indigo-500 dark:focus:bg-[#141824]"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
               aria-label={ui(locale, 'list.clearSearch')}
-              className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-0.5 text-[#9CA3AF] hover:bg-slate-200/70 hover:text-[#374151] dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-[#94A3B8] hover:bg-slate-200/70 hover:text-[#334155] dark:hover:bg-white/10 dark:hover:text-slate-200"
             >
               {searching ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -203,14 +288,15 @@ export function MeetingList({
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        {/* Compact Action Row */}
+        <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
             disabled={recordingBusy}
             onClick={onToggleRecording}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition-all active:scale-[0.98] disabled:opacity-60 ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-colors active:scale-[0.98] disabled:opacity-60 ${
               isRecording
-                ? 'bg-gradient-to-b from-rose-500 to-rose-600 text-white hover:from-rose-600 hover:to-rose-700'
+                ? 'bg-rose-600 text-white hover:bg-rose-700'
                 : 'mr-btn-primary text-white'
             }`}
           >
@@ -232,7 +318,7 @@ export function MeetingList({
             data-testid="btn-import-audio"
             disabled={importingAudio}
             onClick={onImportAudio}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] disabled:opacity-60 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E5E8EF] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#334155] transition-colors hover:bg-[#F7F8FA] hover:text-[#0F172A] disabled:opacity-60 dark:border-white/[0.08] dark:bg-[#171C2B] dark:text-slate-200 dark:hover:bg-[#1E2436]"
           >
             {importingAudio ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -242,14 +328,187 @@ export function MeetingList({
             <span className="truncate">{t(locale, 'action.importAudio')}</span>
           </button>
         </div>
+
+        {/* One-Click Tag Filter Bar (rendered cleanly whenever tags exist) */}
+        {allTags.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+            <button
+              type="button"
+              data-testid="tag-filter-all"
+              onClick={() => setActiveTagFilter(null)}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                activeTagFilter === null
+                  ? 'bg-[#0F172A] text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'bg-[#F1F3F7] text-[#475569] hover:bg-[#E6E9F0] dark:bg-white/[0.06] dark:text-slate-300 dark:hover:bg-white/[0.1]'
+              }`}
+            >
+              {ui(locale, 'list.allTags')}
+            </button>
+
+            {inlineTags.map((tag) => {
+              const isSelected = activeTagFilter?.toLowerCase() === tag.name.toLowerCase()
+              const color = getTagColor(tag.name)
+              return (
+                <button
+                  key={tag.name}
+                  type="button"
+                  data-testid="tag-filter-chip"
+                  data-tag-name={tag.name}
+                  onClick={() => setActiveTagFilter(isSelected ? null : tag.name)}
+                  className={`inline-flex max-w-[116px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                    isSelected ? color.pillActive : color.pill
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${isSelected ? 'bg-white' : color.dot}`}
+                  />
+                  <span className="truncate">{tag.name}</span>
+                  <span className="font-mono text-[10px] opacity-70 tabular-nums">{tag.count}</span>
+                </button>
+              )
+            })}
+
+            {(allTags.length > MAX_INLINE_TAGS || untaggedCount > 0) && (
+              <button
+                ref={moreTagsBtnRef}
+                type="button"
+                onClick={() => setTagPopoverOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  activeTagFilter === UNTAGGED_FILTER_KEY
+                    ? 'border-[#0F172A] bg-[#0F172A] text-white dark:border-slate-200 dark:bg-slate-100 dark:text-slate-900'
+                    : 'border-[#E5E8EF] bg-white text-[#64748B] hover:border-slate-300 hover:text-[#0F172A] dark:border-white/[0.08] dark:bg-[#171C2B] dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                <Filter className="h-2.5 w-2.5" />
+                <span>
+                  {activeTagFilter === UNTAGGED_FILTER_KEY
+                    ? ui(locale, 'list.untagged')
+                    : allTags.length > MAX_INLINE_TAGS
+                      ? `+${allTags.length - MAX_INLINE_TAGS}`
+                      : ui(locale, 'list.moreTags')}
+                </span>
+              </button>
+            )}
+
+            <FloatingPopover
+              open={tagPopoverOpen}
+              anchorRef={moreTagsBtnRef}
+              onClose={closeTagPopover}
+              align="left"
+              minWidth={236}
+              maxHeight={320}
+              className="w-[248px] rounded-xl border border-[#E2E6F0] bg-white p-2 shadow-xl shadow-slate-900/12 dark:border-white/[0.1] dark:bg-[#141824] dark:shadow-black/55"
+            >
+              {allTags.length > 5 && (
+                <div className="relative mb-2">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-[#94A3B8]" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={tagFilterSearch}
+                    onChange={(e) => setTagFilterSearch(e.target.value)}
+                    placeholder={ui(locale, 'list.filterTagPlaceholder')}
+                    className="w-full rounded-lg border border-[#E5E8EF] bg-[#F7F8FA] py-1 pr-2 pl-7 text-xs text-[#0F172A] placeholder-[#94A3B8] focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F1F5F9]"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-col gap-0.5">
+                {popoverFilteredTags.map((tag) => {
+                  const isSelected = activeTagFilter?.toLowerCase() === tag.name.toLowerCase()
+                  const color = getTagColor(tag.name)
+                  return (
+                    <button
+                      key={tag.name}
+                      type="button"
+                      onClick={() => {
+                        setActiveTagFilter(isSelected ? null : tag.name)
+                        closeTagPopover()
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-[#F1F4FA] font-medium text-[#0F172A] dark:bg-white/[0.08] dark:text-white'
+                          : 'text-[#334155] hover:bg-[#F7F8FA] dark:text-slate-300 dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${color.dot}`} />
+                        <span className="truncate">{tag.name}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="font-mono text-[10.5px] text-[#94A3B8] tabular-nums">
+                          {tag.count}
+                        </span>
+                        {isSelected && <Check className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />}
+                      </div>
+                    </button>
+                  )
+                })}
+
+                {untaggedCount > 0 && !tagFilterSearch.trim() && (
+                  <>
+                    <div className="my-1 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTagFilter(
+                          activeTagFilter === UNTAGGED_FILTER_KEY ? null : UNTAGGED_FILTER_KEY
+                        )
+                        closeTagPopover()
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                        activeTagFilter === UNTAGGED_FILTER_KEY
+                          ? 'bg-[#F1F4FA] font-medium text-[#0F172A] dark:bg-white/[0.08] dark:text-white'
+                          : 'text-[#64748B] hover:bg-[#F7F8FA] dark:text-slate-400 dark:hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span>{ui(locale, 'list.untagged')}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[10.5px] text-[#94A3B8] tabular-nums">
+                          {untaggedCount}
+                        </span>
+                        {activeTagFilter === UNTAGGED_FILTER_KEY && (
+                          <Check className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
+                        )}
+                      </div>
+                    </button>
+                  </>
+                )}
+              </div>
+            </FloatingPopover>
+          </div>
+        )}
+
+        {/* Compact Count / Active Filter Indicator */}
+        {!query.trim() && meetings.length > 0 && (
+          <div className="flex items-center justify-between px-0.5 text-[11px] text-[#94A3B8]">
+            <span className="tabular-nums">
+              {activeTagFilter
+                ? ui(locale, 'list.filteredCount', {
+                    shown: filteredMeetings.length,
+                    total: meetings.length
+                  })
+                : ui(locale, 'list.meetingCount', { count: meetings.length })}
+            </span>
+            {activeTagFilter && (
+              <button
+                type="button"
+                onClick={() => setActiveTagFilter(null)}
+                className="font-medium text-[#4F46E5] hover:underline dark:text-indigo-400"
+              >
+                {ui(locale, 'list.clearFilter')}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Scrollable Meeting List or Search Results */}
-      <div className="relative z-0 min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
+      <div className="relative z-0 min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         {query.trim() ? (
           // Search Results Mode
-          <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between px-1.5 text-[11px] font-medium text-[#6B7280] dark:text-[#9CA3AF]">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
               <span>
                 {searching
                   ? '...'
@@ -267,49 +526,78 @@ export function MeetingList({
             </div>
 
             {searchError && (
-              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
                 {searchError}
               </div>
             )}
 
             {!searching && visibleSearchResults && visibleSearchResults.length === 0 && (
-              <div className="px-3 py-10 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                {t(locale, 'workspace.noSearchResults')}
+              <div className="px-3 py-10 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+                <p>{t(locale, 'workspace.noSearchResults')}</p>
+                {activeTagFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTagFilter(null)}
+                    className="mt-2 font-medium text-[#4F46E5] hover:underline dark:text-indigo-400"
+                  >
+                    {ui(locale, 'list.clearFilter')}
+                  </button>
+                )}
               </div>
             )}
 
             {visibleSearchResults?.map((hit, idx) => {
               const isSelected = hit.meetingId === selectedMeetingId
+              const fullMeeting = meetingById.get(hit.meetingId)
+              const cleanTitle = getCleanDisplayTitle(hit.title)
               return (
                 <button
                   key={`${hit.meetingId}-${hit.segmentId ?? hit.matchSource}-${idx}`}
                   type="button"
                   data-testid="meeting-item"
                   data-meeting-id={hit.meetingId}
+                  title={hit.title}
                   onClick={() => onSelectMeeting(hit.meetingId, hit.startSec)}
-                  className={`group w-full rounded-xl border p-3 text-left transition-all duration-150 ${
+                  className={`group w-full rounded-lg border px-3 py-2.5 text-left transition-colors ${
                     isSelected
-                      ? 'border-indigo-200 bg-white shadow-xs ring-1 ring-indigo-500/15 dark:border-indigo-500/40 dark:bg-[#191D29]'
-                      : 'border-transparent bg-white/75 hover:border-[#E5E7EB] hover:bg-white dark:bg-[#161922]/75 dark:hover:border-[#252A36] dark:hover:bg-[#161922]'
+                      ? 'border-[#D5DCF0] bg-white shadow-2xs dark:border-indigo-500/35 dark:bg-[#171C2B]'
+                      : 'border-transparent bg-transparent hover:border-[#E5E8EF] hover:bg-white/90 dark:hover:border-white/[0.08] dark:hover:bg-[#151926]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="line-clamp-1 text-[13px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                      <HighlightSnippet text={hit.title} query={query} />
+                    <div className="line-clamp-1 text-[13px] font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                      <HighlightSnippet text={cleanTitle} query={query} />
                     </div>
-                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-[#6B7280] dark:bg-slate-800 dark:text-slate-400">
+                    <span className="shrink-0 rounded bg-[#F1F3F7] px-1.5 py-0.5 text-[10px] font-medium text-[#64748B] dark:bg-white/[0.06] dark:text-slate-400">
                       {getMatchSourceLabel(hit.matchSource)}
                     </span>
                   </div>
                   {hit.snippet && (
-                    <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+                    <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
                       <HighlightSnippet text={hit.snippet} query={query} />
                     </p>
                   )}
-                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[#9CA3AF] tabular-nums">
-                    <span>{formatShortDate(hit.startedAt, locale)}</span>
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[#94A3B8] tabular-nums">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span>{formatShortDate(hit.startedAt, locale)}</span>
+                      {fullMeeting?.tags && fullMeeting.tags.length > 0 && (
+                        <div className="flex min-w-0 items-center gap-1">
+                          {fullMeeting.tags.slice(0, 2).map((tag) => {
+                            const c = getTagColor(tag)
+                            return (
+                              <span
+                                key={tag}
+                                className={`inline-flex max-w-[72px] items-center rounded border px-1 py-0 text-[10px] font-medium ${c.pill}`}
+                              >
+                                <span className="truncate">{tag}</span>
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
                     {hit.startSec !== undefined && (
-                      <span className="font-mono text-indigo-600 dark:text-indigo-400">
+                      <span className="shrink-0 font-mono text-indigo-600 dark:text-indigo-400">
                         @{formatDuration(hit.startSec)}
                       </span>
                     )}
@@ -319,114 +607,203 @@ export function MeetingList({
             })}
           </div>
         ) : loading ? (
-          <div className="flex flex-col gap-2.5 px-1">
-            {[1, 2, 3, 4].map((n) => (
+          <div className="flex flex-col gap-2 px-1">
+            {[1, 2, 3, 4, 5].map((n) => (
               <div
                 key={n}
-                className="h-[82px] animate-pulse rounded-xl border border-[#ECEEF2] bg-white/70 dark:border-[#252A36] dark:bg-[#161922]"
+                className="h-[62px] animate-pulse rounded-lg border border-[#ECEEF2] bg-white/70 dark:border-white/[0.06] dark:bg-[#141824]"
               />
             ))}
           </div>
         ) : meetings.length === 0 ? (
-          // Quiet minimal sidebar empty hint (single hero CTA lives in right workspace canvas)
           <div className="flex flex-col items-center px-4 py-14 text-center">
-            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[#ECEEF2] bg-white text-[#9CA3AF] dark:border-[#252A36] dark:bg-[#161922] dark:text-[#6B7280]">
+            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-[#E6E9F0] bg-white text-[#94A3B8] dark:border-white/[0.08] dark:bg-[#141824] dark:text-[#64748B]">
               <Radio className="h-4.5 w-4.5" />
             </div>
-            <div className="text-[13px] font-medium text-[#4B5563] dark:text-slate-300">
+            <div className="text-[13px] font-medium text-[#334155] dark:text-slate-300">
               {t(locale, 'workspace.noMeetings')}
             </div>
-            <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#9CA3AF] dark:text-[#6B7280]">
+            <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#94A3B8] dark:text-[#64748B]">
               {ui(locale, 'list.sidebarEmptyHint')}
             </p>
           </div>
+        ) : groupedMeetings.length === 0 ? (
+          <div className="flex flex-col items-center px-4 py-12 text-center">
+            <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+              {ui(locale, 'list.filteredEmpty')}
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveTagFilter(null)}
+              className="mt-2.5 rounded-lg border border-[#E5E8EF] bg-white px-3 py-1 text-xs font-medium text-[#334155] hover:bg-[#F7F8FA] dark:border-white/[0.08] dark:bg-[#171C2B] dark:text-slate-200"
+            >
+              {ui(locale, 'list.clearFilter')}
+            </button>
+          </div>
         ) : (
-          // Date-grouped Meetings
-          <div className="flex flex-col gap-4">
-            {groupedMeetings.map((group) => (
-              <div key={group.key}>
-                <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold tracking-wide text-[#64748B] uppercase dark:text-[#64748B]">
-                  <span>{group.label}</span>
-                  <span className="rounded-full bg-slate-200/70 px-1.5 py-0.25 font-mono text-[10px] font-medium text-[#64748B] tabular-nums dark:bg-white/[0.06] dark:text-slate-400">
-                    {group.items.length}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  {group.items.map((meeting) => {
-                    const isSelected = meeting.id === selectedMeetingId
-                    const livePipe = pipelineByMeeting[meeting.id]
-                    const isBusyStatus =
-                      meeting.status === 'transcribing' ||
-                      meeting.status === 'summarizing' ||
-                      meeting.status === 'recording'
-                    const livePct =
-                      livePipe && livePipe.stage !== 'done' && livePipe.stage !== 'error'
-                        ? Math.round(Math.max(1, Math.min(99, livePipe.progress)))
-                        : null
-                    const statusLabel =
-                      livePct !== null &&
-                      (meeting.status === 'transcribing' ||
-                        ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
-                          livePipe?.stage ?? ''
-                        ))
-                        ? ui(locale, 'pipeline.listTranscribing', { pct: livePct })
-                        : livePct !== null &&
-                            (meeting.status === 'summarizing' || livePipe?.stage === 'summarizing')
-                          ? ui(locale, 'pipeline.listSummarizing', { pct: livePct })
-                          : getMeetingStatusLabel(locale, meeting.status)
-                    return (
-                      <button
-                        key={meeting.id}
-                        type="button"
-                        data-testid="meeting-item"
-                        data-meeting-id={meeting.id}
-                        onClick={() => onSelectMeeting(meeting.id)}
-                        className={`group relative w-full rounded-xl border p-3 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none ${
-                          isSelected
-                            ? 'border-indigo-200/90 bg-white shadow-sm shadow-indigo-950/[0.05] ring-1 ring-indigo-500/15 dark:border-indigo-500/35 dark:bg-[#171C2B]'
-                            : 'border-transparent bg-transparent hover:border-[#E2E6F0] hover:bg-white/95 dark:hover:border-white/[0.08] dark:hover:bg-[#141926]'
-                        }`}
-                      >
-                        {isSelected && (
-                          <span className="absolute top-3 bottom-3 left-0 w-[3px] rounded-r-full bg-[#4F46E5] dark:bg-[#6366F1]" />
-                        )}
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="line-clamp-2 text-[13px] leading-snug font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                            {meeting.title}
-                          </div>
-                          <span
-                            className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums ${getStatusPillClass(meeting.status)}`}
-                          >
-                            {isBusyStatus && (
-                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
-                            )}
-                            {statusLabel}
-                          </span>
-                        </div>
+          // Collapsible Date / Month-Grouped Clean Meeting Rows
+          <div className="flex flex-col gap-3">
+            {groupedMeetings.map((group) => {
+              const isCollapsed = Boolean(collapsedGroups[group.key])
+              return (
+                <div key={group.key}>
+                  {/* Sticky Collapsible Section Header */}
+                  <button
+                    type="button"
+                    onClick={() => toggleGroupCollapsed(group.key)}
+                    className="sticky top-0 z-10 mb-1 flex w-full items-center justify-between rounded-md bg-[#F7F8FA]/95 px-2 py-1 text-left text-[11px] font-semibold tracking-wide text-[#64748B] backdrop-blur-xs transition-colors hover:text-[#0F172A] dark:bg-[#0F131C]/95 dark:text-[#64748B] dark:hover:text-slate-300"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      {isCollapsed ? (
+                        <ChevronRight className="h-3 w-3 opacity-70" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      )}
+                      <span>{group.label}</span>
+                    </span>
+                    <span className="font-mono text-[10.5px] font-normal text-[#94A3B8] tabular-nums">
+                      {group.items.length}
+                    </span>
+                  </button>
 
-                        <div className="mt-2 flex items-center justify-between gap-2">
-                          <AppBadge
-                            appId={meeting.appId}
-                            appName={meeting.appName}
-                            locale={locale}
-                            size="xs"
-                          />
-                          <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#6B7280] tabular-nums dark:text-[#9CA3AF]">
-                            <span>
-                              {group.key === 'today' || group.key === 'yesterday'
-                                ? formatTimeOfDay(meeting.startedAt, locale)
-                                : formatShortDate(meeting.startedAt, locale)}
-                            </span>
-                            <span className="text-slate-300 dark:text-slate-700">·</span>
-                            <span>{formatDuration(meeting.durationSec)}</span>
-                          </div>
-                        </div>
-                      </button>
-                    )
-                  })}
+                  {!isCollapsed && (
+                    <div className="flex flex-col gap-0.5">
+                      {group.items.map((meeting) => {
+                        const isSelected = meeting.id === selectedMeetingId
+                        const livePipe = pipelineByMeeting[meeting.id]
+                        const isBusyStatus =
+                          meeting.status === 'transcribing' ||
+                          meeting.status === 'summarizing' ||
+                          meeting.status === 'recording'
+                        const livePct =
+                          livePipe && livePipe.stage !== 'done' && livePipe.stage !== 'error'
+                            ? Math.round(Math.max(1, Math.min(99, livePipe.progress)))
+                            : null
+                        const statusLabel =
+                          livePct !== null &&
+                          (meeting.status === 'transcribing' ||
+                            ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
+                              livePipe?.stage ?? ''
+                            ))
+                            ? ui(locale, 'pipeline.listTranscribing', { pct: livePct })
+                            : livePct !== null &&
+                                (meeting.status === 'summarizing' ||
+                                  livePipe?.stage === 'summarizing')
+                              ? ui(locale, 'pipeline.listSummarizing', { pct: livePct })
+                              : getMeetingStatusLabel(locale, meeting.status)
+
+                        // Only show status pill when active or needing action; completed stays serene
+                        const showStatusPill = meeting.status !== 'completed'
+                        const cleanTitle = getCleanDisplayTitle(meeting.title)
+                        const appVisual = getAppVisual(meeting.appId, meeting.appName)
+                        const appShort =
+                          appVisual.iconKind === 'manual' && meeting.appName
+                            ? meeting.appName
+                            : locale === 'zh-CN'
+                              ? appVisual.shortLabelZh
+                              : appVisual.shortLabelEn
+                        const tags = meeting.tags ?? []
+
+                        return (
+                          <button
+                            key={meeting.id}
+                            type="button"
+                            data-testid="meeting-item"
+                            data-meeting-id={meeting.id}
+                            title={meeting.title}
+                            onClick={() => onSelectMeeting(meeting.id)}
+                            className={`group relative w-full rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-indigo-500/35 focus-visible:outline-none ${
+                              isSelected
+                                ? 'border-[#DCE1EE] bg-white shadow-2xs dark:border-white/[0.11] dark:bg-[#171C2B]'
+                                : 'border-transparent bg-transparent hover:bg-white/75 dark:hover:bg-[#151A27]'
+                            }`}
+                          >
+                            {isSelected && (
+                              <span className="absolute top-2.5 bottom-2.5 left-0 w-[2.5px] rounded-r-full bg-[#4F46E5] dark:bg-[#6366F1]" />
+                            )}
+
+                            {/* Line 1: Clean Topic Title + Right Status or Time */}
+                            <div className="flex items-center justify-between gap-2">
+                              <div
+                                className={`truncate text-[13px] leading-snug ${
+                                  isSelected
+                                    ? 'font-semibold text-[#0F172A] dark:text-[#F8FAFC]'
+                                    : 'font-medium text-[#1E293B] dark:text-[#E2E8F0]'
+                                }`}
+                              >
+                                {cleanTitle}
+                              </div>
+
+                              {showStatusPill ? (
+                                <span
+                                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-medium tabular-nums ${getStatusPillClass(meeting.status)}`}
+                                >
+                                  {isBusyStatus && (
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                                  )}
+                                  {statusLabel}
+                                </span>
+                              ) : (
+                                <span className="shrink-0 font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                                  {group.key === 'today' || group.key === 'yesterday'
+                                    ? formatTimeOfDay(meeting.startedAt, locale)
+                                    : formatShortDate(meeting.startedAt, locale)}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Line 2: Quiet Source + Duration (and Time when status pill took slot) */}
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${appVisual.dotClass}`}
+                                />
+                                <span className="truncate">{appShort}</span>
+                                <span className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className="shrink-0 font-mono tabular-nums">
+                                  {formatDuration(meeting.durationSec)}
+                                </span>
+                              </div>
+
+                              {showStatusPill && (
+                                <span className="shrink-0 font-mono text-[10.5px] text-[#94A3B8] tabular-nums">
+                                  {group.key === 'today' || group.key === 'yesterday'
+                                    ? formatTimeOfDay(meeting.startedAt, locale)
+                                    : formatShortDate(meeting.startedAt, locale)}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Line 3 (only when tagged): Crisp Colored Tag Chips */}
+                            {tags.length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {tags.slice(0, 2).map((tag) => {
+                                  const color = getTagColor(tag)
+                                  return (
+                                    <span
+                                      key={tag}
+                                      className={`inline-flex max-w-[104px] items-center gap-1 rounded border px-1.5 py-0 text-[10.5px] leading-[17px] font-medium ${color.pill}`}
+                                    >
+                                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
+                                      <span className="truncate">{tag}</span>
+                                    </span>
+                                  )
+                                })}
+                                {tags.length > 2 && (
+                                  <span className="rounded bg-[#EEF0F5] px-1.5 py-0 font-mono text-[10px] leading-[17px] text-[#64748B] dark:bg-white/[0.06] dark:text-slate-400">
+                                    +{tags.length - 2}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>

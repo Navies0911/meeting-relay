@@ -8,6 +8,8 @@ export {
   formatDateTimeFilePrefix,
   formatDateTimePrefix,
   formatMeetingTitleWithDateTime,
+  formatTagFilePrefix,
+  formatTaggedFileNameBase,
   getConfigPath,
   getDatabasePath,
   getLogsRoot,
@@ -18,8 +20,10 @@ export {
   resolveStorageRoot,
   resolveUniqueDirPath,
   sanitizeFileNameBase,
+  sanitizeTagForFileName,
   slugifyForPath,
   stripLeadingDateTimePrefix,
+  stripLeadingTagPrefixes,
   type AtomicWriteOptions,
   type StorageRootResolveOptions
 } from './paths'

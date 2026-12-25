@@ -148,7 +148,7 @@ export default function App() {
       api.detector.getStatus(),
       api.recording.getState(),
       api.templates.list(),
-      api.meetings.list({ limit: 200, offset: 0 })
+      api.meetings.list({ limit: 500, offset: 0 })
     ]).then((results) => {
       if (cancelled) return
       const [cfgRes, secRes, infoRes, detRes, recRes, tplRes, mtgRes] = results
@@ -412,13 +412,13 @@ export default function App() {
     }
   }, [config.storageRoot, appInfo?.dataRoot, toast])
 
-  const handleOpenSettingsTab = useCallback((tab: 'asr' | 'ai') => {
+  const handleOpenSettingsTab = useCallback((tab: 'asr' | 'ai' | 'integrations') => {
     setSettingsTab(tab)
     setActiveView('settings')
   }, [])
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#F5F7FB] text-[#0F172A] dark:bg-[#0B0E15] dark:text-[#F1F5F9]">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#F7F8FA] text-[#0F172A] dark:bg-[#0B0E14] dark:text-[#F1F5F9]">
       {/* Left Compact Navigation Rail */}
       <Sidebar
         activeView={activeView}

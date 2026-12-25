@@ -1,0 +1,153 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ConfigStore, MeetingDatabase, MeetingRepo, SecretStore } from '../storage'
+import type { FetchLike } from '../pipeline'
+import {
+  buildFeishuInteractiveCardPayload,
+  buildFeishuTaggedTitle,
+  FeishuService
+} from './feishu-service'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix = 'meeting-relay-feishu-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // ignore
+    }
+  }
+})
+
+describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () => {
+  it('returns reserved status by default and preserves 【标签】 title formatting in payloads', async () => {
+    const root = makeTempDir()
+    const configStore = new ConfigStore({ dataRoot: root })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+
+    const meeting = repo.createMeeting({
+      title: '2026-12-25 14:30 产品方案同步',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'completed',
+      tags: ['内部', '星云科技']
+    })
+    const detail = repo.saveSummary(meeting.id, '## 一、核心概览\n已完成核心里程碑对齐 [02:10]。')
+
+    expect(buildFeishuTaggedTitle(detail)).toBe('【内部】【星云科技】2026-12-25 14:30 产品方案同步')
+
+    const card = buildFeishuInteractiveCardPayload(detail) as {
+      msg_type: string
+      card: { header: { title: { content: string } } }
+    }
+    expect(card.msg_type).toBe('interactive')
+    expect(card.card.header.title.content).toBe('【内部】【星云科技】2026-12-25 14:30 产品方案同步')
+
+    const service = new FeishuService({ configStore, secretStore, meetingRepo: repo })
+    expect(service.getStatus()).toEqual({
+      enabled: false,
+      hasAppId: false,
+      hasAppSecret: false,
+      hasWebhookUrl: false,
+      cloudDocApiReserved: true,
+      defaultTarget: 'cloud-doc'
+    })
+
+    const cloudRes = await service.shareMeeting({ meetingId: meeting.id, target: 'cloud-doc' })
+    expect(cloudRes.ok).toBe(false)
+    expect(cloudRes.reserved).toBe(true)
+
+    const webhookUnconfigured = await service.shareMeeting({
+      meetingId: meeting.id,
+      target: 'webhook-card'
+    })
+    expect(webhookUnconfigured.ok).toBe(false)
+    expect(webhookUnconfigured.reserved).toBe(true)
+
+    db.close()
+  })
+
+  it('pushes webhook interactive cards and supports pluggable Cloud Doc adapter when enabled', async () => {
+    const root = makeTempDir()
+    const configStore = new ConfigStore({ dataRoot: root })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+
+    const meeting = repo.createMeeting({
+      title: '2026-12-25 16:00 季度复盘',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'completed',
+      tags: ['内部']
+    })
+    repo.saveSummary(meeting.id, '## 一、核心概览\n达成 Q4 交付目标 [01:05]。')
+
+    configStore.update({
+      integrations: {
+        feishu: {
+          enabled: true,
+          appId: 'cli_test123',
+          defaultFolderToken: 'fldcn123',
+          webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/mock-token',
+          defaultTarget: 'webhook-card'
+        }
+      }
+    })
+    secretStore.set('feishuAppSecret', 'sec_test_999')
+
+    const postedBodies: Array<Record<string, unknown>> = []
+    const mockFetch: FetchLike = async (_url, init) => {
+      postedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify({ code: 0, msg: 'success' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+
+    const service = new FeishuService({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      fetchImpl: mockFetch,
+      cloudDocAdapter: {
+        createCloudDocument: async (input) => {
+          expect(input.title).toContain('【内部】')
+          expect(input.folderToken).toBe('fldcn123')
+          return { docUrl: 'https://feishu.cn/docx/mock123', documentId: 'mock123' }
+        }
+      }
+    })
+
+    const webhookRes = await service.shareMeeting({
+      meetingId: meeting.id,
+      target: 'webhook-card'
+    })
+    expect(webhookRes.ok).toBe(true)
+    expect(postedBodies[0]?.msg_type).toBe('interactive')
+
+    const docRes = await service.shareMeeting({
+      meetingId: meeting.id,
+      target: 'cloud-doc'
+    })
+    expect(docRes.ok).toBe(true)
+    expect(docRes.docUrl).toBe('https://feishu.cn/docx/mock123')
+
+    const webhookTest = await service.testConnection({ target: 'webhook-card' })
+    expect(webhookTest.ok).toBe(true)
+
+    db.close()
+  })
+})

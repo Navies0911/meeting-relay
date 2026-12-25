@@ -155,6 +155,61 @@ export function formatDateTimeFilePrefix(startedAt: Date | string): string {
 }
 
 /**
+ * Strips any leading `【tag】` bracket prefixes so tag-prefixed filenames stay idempotent.
+ */
+export function stripLeadingTagPrefixes(text: string): string {
+  return text
+    .trim()
+    .replace(/^(?:【[^】]*】\s*)+/u, '')
+    .trim()
+}
+
+/**
+ * Sanitizes a single tag label for safe inclusion inside `【tag】` cross-platform filenames.
+ */
+export function sanitizeTagForFileName(tag: string, maxCodePoints = 20): string {
+  const cleaned = tag
+    .normalize('NFKC')
+    .replace(/[【】\[\]]+/g, '')
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+
+  if (!cleaned) return ''
+  return Array.from(cleaned).slice(0, maxCodePoints).join('').trim()
+}
+
+/**
+ * Formats one or more tags into a clean filename prefix such as `【内部】` or `【内部】【星云科技】`.
+ * Caps total prefix budget so paths stay readable and safely below OS filename limits.
+ */
+export function formatTagFilePrefix(tags?: readonly string[]): string {
+  if (!tags || tags.length === 0) return ''
+  const seen = new Set<string>()
+  const parts: string[] = []
+  let totalChars = 0
+
+  for (const raw of tags) {
+    const clean = sanitizeTagForFileName(raw)
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    const token = `【${clean}】`
+    const tokenLen = Array.from(token).length
+    if (parts.length > 0 && (parts.length >= 3 || totalChars + tokenLen > 36)) {
+      break
+    }
+    parts.push(token)
+    totalChars += tokenLen
+  }
+
+  return parts.join('')
+}
+
+/**
  * Strips any existing leading `YYYY-MM-DD HH:mm` / `YYYY-MM-DD HH-mm` / `YYYY/MM/DD_HHmm` prefix
  * so formatting unified `日期时间 + 主题` titles never doubles timestamps.
  */
@@ -184,6 +239,22 @@ export function formatMeetingTitleWithDateTime(
 }
 
 /**
+ * Builds the sanitized cross-platform file/folder base name with optional `【标签】` prefix:
+ * - Untagged: `2026-12-25 14-30 主题`
+ * - Tagged:   `【内部】2026-12-25 14-30 主题`
+ */
+export function formatTaggedFileNameBase(
+  startedAt: Date | string,
+  titleOrHint: string,
+  tags?: readonly string[]
+): string {
+  const untaggedTitle = stripLeadingTagPrefixes(titleOrHint)
+  const formattedTitle = formatMeetingTitleWithDateTime(startedAt, untaggedTitle)
+  const tagPrefix = formatTagFilePrefix(tags)
+  return sanitizeFileNameBase(`${tagPrefix}${formattedTitle}`, 96)
+}
+
+/**
  * Converts an arbitrary app name or meeting title into a safe, concise cross-platform slug.
  * Preserves CJK characters and ASCII alphanumerics while removing forbidden path characters.
  */
@@ -210,7 +281,7 @@ export function slugifyForPath(input: string, maxCodePoints = 32): string {
  * Produces a clean, human-readable cross-platform filename/folder base (preserving spaces & CJK,
  * converting `HH:mm` colons to `HH-mm`, stripping forbidden path characters & Windows trailing dots).
  */
-export function sanitizeFileNameBase(input: string, maxCodePoints = 64): string {
+export function sanitizeFileNameBase(input: string, maxCodePoints = 96): string {
   const cleaned = input
     .normalize('NFKC')
     // Convert time colons `14:30` -> `14-30` before stripping forbidden chars
@@ -244,7 +315,7 @@ export function buildAudioFileName(
   kind: 'mic' | 'system' | 'imported',
   ext = '.wav'
 ): string {
-  const safeBase = sanitizeFileNameBase(titleOrBase, 64)
+  const safeBase = sanitizeFileNameBase(titleOrBase, 96)
   const normalizedExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`
   if (kind === 'mic') {
     return `${safeBase}_mic${normalizedExt}`
@@ -256,17 +327,17 @@ export function buildAudioFileName(
 }
 
 /**
- * Computes clean date-organized path: `meetings/YYYY-MM-DD/YYYY-MM-DD HH-mm <topic>/` under `dataRoot`.
+ * Computes clean date-organized path: `meetings/YYYY-MM-DD/[【标签】]YYYY-MM-DD HH-mm <topic>/` under `dataRoot`.
  */
 export function buildMeetingDirPath(
   dataRoot: string,
   startedAt: Date | string,
   titleOrHint: string,
-  _meetingId?: string
+  _meetingId?: string,
+  tags?: readonly string[]
 ): string {
   const dateFolder = formatDateFolderName(startedAt)
-  const formattedTitle = formatMeetingTitleWithDateTime(startedAt, titleOrHint)
-  const folderName = sanitizeFileNameBase(formattedTitle, 64)
+  const folderName = formatTaggedFileNameBase(startedAt, titleOrHint, tags)
   return join(getMeetingsRoot(dataRoot), dateFolder, folderName)
 }
 
@@ -300,9 +371,10 @@ export function createMeetingDir(
   dataRoot: string,
   startedAt: Date | string,
   titleOrHint: string,
-  meetingId?: string
+  meetingId?: string,
+  tags?: readonly string[]
 ): string {
-  const desired = buildMeetingDirPath(dataRoot, startedAt, titleOrHint, meetingId)
+  const desired = buildMeetingDirPath(dataRoot, startedAt, titleOrHint, meetingId, tags)
   const uniqueDir = resolveUniqueDirPath(desired)
   mkdirSync(uniqueDir, { recursive: true })
   return uniqueDir

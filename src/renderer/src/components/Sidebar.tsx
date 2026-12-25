@@ -145,14 +145,14 @@ export function Sidebar({
         : t(locale, 'settings.themeSystem')
 
   return (
-    <aside className="flex h-full w-[196px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-4 select-none xl:w-[216px] dark:border-white/[0.07] dark:bg-[#10141F]">
+    <aside className="flex h-full w-[188px] shrink-0 flex-col border-r border-[#E6E9F0] bg-[#FAFBFD] px-3 py-4 select-none xl:w-[204px] dark:border-white/[0.07] dark:bg-[#0D1017]">
       {/* Brand mark */}
       <div className="mb-5 flex items-center gap-2.5 px-2">
-        <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#5B54F0] via-[#4F46E5] to-[#7C3AED] text-white shadow-md shadow-indigo-500/25 ring-1 ring-white/20">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#4F46E5] text-white shadow-xs dark:bg-[#5B5CF0]">
           <svg
             viewBox="0 0 24 24"
             fill="none"
-            className="h-4.5 w-4.5"
+            className="h-4 w-4"
             stroke="currentColor"
             strokeWidth="2.1"
             strokeLinecap="round"
@@ -167,13 +167,13 @@ export function Sidebar({
           </svg>
         </div>
         <div className="min-w-0">
-          <div className="truncate text-[14px] leading-tight font-semibold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
+          <div className="truncate text-[13.5px] leading-tight font-semibold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
             {t(locale, 'app.name')}
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
-            <span className="font-mono">v{appInfo?.version ?? '0.3.0'}</span>
+            <span className="font-mono">v{appInfo?.version ?? '0.4.0'}</span>
             <span className="text-slate-300 dark:text-slate-700">·</span>
-            <span className="rounded bg-emerald-500/10 px-1 py-0.25 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
               Local
             </span>
           </div>

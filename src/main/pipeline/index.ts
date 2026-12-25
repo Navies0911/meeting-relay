@@ -50,13 +50,16 @@ export {
 
 export {
   AiClient,
+  looksAbruptlyTruncated,
   parseAiModelListResponse,
   resolveAnthropicMessagesEndpoint,
   resolveAnthropicModelsEndpoint,
   resolveGeminiChatEndpoint,
   resolveOpenAiChatEndpoint,
+  type AiChatMessage,
   type AiChatRequest,
   type AiClientOptions,
+  type AiCompletionResult,
   type AiModelListClientOptions,
   type AiStreamCallbacks,
   type AiTestClientOptions
@@ -65,6 +68,7 @@ export {
 export {
   extractFallbackTopicFromSummary,
   formatTranscriptForLlm,
+  mergeContinuationText,
   parseSelectedTemplateId,
   PipelineManager,
   renderSummaryUserPrompt,

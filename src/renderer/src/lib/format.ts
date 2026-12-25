@@ -117,6 +117,57 @@ export function getDateGroupKey(iso: string, now: Date = new Date()): DateGroupK
   return 'earlier'
 }
 
+/**
+ * Computes a refined grouping key + label for long meeting lists:
+ * Today -> Yesterday -> Last 7 Days -> Monthly buckets (e.g. "2026年11月" / "Nov 2026").
+ */
+export function getMeetingBucketMeta(
+  iso: string,
+  locale: LocaleCode,
+  now: Date = new Date()
+): { key: string; label: string; isRecent: boolean } {
+  const base = getDateGroupKey(iso, now)
+  if (base === 'today') {
+    return { key: 'today', label: locale === 'zh-CN' ? '今天' : 'Today', isRecent: true }
+  }
+  if (base === 'yesterday') {
+    return { key: 'yesterday', label: locale === 'zh-CN' ? '昨天' : 'Yesterday', isRecent: true }
+  }
+  if (base === 'last7days') {
+    return { key: 'last7days', label: locale === 'zh-CN' ? '近 7 天' : 'Last 7 Days', isRecent: true }
+  }
+
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) {
+    return { key: 'earlier', label: locale === 'zh-CN' ? '更早' : 'Earlier', isRecent: false }
+  }
+  const year = d.getFullYear()
+  const month = d.getMonth() + 1
+  const key = `month-${year}-${String(month).padStart(2, '0')}`
+  const label =
+    locale === 'zh-CN'
+      ? `${year}年${month}月`
+      : new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short' }).format(d)
+  return { key, label, isRecent: false }
+}
+
+/**
+ * Strips redundant leading `YYYY-MM-DD HH:mm` timestamps from list item titles
+ * (because the left list already displays date groups and right-aligned time/duration),
+ * falling back to the original title if stripping would leave an empty string.
+ */
+export function getCleanDisplayTitle(title: string): string {
+  const trimmed = title.trim()
+  if (!trimmed) return title
+  const stripped = trimmed
+    .replace(
+      /^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:[\s_T]+\d{1,2}[:\-时点]\d{2}(?:[:\-分]\d{2})?)?[\s_\-—·:：]*/u,
+      ''
+    )
+    .trim()
+  return stripped || trimmed
+}
+
 export interface AppVisualMeta {
   badgeClass: string
   dotClass: string

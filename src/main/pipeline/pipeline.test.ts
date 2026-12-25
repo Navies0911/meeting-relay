@@ -20,7 +20,9 @@ import {
   detectSpeechSpans,
   encodeWavPcm16,
   isPromptEcho,
+  looksAbruptlyTruncated,
   mergeAndPostProcessTranscript,
+  mergeContinuationText,
   parseSelectedTemplateId,
   resolveAnthropicMessagesEndpoint,
   resolveAsrEndpoint,
@@ -911,6 +913,163 @@ describe('PipelineManager end-to-end orchestration', () => {
       /upstream disconnect/
     )
     expect(delSummarizeMgr.isRunning(mDelSummarize.id)).toBe(false)
+
+    db.close()
+  })
+
+  it('prevents summary truncation via finishReason detection, HTTP 400 max_tokens fallback, and seamless multi-turn auto-continuation', async () => {
+    // 1. Structural truncation heuristics & seam-deduplicating merge
+    expect(looksAbruptlyTruncated('## 四、后续待办\n- [ ] 推进重构 [16:22]\n- [ ]')).toBe(true)
+    expect(looksAbruptlyTruncated('## 四、后续待办\n- [ ] 推进重构 [16:22]。')).toBe(false)
+    expect(
+      mergeContinuationText(
+        '## 四、后续待办\n- [ ] 推进重构 [16:22]\n- [ ]',
+        '- [ ] **完成接口联调** — 后端团队 [18:10]。'
+      )
+    ).toBe('## 四、后续待办\n- [ ] 推进重构 [16:22]\n- [ ] **完成接口联调** — 后端团队 [18:10]。')
+    expect(
+      mergeContinuationText(
+        '## 四、后续待办\n- [ ]',
+        '**完成压测报告** — QA [19:00]。'
+      )
+    ).toBe('## 四、后续待办\n- [ ] **完成压测报告** — QA [19:00]。')
+
+    // 2. Adaptive HTTP 400 max_tokens ceiling recovery (e.g. DeepSeek 8192 cap) & max_completion_tokens fallback
+    const seenMaxTokens: number[] = []
+    const capFallbackFetch: FetchLike = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body)) as { max_tokens?: number }
+      seenMaxTokens.push(payload.max_tokens ?? 0)
+      if ((payload.max_tokens ?? 0) > 8192) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Invalid max_tokens: must be between 1 and 8192' } }),
+          { status: 400 }
+        )
+      }
+      return makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"完整输出结束。"},"finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n'
+      ])
+    }
+    const capClient = new AiClient({ fetchImpl: capFallbackFetch, baseRetryDelayMs: 1 })
+    const capRes = await capClient.streamChatWithResult({
+      provider: 'openai',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      apiKey: 'sk-ds',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      maxTokens: 16384
+    })
+    expect(seenMaxTokens).toEqual([16384, 8192])
+    expect(capRes.text).toBe('完整输出结束。')
+    expect(capRes.truncated).toBe(false)
+
+    // 3. End-to-end PipelineManager auto-continuation when Gemini hits MAX_TOKENS mid-checkbox `- [ ]`
+    const root = makeTempDir('meeting-relay-trunc-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      ai: {
+        presetId: 'gemini',
+        provider: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        model: 'gemini-2.5-flash',
+        defaultTemplateId: 'general-meeting',
+        autoRenameTitle: false
+      }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('aiApiKey', 'AIza-test')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: '2026-12-25 14:00 遥操作研发周会',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'transcribed'
+    })
+    repo.saveTranscript(meeting.id, [
+      {
+        id: 'seg-1',
+        startSec: 982,
+        endSec: 1013,
+        track: 'mic',
+        speaker: '我',
+        text: '持续推进 TeleXperience 软件重构及机器人通用适配优化，同时下周完成测试台联调。',
+        rawText: '持续推进 TeleXperience 软件重构及机器人通用适配优化，同时下周完成测试台联调。'
+      }
+    ])
+
+    let streamRounds = 0
+    const geminiTruncFetch: FetchLike = async (_url, init) => {
+      streamRounds++
+      const payload = JSON.parse(String(init?.body)) as {
+        contents: Array<{ role: string; parts: Array<{ text: string }> }>
+        generationConfig?: { maxOutputTokens?: number }
+      }
+      expect(payload.generationConfig?.maxOutputTokens).toBeGreaterThanOrEqual(16384)
+
+      if (streamRounds === 1) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: '## 四、后续待办（Action Items）\n\n- [ ] **持续推进 TeleXperience 软件重构** — 研发团队 [16:22]\n- [ ]'
+                    }
+                  ]
+                },
+                finishReason: 'MAX_TOKENS'
+              }
+            ]
+          })}\n\n`
+        ])
+      }
+
+      // Round 2 MUST carry prior assistant output as `model` turn for seamless continuation
+      expect(payload.contents).toHaveLength(3)
+      expect(payload.contents[1].role).toBe('model')
+      expect(payload.contents[1].parts[0].text).toContain('- [ ]')
+
+      return makeSseResponse([
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: '- [ ] **完成测试台联调验收** — 硬件与软件组 / 下周五 [16:53]。'
+                  }
+                ]
+              },
+              finishReason: 'STOP'
+            }
+          ]
+        })}\n\n`
+      ])
+    }
+
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      aiClient: new AiClient({ fetchImpl: geminiTruncFetch, baseRetryDelayMs: 1 })
+    })
+
+    const completed = await mgr.summarize({ meetingId: meeting.id })
+    expect(streamRounds).toBe(2)
+    expect(completed.status).toBe('completed')
+    expect(completed.summaryMarkdown).toContain('持续推进 TeleXperience 软件重构')
+    expect(completed.summaryMarkdown).toContain('- [ ] **完成测试台联调验收** — 硬件与软件组 / 下周五 [16:53]。')
+    expect(completed.summaryMarkdown).not.toContain('- [ ]- [ ]')
 
     db.close()
   })

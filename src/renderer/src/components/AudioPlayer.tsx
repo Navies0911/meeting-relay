@@ -77,6 +77,7 @@ export function AudioPlayer({
   const lastHandledNonceRef = useRef<number | null>(null)
   const pendingSeekRef = useRef<{ sec: number; autoPlay: boolean } | null>(null)
   const durationRef = useRef<number>(meeting.durationSec || 0)
+  const loadedMeetingIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     durationRef.current = duration
@@ -95,6 +96,7 @@ export function AudioPlayer({
     setMixMode(hasDual ? 'mixed' : hasSys ? 'system' : 'mic')
     lastHandledNonceRef.current = null
     pendingSeekRef.current = null
+    loadedMeetingIdRef.current = null
     return () => {
       micAudioRef.current?.pause()
       sysAudioRef.current?.pause()
@@ -133,7 +135,10 @@ export function AudioPlayer({
     }
 
     let cancelled = false
-    setLoadingMedia(true)
+    const isSameMeetingReload = loadedMeetingIdRef.current === meeting.id
+    if (!isSameMeetingReload) {
+      setLoadingMedia(true)
+    }
     setLoadError(false)
 
     const tasks: Array<Promise<void>> = []
@@ -187,7 +192,10 @@ export function AudioPlayer({
     }
 
     Promise.all(tasks).finally(() => {
-      if (!cancelled) setLoadingMedia(false)
+      if (!cancelled) {
+        loadedMeetingIdRef.current = meeting.id
+        setLoadingMedia(false)
+      }
     })
 
     return () => {

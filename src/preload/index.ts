@@ -13,6 +13,8 @@ import type {
   DetectedMeetingCandidate,
   DetectorStatus,
   ExportMarkdownOptions,
+  FeishuShareOptions,
+  FeishuTestOptions,
   ImportAudioOptions,
   MeetingRecord,
   MeetingUpdatePatch,
@@ -123,6 +125,15 @@ const api: ElectronAPI = {
     save: (input: SummaryTemplateInput) => ipcRenderer.invoke(IPC_CHANNELS.TEMPLATES_SAVE, input),
     delete: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.TEMPLATES_DELETE, id),
     resetBuiltIns: () => ipcRenderer.invoke(IPC_CHANNELS.TEMPLATES_RESET_BUILT_INS)
+  },
+  integrations: {
+    feishu: {
+      getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.INTEGRATIONS_FEISHU_STATUS),
+      share: (options: FeishuShareOptions) =>
+        ipcRenderer.invoke(IPC_CHANNELS.INTEGRATIONS_FEISHU_SHARE, options),
+      testConnection: (options?: FeishuTestOptions) =>
+        ipcRenderer.invoke(IPC_CHANNELS.INTEGRATIONS_FEISHU_TEST, options)
+    }
   },
   events: {
     onDetectorStatus: (listener: (status: DetectorStatus) => void) =>

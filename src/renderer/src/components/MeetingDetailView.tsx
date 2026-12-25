@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  CloudUpload,
+  Copy,
   Download,
   FileText,
   FolderOpen,
@@ -13,7 +15,11 @@ import {
   Loader2,
   MoreHorizontal,
   PenLine,
+  Plus,
   RefreshCw,
+  Send,
+  Settings,
+  Share2,
   Sparkles,
   StickyNote,
   Trash2,
@@ -23,6 +29,7 @@ import {
 import { getMeetingStatusLabel, t } from '../../../shared/i18n'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
 import type {
+  FeishuShareTarget,
   LocaleCode,
   MeetingDetail,
   PipelineProgressEvent,
@@ -36,12 +43,14 @@ import {
   getPipelineStageLabel,
   getStatusPillClass
 } from '../lib/format'
+import { getTagColor } from '../lib/tagColors'
 import { ui } from '../lib/uiText'
 import { AppBadge } from './AppBadge'
 import { AudioPlayer } from './AudioPlayer'
 import { ConfirmDialog } from './ConfirmDialog'
 import { FloatingPopover } from './FloatingPopover'
 import { SummaryView } from './SummaryView'
+import { TagManagerPopover } from './TagManagerPopover'
 import { useToast } from './Toast'
 import { TranscriptView } from './TranscriptView'
 
@@ -51,7 +60,10 @@ interface MeetingDetailViewProps {
   meeting: MeetingDetail
   locale: LocaleCode
   templates: SummaryTemplate[]
+  allTags: Array<{ name: string; count: number }>
   defaultTemplateId: string
+  feishuEnabled: boolean
+  feishuWebhookConfigured: boolean
   pipelineProgress: PipelineProgressEvent | null
   streamingSummary: string | null
   initialJumpSec: { meetingId: string; sec: number; nonce: number } | null
@@ -59,14 +71,17 @@ interface MeetingDetailViewProps {
   hasAiKeyWarning: boolean
   onMeetingDetailChange: (updated: MeetingDetail) => void
   onMeetingDeleted: (meetingId: string) => void
-  onOpenSettingsTab: (tab: 'asr' | 'ai') => void
+  onOpenSettingsTab: (tab: 'asr' | 'ai' | 'integrations') => void
 }
 
 export function MeetingDetailView({
   meeting,
   locale,
   templates,
+  allTags,
   defaultTemplateId,
+  feishuEnabled,
+  feishuWebhookConfigured,
   pipelineProgress,
   streamingSummary,
   initialJumpSec,
@@ -90,10 +105,18 @@ export function MeetingDetailView({
   // Dropdown menus (Portal-rendered via FloatingPopover to prevent z-index/backdrop-blur clipping)
   const [showTemplateMenu, setShowTemplateMenu] = useState(false)
   const [showMoreMenu, setShowMoreMenu] = useState(false)
+  const [showFeishuMenu, setShowFeishuMenu] = useState(false)
+  const [showHeaderTagMenu, setShowHeaderTagMenu] = useState(false)
+  const [tagsBusy, setTagsBusy] = useState(false)
+  const [feishuSharing, setFeishuSharing] = useState(false)
   const templateMenuRef = useRef<HTMLDivElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  const feishuMenuRef = useRef<HTMLDivElement | null>(null)
+  const headerTagBtnRef = useRef<HTMLButtonElement | null>(null)
   const closeTemplateMenu = useCallback(() => setShowTemplateMenu(false), [])
   const closeMoreMenu = useCallback(() => setShowMoreMenu(false), [])
+  const closeFeishuMenu = useCallback(() => setShowFeishuMenu(false), [])
+  const closeHeaderTagMenu = useCallback(() => setShowHeaderTagMenu(false), [])
 
   // Audio player seek & current time
   const [seekRequest, setSeekRequest] = useState<{ sec: number; nonce: number } | null>(null)
@@ -242,6 +265,91 @@ export function MeetingDetailView({
     }
   }
 
+  const handleUpdateTags = async (nextTags: string[]) => {
+    if (tagsBusy) return
+    setTagsBusy(true)
+    try {
+      const updated = await window.meetingRelay.meetings.update(meeting.id, { tags: nextTags })
+      onMeetingDetailChange(updated)
+      const applied = updated.tags ?? []
+      if (applied.length > 0) {
+        const prefix = applied
+          .slice(0, 3)
+          .map((tag) => `【${tag}】`)
+          .join('')
+        toast.success(ui(locale, 'tags.updatedPrefixToast', { prefix }))
+      } else {
+        toast.info(ui(locale, 'tags.updatedClearedToast'))
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err))
+    } finally {
+      setTagsBusy(false)
+    }
+  }
+
+  const handleShareToFeishu = async (target: FeishuShareTarget) => {
+    if (feishuSharing || !window.meetingRelay?.integrations?.feishu) return
+    setShowFeishuMenu(false)
+    setFeishuSharing(true)
+    try {
+      const res = await window.meetingRelay.integrations.feishu.share({
+        meetingId: meeting.id,
+        target,
+        includeSummary: true,
+        includeNotes: true
+      })
+      if (res.ok) {
+        toast.success(res.message)
+        if (res.docUrl) {
+          void window.meetingRelay.app.openExternal(res.docUrl).catch(() => undefined)
+        }
+      } else if (res.reserved) {
+        toast.info(res.message)
+      } else {
+        toast.error(res.message)
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err))
+    } finally {
+      setFeishuSharing(false)
+    }
+  }
+
+  const handleCopyFeishuMarkdown = async () => {
+    setShowFeishuMenu(false)
+    const tagPrefix = (meeting.tags ?? [])
+      .slice(0, 3)
+      .map((tag) => `【${tag}】`)
+      .join('')
+    const headerTitle = meeting.title.startsWith(tagPrefix)
+      ? meeting.title
+      : `${tagPrefix}${meeting.title}`
+    const sections: string[] = [
+      `# ${headerTitle}`,
+      [
+        `- **时间**：${formatFullDateTime(meeting.startedAt, locale)}`,
+        `- **时长**：${formatDuration(meeting.durationSec)}`,
+        `- **来源**：${meeting.appName}`,
+        ...(meeting.tags && meeting.tags.length > 0
+          ? [`- **标签**：${meeting.tags.map((tag) => `【${tag}】`).join(' ')}`]
+          : [])
+      ].join('\n')
+    ]
+    if (meeting.summaryMarkdown?.trim()) {
+      sections.push(meeting.summaryMarkdown.trim())
+    }
+    if (meeting.notesMarkdown?.trim()) {
+      sections.push(`## 补充备注\n\n${meeting.notesMarkdown.trim()}`)
+    }
+    try {
+      await navigator.clipboard.writeText(sections.join('\n\n---\n\n'))
+      toast.success(ui(locale, 'feishu.copiedFormatToast'))
+    } catch {
+      toast.error(locale === 'zh-CN' ? '复制失败' : 'Failed to copy')
+    }
+  }
+
   const handleNotesChange = (nextText: string) => {
     setNotesValue(nextText)
     if (notesTimerRef.current) window.clearTimeout(notesTimerRef.current)
@@ -380,9 +488,9 @@ export function MeetingDetailView({
   }
 
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F5F7FB] dark:bg-[#0B0E15]">
+    <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F7F8FA] dark:bg-[#0B0E14]">
       {/* Sticky Glass Header (explicit z-20 above scrollable body z-0) */}
-      <header className="relative z-20 shrink-0 border-b border-[#E6EAF2] bg-white/90 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#10141F]/90">
+      <header className="relative z-20 shrink-0 border-b border-[#E6E9F0] bg-white/95 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#111520]/95">
         <div className="flex flex-wrap items-start justify-between gap-3">
           {/* Editable Title & Metadata */}
           <div className="min-w-0 flex-1">
@@ -446,6 +554,60 @@ export function MeetingDetailView({
                   {formatBytes(totalAudioBytes)}
                 </span>
               )}
+            </div>
+
+            {/* Inline Meeting Tags Row (syncs 【标签】 filename prefix on disk) */}
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {(meeting.tags ?? []).map((tag) => {
+                const color = getTagColor(tag)
+                return (
+                  <span
+                    key={tag}
+                    data-testid="meeting-tag-chip"
+                    className={`group/tag inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] font-medium transition-colors ${color.pill}`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      disabled={tagsBusy}
+                      onClick={() =>
+                        void handleUpdateTags(
+                          (meeting.tags ?? []).filter((tItem) => tItem !== tag)
+                        )
+                      }
+                      aria-label={`Remove ${tag}`}
+                      className="-mr-0.5 ml-0.5 rounded p-0.25 opacity-60 transition-opacity hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/15"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                )
+              })}
+
+              <button
+                ref={headerTagBtnRef}
+                type="button"
+                data-testid="btn-add-tag"
+                disabled={isRecordingThisMeeting || tagsBusy}
+                onClick={() => setShowHeaderTagMenu((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-dashed border-[#D2D8E4] bg-transparent px-2 py-0.5 text-[11.5px] font-medium text-[#64748B] transition-colors hover:border-indigo-400 hover:bg-indigo-50/60 hover:text-[#4338CA] disabled:opacity-45 dark:border-white/[0.14] dark:text-[#94A3B8] dark:hover:border-indigo-400/60 dark:hover:bg-indigo-500/12 dark:hover:text-indigo-300"
+              >
+                <Plus className="h-3 w-3" />
+                <span>{ui(locale, 'tags.addTag')}</span>
+              </button>
+
+              <TagManagerPopover
+                open={showHeaderTagMenu}
+                anchorRef={headerTagBtnRef}
+                onClose={closeHeaderTagMenu}
+                align="left"
+                locale={locale}
+                selectedTags={meeting.tags ?? []}
+                allTags={allTags}
+                busy={tagsBusy}
+                onChangeTags={(next) => void handleUpdateTags(next)}
+              />
             </div>
           </div>
 
@@ -556,6 +718,118 @@ export function MeetingDetailView({
                     )}
                   </button>
                 ))}
+              </FloatingPopover>
+            </div>
+
+            {/* Reserved Feishu Share / Cloud Doc Dropdown */}
+            <div ref={feishuMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid="btn-feishu-share"
+                disabled={isRecordingThisMeeting || feishuSharing}
+                onClick={() => setShowFeishuMenu((v) => !v)}
+                title={ui(locale, 'feishu.menuTitle')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] disabled:opacity-45 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+              >
+                {feishuSharing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                ) : (
+                  <Share2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                )}
+                <span>{ui(locale, 'feishu.shareBtn')}</span>
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              </button>
+
+              <FloatingPopover
+                open={showFeishuMenu}
+                anchorRef={feishuMenuRef}
+                onClose={closeFeishuMenu}
+                align="right"
+                minWidth={284}
+                className="w-[296px] rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+              >
+                <div className="px-2.5 py-1 text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                  {ui(locale, 'feishu.menuTitle')}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleShareToFeishu('cloud-doc')}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] dark:hover:bg-white/[0.06]"
+                >
+                  <CloudUpload className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                        {ui(locale, 'feishu.importCloudDoc')}
+                      </span>
+                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.25 text-[10px] font-medium text-[#64748B] dark:bg-white/[0.08] dark:text-slate-400">
+                        {ui(locale, 'feishu.reservedBadge')}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                      {ui(locale, 'feishu.importCloudDocDesc')}
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleShareToFeishu('webhook-card')}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] dark:hover:bg-white/[0.06]"
+                >
+                  <Send className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                        {ui(locale, 'feishu.sendWebhookCard')}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.25 text-[10px] font-medium ${
+                          feishuEnabled && feishuWebhookConfigured
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : 'bg-slate-100 text-[#64748B] dark:bg-white/[0.08] dark:text-slate-400'
+                        }`}
+                      >
+                        {feishuEnabled && feishuWebhookConfigured
+                          ? ui(locale, 'feishu.readyBadge')
+                          : ui(locale, 'feishu.unconfiguredBadge')}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                      {ui(locale, 'feishu.sendWebhookCardDesc')}
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFeishuMarkdown()}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] dark:hover:bg-white/[0.06]"
+                >
+                  <Copy className="mt-0.5 h-4 w-4 shrink-0 text-[#64748B] dark:text-slate-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                      {ui(locale, 'feishu.copyFeishuFormat')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                      {ui(locale, 'feishu.copyFeishuFormatDesc')}
+                    </div>
+                  </div>
+                </button>
+
+                <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFeishuMenu(false)
+                    onOpenSettingsTab('integrations')
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#4F46E5] transition-colors hover:bg-indigo-50/70 dark:text-indigo-300 dark:hover:bg-indigo-500/12"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  <span>{ui(locale, 'feishu.configureLink')}</span>
+                </button>
               </FloatingPopover>
             </div>
 
@@ -840,6 +1114,7 @@ export function MeetingDetailView({
                 meeting={meeting}
                 locale={locale}
                 templates={templates}
+                allTags={allTags}
                 selectedTemplateId={selectedTemplateId}
                 onSelectTemplateId={setSelectedTemplateId}
                 streamingText={streamingSummary}
@@ -847,6 +1122,8 @@ export function MeetingDetailView({
                 isSummarizing={isSummarizing}
                 pipelineProgress={pipelineProgress}
                 hasAiKeyWarning={hasAiKeyWarning}
+                tagsBusy={tagsBusy}
+                onUpdateTags={(nextTags) => void handleUpdateTags(nextTags)}
                 onSummarize={(tplId) => void handleSummarize(tplId)}
                 onJumpToTimestamp={jumpToTimestamp}
                 onOpenAiSettings={() => onOpenSettingsTab('ai')}

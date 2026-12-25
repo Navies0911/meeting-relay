@@ -130,6 +130,7 @@ export class SecretStore {
     return {
       hasAsrApiKey: this.has('asrApiKey'),
       hasAiApiKey: this.has('aiApiKey'),
+      hasFeishuAppSecret: this.has('feishuAppSecret'),
       storageBackend: this.getStorageBackend()
     }
   }

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CloudUpload,
   Cpu,
   ExternalLink,
   Eye,
@@ -22,6 +23,8 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Send,
+  Share2,
   Shield,
   Sliders,
   Sparkles,
@@ -52,9 +55,12 @@ import type {
   ConnectionTestResult,
   DeepPartial,
   DetectionConfig,
+  FeishuIntegrationConfig,
+  FeishuShareTarget,
   LocaleCode,
   ModelOption,
   RecordingMode,
+  SecretKeyName,
   SecretStatus,
   StorageStats,
   SummaryTemplate,
@@ -69,7 +75,7 @@ import { ModelPicker } from '../components/ModelPicker'
 import { TemplateEditorModal } from '../components/TemplateEditorModal'
 import { useToast } from '../components/Toast'
 
-export type SettingsTabId = 'detection' | 'audio' | 'asr' | 'ai' | 'general'
+export type SettingsTabId = 'detection' | 'audio' | 'asr' | 'ai' | 'integrations' | 'general'
 
 const MEETING_RELAY_REPO_URL = 'https://github.com/Navies0911/meeting-relay'
 
@@ -226,6 +232,20 @@ export function SettingsPage({
   const lastAutoFetchAiKeyRef = useRef<string>('')
   const lastAutoFetchAsrKeyRef = useRef<string>('')
 
+  // Feishu integration local form inputs
+  const [feishuAppId, setFeishuAppId] = useState(config.integrations?.feishu?.appId ?? '')
+  const [feishuFolderToken, setFeishuFolderToken] = useState(
+    config.integrations?.feishu?.defaultFolderToken ?? ''
+  )
+  const [feishuWebhookUrl, setFeishuWebhookUrl] = useState(
+    config.integrations?.feishu?.webhookUrl ?? ''
+  )
+  const [feishuSecretInput, setFeishuSecretInput] = useState('')
+  const [showFeishuSecret, setShowFeishuSecret] = useState(false)
+  const [savingFeishuSecret, setSavingFeishuSecret] = useState(false)
+  const [testingFeishu, setTestingFeishu] = useState(false)
+  const [feishuTestResult, setFeishuTestResult] = useState<ConnectionTestResult | null>(null)
+
   // Templates modal state
   const [templateModalOpen, setTemplateModalOpen] = useState(false)
   const [editingTemplate, setEditingTemplate] = useState<SummaryTemplate | null>(null)
@@ -247,6 +267,16 @@ export function SettingsPage({
     setAiBaseUrl(config.ai.baseUrl)
     setAiModel(config.ai.model)
   }, [config.ai.baseUrl, config.ai.model])
+
+  useEffect(() => {
+    setFeishuAppId(config.integrations?.feishu?.appId ?? '')
+    setFeishuFolderToken(config.integrations?.feishu?.defaultFolderToken ?? '')
+    setFeishuWebhookUrl(config.integrations?.feishu?.webhookUrl ?? '')
+  }, [
+    config.integrations?.feishu?.appId,
+    config.integrations?.feishu?.defaultFolderToken,
+    config.integrations?.feishu?.webhookUrl
+  ])
 
   const loadDevices = useCallback(async () => {
     if (!window.meetingRelay?.devices) return
@@ -435,6 +465,9 @@ export function SettingsPage({
   const patchAi = (partial: Partial<AiSummaryConfig>, silent = false) =>
     savePatch({ ai: partial } as unknown as DeepPartial<AppConfig>, silent)
 
+  const patchFeishu = (partial: Partial<FeishuIntegrationConfig>, silent = false) =>
+    savePatch({ integrations: { feishu: partial } } as unknown as DeepPartial<AppConfig>, silent)
+
   // --- Detection Handlers ---
   const handleAddCustomProcess = async () => {
     const cleaned = customProcInput.trim()
@@ -495,11 +528,18 @@ export function SettingsPage({
   }
 
   // --- Secret Key Handlers ---
-  const handleSaveSecret = async (key: 'asrApiKey' | 'aiApiKey') => {
-    const raw = (key === 'asrApiKey' ? asrKeyInput : aiKeyInput).trim()
+  const handleSaveSecret = async (key: SecretKeyName) => {
+    const raw = (
+      key === 'asrApiKey'
+        ? asrKeyInput
+        : key === 'aiApiKey'
+          ? aiKeyInput
+          : feishuSecretInput
+    ).trim()
     if (!raw) return
     if (key === 'asrApiKey') setSavingAsrKey(true)
-    else setSavingAiKey(true)
+    else if (key === 'aiApiKey') setSavingAiKey(true)
+    else setSavingFeishuSecret(true)
     try {
       const status = await window.meetingRelay.secrets.set(key, raw)
       onSecretStatusChange(status)
@@ -509,24 +549,29 @@ export function SettingsPage({
         if (asrBaseUrl.trim()) {
           void handleFetchAsrModels({ apiKey: raw, silent: true })
         }
-      } else {
+      } else if (key === 'aiApiKey') {
         setAiKeyInput('')
         toast.success(ui(locale, 'settings.keySavedToast'))
         if (aiBaseUrl.trim()) {
           void handleFetchAiModels({ apiKey: raw, silent: true })
         }
+      } else {
+        setFeishuSecretInput('')
+        toast.success(ui(locale, 'settings.keySavedToast'))
       }
     } catch (err) {
       toast.error(getErrorMessage(err))
     } finally {
       if (key === 'asrApiKey') setSavingAsrKey(false)
-      else setSavingAiKey(false)
+      else if (key === 'aiApiKey') setSavingAiKey(false)
+      else setSavingFeishuSecret(false)
     }
   }
 
-  const handleDeleteSecret = async (key: 'asrApiKey' | 'aiApiKey') => {
+  const handleDeleteSecret = async (key: SecretKeyName) => {
     if (key === 'asrApiKey') setSavingAsrKey(true)
-    else setSavingAiKey(true)
+    else if (key === 'aiApiKey') setSavingAiKey(true)
+    else setSavingFeishuSecret(true)
     try {
       const status = await window.meetingRelay.secrets.delete(key)
       onSecretStatusChange(status)
@@ -535,7 +580,49 @@ export function SettingsPage({
       toast.error(getErrorMessage(err))
     } finally {
       if (key === 'asrApiKey') setSavingAsrKey(false)
-      else setSavingAiKey(false)
+      else if (key === 'aiApiKey') setSavingAiKey(false)
+      else setSavingFeishuSecret(false)
+    }
+  }
+
+  const handleTestFeishu = async (target: FeishuShareTarget) => {
+    if (!window.meetingRelay?.integrations?.feishu) return
+    setTestingFeishu(true)
+    setFeishuTestResult(null)
+    try {
+      const currentFeishu = config.integrations?.feishu
+      if (
+        feishuAppId.trim() !== (currentFeishu?.appId ?? '') ||
+        feishuFolderToken.trim() !== (currentFeishu?.defaultFolderToken ?? '') ||
+        feishuWebhookUrl.trim() !== (currentFeishu?.webhookUrl ?? '')
+      ) {
+        await patchFeishu(
+          {
+            appId: feishuAppId.trim(),
+            defaultFolderToken: feishuFolderToken.trim(),
+            webhookUrl: feishuWebhookUrl.trim()
+          },
+          true
+        )
+      }
+      const res = await window.meetingRelay.integrations.feishu.testConnection({
+        target,
+        appId: feishuAppId.trim(),
+        appSecret: feishuSecretInput.trim() || undefined,
+        webhookUrl: feishuWebhookUrl.trim()
+      })
+      setFeishuTestResult(res)
+      if (res.ok) {
+        toast.success(res.message)
+      } else {
+        toast.info(res.message)
+      }
+    } catch (err) {
+      const msg = getErrorMessage(err)
+      setFeishuTestResult({ ok: false, latencyMs: 0, message: msg })
+      toast.error(msg)
+    } finally {
+      setTestingFeishu(false)
     }
   }
 
@@ -652,12 +739,24 @@ export function SettingsPage({
 
   const activeAsrPreset = getAsrPreset(config.asr.provider)
   const activeAiPreset = getAiPreset(config.ai.presetId)
+  const asrReady =
+    activeAsrPreset?.requiresApiKey === false || Boolean(secretStatus?.hasAsrApiKey)
+  const aiReady =
+    activeAiPreset?.requiresApiKey === false || Boolean(secretStatus?.hasAiApiKey)
+  const feishuConfig = config.integrations?.feishu ?? {
+    enabled: false,
+    appId: '',
+    defaultFolderToken: '',
+    webhookUrl: '',
+    defaultTarget: 'cloud-doc' as FeishuShareTarget
+  }
 
   const navSections: Array<{
     id: SettingsTabId
     testId: string
     label: string
     icon: typeof Radio
+    statusDot?: 'ready' | 'warn' | 'muted'
   }> = [
     {
       id: 'detection',
@@ -675,13 +774,22 @@ export function SettingsPage({
       id: 'asr',
       testId: 'settings-tab-asr',
       label: t(locale, 'settings.tabAsr'),
-      icon: Mic
+      icon: Mic,
+      statusDot: secretStatus ? (asrReady ? 'ready' : 'warn') : undefined
     },
     {
       id: 'ai',
       testId: 'settings-tab-ai',
       label: t(locale, 'settings.tabAi'),
-      icon: Sparkles
+      icon: Sparkles,
+      statusDot: secretStatus ? (aiReady ? 'ready' : 'warn') : undefined
+    },
+    {
+      id: 'integrations',
+      testId: 'settings-tab-integrations',
+      label: t(locale, 'settings.tabIntegrations'),
+      icon: Share2,
+      statusDot: feishuConfig.enabled ? 'ready' : 'muted'
     },
     {
       id: 'general',
@@ -692,10 +800,10 @@ export function SettingsPage({
   ]
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[#F5F7FB] dark:bg-[#0B0E15]">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[#F7F8FA] dark:bg-[#0B0E14]">
       {/* Left Settings Sub-Navigation */}
-      <aside className="flex w-[224px] shrink-0 flex-col border-r border-[#E6EAF2] bg-white px-3 py-5 dark:border-white/[0.07] dark:bg-[#10141F]">
-        <h1 className="mb-4 px-2.5 text-[15px] font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]">
+      <aside className="flex w-[220px] shrink-0 flex-col border-r border-[#E6E9F0] bg-white px-3 py-5 dark:border-white/[0.07] dark:bg-[#10141F]">
+        <h1 className="mb-4 px-2.5 text-[15px] font-semibold tracking-tight text-[#0F172A] dark:text-[#F3F4F6]">
           {ui(locale, 'settings.title')}
         </h1>
         <nav className="flex flex-col gap-1" aria-label="Settings sections">
@@ -708,18 +816,31 @@ export function SettingsPage({
                 type="button"
                 data-testid={sec.testId}
                 onClick={() => onSelectTab(sec.id)}
-                className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors ${
+                className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] font-medium transition-colors ${
                   isActive
                     ? 'bg-indigo-50/90 text-[#4338CA] dark:bg-indigo-500/15 dark:text-indigo-300'
-                    : 'text-[#4B5563] hover:bg-[#F8F9FB] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:bg-[#1C202B] dark:hover:text-[#F3F4F6]'
+                    : 'text-[#4B5563] hover:bg-[#F7F8FA] hover:text-[#0F172A] dark:text-[#9CA3AF] dark:hover:bg-[#1C202B] dark:hover:text-[#F3F4F6]'
                 }`}
               >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${
-                    isActive ? 'text-[#4F46E5] dark:text-indigo-400' : 'text-[#9CA3AF]'
-                  }`}
-                />
-                <span className="truncate">{sec.label}</span>
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      isActive ? 'text-[#4F46E5] dark:text-indigo-400' : 'text-[#94A3B8]'
+                    }`}
+                  />
+                  <span className="truncate">{sec.label}</span>
+                </span>
+                {sec.statusDot && (
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      sec.statusDot === 'ready'
+                        ? 'bg-emerald-500'
+                        : sec.statusDot === 'warn'
+                          ? 'bg-amber-400'
+                          : 'bg-slate-300 dark:bg-slate-600'
+                    }`}
+                  />
+                )}
               </button>
             )
           })}
@@ -1878,20 +1999,48 @@ export function SettingsPage({
                     testIdPrefix="ai"
                   />
 
-                  {/* Output Language (Temperature removed for universal modern model compatibility) */}
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                      {ui(locale, 'settings.outputLanguage')}
-                    </label>
-                    <select
-                      value={config.ai.language}
-                      onChange={(e) => void patchAi({ language: e.target.value }, true)}
-                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6] sm:max-w-xs"
-                    >
-                      <option value="auto">{ui(locale, 'settings.outLangFollow')}</option>
-                      <option value="zh-CN">简体中文</option>
-                      <option value="en-US">English</option>
-                    </select>
+                  {/* Output Language & Max Output Tokens (Temperature omitted for universal model compatibility) */}
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'settings.outputLanguage')}
+                      </label>
+                      <select
+                        value={config.ai.language}
+                        onChange={(e) => void patchAi({ language: e.target.value }, true)}
+                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
+                      >
+                        <option value="auto">{ui(locale, 'settings.outLangFollow')}</option>
+                        <option value="zh-CN">简体中文</option>
+                        <option value="en-US">English</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'settings.maxOutputTokens')}
+                      </label>
+                      <select
+                        value={config.ai.maxTokens}
+                        onChange={(e) =>
+                          void patchAi({ maxTokens: Number(e.target.value) }, true)
+                        }
+                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#111827] tabular-nums dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
+                      >
+                        {![8192, 16384, 32768, 65536].includes(config.ai.maxTokens) && (
+                          <option value={config.ai.maxTokens}>{config.ai.maxTokens}</option>
+                        )}
+                        <option value={8192}>8192</option>
+                        <option value={16384}>
+                          16384 ({ui(locale, 'settings.recommendedBadge')})
+                        </option>
+                        <option value={32768}>32768</option>
+                        <option value={65536}>65536</option>
+                      </select>
+                      <p className="mt-1 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                        {ui(locale, 'settings.maxOutputTokensHint')}
+                      </p>
+                    </div>
                   </div>
                 </div>
 
@@ -2120,7 +2269,262 @@ export function SettingsPage({
             </>
           )}
 
-          {/* ===================== 5. GENERAL & ABOUT ===================== */}
+          {/* ===================== 5. INTEGRATIONS (FEISHU RESERVED) ===================== */}
+          {activeTab === 'integrations' && (
+            <>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[17px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                    {ui(locale, 'feishu.settingsTitle')}
+                  </h2>
+                  <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
+                    {ui(locale, 'feishu.reservedBadge')}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                  {ui(locale, 'feishu.settingsSubtitle')}
+                </p>
+              </div>
+
+              {/* Master Toggle & Default Action */}
+              <div className="mr-card rounded-2xl p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13.5px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                      {ui(locale, 'feishu.enableIntegration')}
+                    </div>
+                    <p className="mt-0.5 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                      {ui(locale, 'feishu.cloudDocNotice')}
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={feishuConfig.enabled}
+                    onChange={(v) => void patchFeishu({ enabled: v })}
+                  />
+                </div>
+
+                <div className="mt-4 border-t border-[#EBEEF5] pt-4 dark:border-white/[0.07]">
+                  <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                    {ui(locale, 'feishu.defaultTarget')}
+                  </label>
+                  <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F7F8FA] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E14]">
+                    {(
+                      [
+                        {
+                          id: 'cloud-doc' as FeishuShareTarget,
+                          label: ui(locale, 'feishu.importCloudDoc')
+                        },
+                        {
+                          id: 'webhook-card' as FeishuShareTarget,
+                          label: ui(locale, 'feishu.sendWebhookCard')
+                        }
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => void patchFeishu({ defaultTarget: item.id }, true)}
+                        className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
+                          feishuConfig.defaultTarget === item.id
+                            ? 'bg-white text-[#4338CA] shadow-2xs dark:bg-[#1A2032] dark:text-indigo-300'
+                            : 'text-[#64748B] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Reserved Cloud Docs Open Platform Credentials */}
+              <div className="mr-card rounded-2xl p-5">
+                <div className="flex items-center gap-2">
+                  <CloudUpload className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                  <h3 className="text-[13.5px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                    {ui(locale, 'feishu.cloudDocSection')}
+                  </h3>
+                </div>
+
+                <div className="mt-4 grid grid-cols-1 gap-4">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                      {ui(locale, 'feishu.appId')}
+                    </label>
+                    <input
+                      type="text"
+                      value={feishuAppId}
+                      onChange={(e) => setFeishuAppId(e.target.value)}
+                      onBlur={() => {
+                        if (feishuAppId.trim() !== feishuConfig.appId) {
+                          void patchFeishu({ appId: feishuAppId.trim() }, true)
+                        }
+                      }}
+                      placeholder={ui(locale, 'feishu.appIdPlaceholder')}
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#0F172A] placeholder-[#94A3B8] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F3F4F6]"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'feishu.appSecret')}
+                      </label>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          secretStatus?.hasFeishuAppSecret
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/12 dark:text-emerald-300'
+                            : 'bg-slate-100 text-[#64748B] dark:bg-[#1C202B] dark:text-[#94A3B8]'
+                        }`}
+                      >
+                        <Key className="h-3 w-3" />
+                        {secretStatus?.hasFeishuAppSecret
+                          ? t(locale, 'settings.apiKeyConfigured')
+                          : t(locale, 'settings.apiKeyNotConfigured')}
+                      </span>
+                    </div>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <input
+                          type={showFeishuSecret ? 'text' : 'password'}
+                          value={feishuSecretInput}
+                          onChange={(e) => setFeishuSecretInput(e.target.value)}
+                          placeholder={ui(locale, 'feishu.appSecretPlaceholder')}
+                          className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] py-2 pr-9 pl-3 font-mono text-xs text-[#0F172A] placeholder-[#94A3B8] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F3F4F6]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowFeishuSecret((v) => !v)}
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 text-[#94A3B8] hover:text-[#334155] dark:hover:text-slate-200"
+                        >
+                          {showFeishuSecret ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!feishuSecretInput.trim() || savingFeishuSecret}
+                        onClick={() => void handleSaveSecret('feishuAppSecret')}
+                        className="mr-btn-primary rounded-xl px-3.5 py-2 text-xs font-medium text-white disabled:opacity-45"
+                      >
+                        {ui(locale, 'settings.saveKey')}
+                      </button>
+                      {secretStatus?.hasFeishuAppSecret && (
+                        <button
+                          type="button"
+                          disabled={savingFeishuSecret}
+                          onClick={() => void handleDeleteSecret('feishuAppSecret')}
+                          className="rounded-xl border border-[#E2E5EC] bg-white px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-rose-400"
+                        >
+                          {ui(locale, 'settings.clearKey')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                      {ui(locale, 'feishu.folderToken')}
+                    </label>
+                    <input
+                      type="text"
+                      value={feishuFolderToken}
+                      onChange={(e) => setFeishuFolderToken(e.target.value)}
+                      onBlur={() => {
+                        if (feishuFolderToken.trim() !== feishuConfig.defaultFolderToken) {
+                          void patchFeishu({ defaultFolderToken: feishuFolderToken.trim() }, true)
+                        }
+                      }}
+                      placeholder={ui(locale, 'feishu.folderTokenPlaceholder')}
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#0F172A] placeholder-[#94A3B8] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F3F4F6]"
+                    />
+                  </div>
+                </div>
+
+                <div className="mt-4">
+                  <button
+                    type="button"
+                    disabled={testingFeishu}
+                    onClick={() => void handleTestFeishu('cloud-doc')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E2E5EC] bg-white px-3.5 py-2 text-xs font-medium text-[#334155] hover:bg-[#F7F8FA] disabled:opacity-50 dark:border-white/[0.08] dark:bg-[#171C2B] dark:text-slate-200"
+                  >
+                    {testingFeishu ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    )}
+                    <span>{ui(locale, 'feishu.testCloudDoc')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Optional Custom Bot Webhook Card Sharing */}
+              <div className="mr-card rounded-2xl p-5">
+                <div className="flex items-center gap-2">
+                  <Send className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  <h3 className="text-[13.5px] font-semibold text-[#0F172A] dark:text-[#F3F4F6]">
+                    {ui(locale, 'feishu.webhookSection')}
+                  </h3>
+                </div>
+
+                <div className="mt-4">
+                  <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                    {ui(locale, 'feishu.webhookUrl')}
+                  </label>
+                  <input
+                    type="url"
+                    value={feishuWebhookUrl}
+                    onChange={(e) => setFeishuWebhookUrl(e.target.value)}
+                    onBlur={() => {
+                      if (feishuWebhookUrl.trim() !== feishuConfig.webhookUrl) {
+                        void patchFeishu({ webhookUrl: feishuWebhookUrl.trim() }, true)
+                      }
+                    }}
+                    placeholder={ui(locale, 'feishu.webhookPlaceholder')}
+                    className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#0F172A] placeholder-[#94A3B8] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E14] dark:text-[#F3F4F6]"
+                  />
+                </div>
+
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={testingFeishu}
+                    onClick={() => void handleTestFeishu('webhook-card')}
+                    className="mr-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {testingFeishu ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5" />
+                    )}
+                    <span>{ui(locale, 'feishu.testWebhook')}</span>
+                  </button>
+
+                  {feishuTestResult && (
+                    <div
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                        feishuTestResult.ok
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/12 dark:text-emerald-300'
+                          : 'border-slate-200 bg-slate-50 text-[#475569] dark:border-white/[0.1] dark:bg-[#171C2B] dark:text-slate-300'
+                      }`}
+                    >
+                      {feishuTestResult.ok ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <Info className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{feishuTestResult.message}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ===================== 6. GENERAL & ABOUT ===================== */}
           {activeTab === 'general' && (
             <>
               <div>
@@ -2252,7 +2656,7 @@ export function SettingsPage({
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                          Meeting Relay v{appInfo?.version ?? '0.3.0'}
+                          Meeting Relay v{appInfo?.version ?? '0.4.0'}
                         </span>
                         <span>·</span>
                         <span className="font-mono text-[11px]">
