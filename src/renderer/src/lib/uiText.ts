@@ -64,7 +64,9 @@ const UI_DICT = {
 
     // Tags
     'tags.addTag': '添加标签',
-    'tags.inputPlaceholder': '搜索或新建标签（如：内部、XX公司）…',
+    'tags.inputPlaceholder': '搜索或新建标签（如：XX公司、售后）…',
+    'tags.scopeGroup': '会议属性',
+    'tags.scopeHint': '二选一，可不选',
     'tags.createAndApply': '新建并贴上「{tag}」',
     'tags.existingGroup': '已有标签',
     'tags.quickSuggestions': '常用分类',
@@ -406,7 +408,9 @@ const UI_DICT = {
 
     // Tags
     'tags.addTag': 'Add Tag',
-    'tags.inputPlaceholder': 'Search or create tag (e.g. Internal, Acme)…',
+    'tags.inputPlaceholder': 'Search or create tag (e.g. Acme, Support)…',
+    'tags.scopeGroup': 'Meeting Scope',
+    'tags.scopeHint': 'Optional · choose one',
     'tags.createAndApply': 'Create & apply "{tag}"',
     'tags.existingGroup': 'Existing Tags',
     'tags.quickSuggestions': 'Quick Categories',

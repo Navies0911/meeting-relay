@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { AUTO_SUMMARY_TEMPLATE_ID, DEFAULT_FALLBACK_TEMPLATE_ID } from '@shared/presets'
+import { getDisplayMeetingTitle, stripTitlePrefixes } from '@shared/title'
 import type {
   AiModelListOptions,
   AiTestOptions,
@@ -29,7 +30,6 @@ import {
   formatTimestampMmSs,
   type MeetingRepo
 } from '../storage/meeting-repo'
-import { formatMeetingTitleWithDateTime, stripLeadingDateTimePrefix } from '../storage/paths'
 import type { SecretStore } from '../storage/secret-store'
 import type { TemplateService } from '../storage/template-service'
 import { AiClient, type AiChatMessage } from './ai-client'
@@ -319,12 +319,13 @@ export function sanitizeGeneratedTopic(raw: string): string {
     .replace(/^(?:会议主题|会议标题|会议名称|主题|标题|Map提取要点|分段要点|Title|Topic)\s*[:：]\s*/i, '')
     .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, '')
     .replace(/[*_`~]/g, '')
-    .replace(/^["'“”‘’「」『』《》【】\[\]()（）]+|["'“”‘’「」『』《》【】\[\]()（）]+$/g, '')
+    .replace(/^["'“”‘’「」『』《》()（）]+|["'“”‘’「」『』《》()（）]+$/g, '')
     .replace(/[。！？!?,，；;：:.]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 
-  cleaned = stripLeadingDateTimePrefix(cleaned)
+  cleaned = stripTitlePrefixes(cleaned)
+    .replace(/^["'“”‘’「」『』《》【】\[\]()（）]+|["'“”‘’「」『』《》【】\[\]()（）]+$/g, '')
     .replace(/[。！？!?,，；;：:.]+$/g, '')
     .trim()
 
@@ -1048,6 +1049,11 @@ export class PipelineManager extends EventEmitter {
           ? formatTranscriptForLlm(meeting.segments, meeting.speakerAliases, defaultSpeakers)
           : '(无语音转写文本，请结合用户备注生成纪要)'
 
+      const cleanMeetingTitle = getDisplayMeetingTitle(
+        meeting.title,
+        meeting.appName,
+        config.locale
+      )
       let currentSummaryPct = 6
       if (isAutoTemplate) {
         this.emitProgress(
@@ -1059,7 +1065,7 @@ export class PipelineManager extends EventEmitter {
         )
         template = await this.selectAutoSummaryTemplate(
           {
-            title: meeting.title,
+            title: cleanMeetingTitle,
             transcriptExcerpt: formattedTranscript.slice(0, 2200),
             notes: meeting.notesMarkdown
           },
@@ -1105,7 +1111,7 @@ export class PipelineManager extends EventEmitter {
       if (formattedTranscript.length <= this.singlePassCharBudget) {
         // Single-pass streaming summarization with automatic truncation recovery
         const userPrompt = renderSummaryUserPrompt(template.userPromptTemplate, {
-          title: meeting.title,
+          title: cleanMeetingTitle,
           appName: meeting.appName,
           startedAt: meeting.startedAt,
           duration: formatDurationReadable(meeting.durationSec),
@@ -1200,7 +1206,7 @@ export class PipelineManager extends EventEmitter {
           chunks,
           this.mapConcurrency,
           async (chunkText, idx) => {
-            const partPrompt = `会议标题：${meeting.title}\n当前片段：第 ${idx + 1} / ${chunks.length} 段\n\n请提炼本段的结构化会议要点（保留所有 [MM:SS] 时间戳）：\n\n${chunkText}`
+            const partPrompt = `会议标题：${cleanMeetingTitle}\n当前片段：第 ${idx + 1} / ${chunks.length} 段\n\n请提炼本段的结构化会议要点（保留所有 [MM:SS] 时间戳）：\n\n${chunkText}`
             const extracted = await this.completeMapChunkWithAutoContinue({
               config,
               aiApiKey,
@@ -1249,7 +1255,7 @@ export class PipelineManager extends EventEmitter {
             extractGroups,
             this.mapConcurrency,
             async (groupText, gIdx) => {
-              const consolidatePrompt = `会议标题：${meeting.title}\n请将以下第 ${gIdx + 1} / ${extractGroups.length} 组分段提炼要点进行去重合并，完整保留所有关键决议、数据、待办及 [MM:SS] 时间戳：\n\n${groupText}`
+              const consolidatePrompt = `会议标题：${cleanMeetingTitle}\n请将以下第 ${gIdx + 1} / ${extractGroups.length} 组分段提炼要点进行去重合并，完整保留所有关键决议、数据、待办及 [MM:SS] 时间戳：\n\n${groupText}`
               return this.completeMapChunkWithAutoContinue({
                 config,
                 aiApiKey,
@@ -1267,7 +1273,7 @@ export class PipelineManager extends EventEmitter {
         }
 
         const reduceUserPrompt = renderSummaryUserPrompt(template.userPromptTemplate, {
-          title: meeting.title,
+          title: cleanMeetingTitle,
           appName: meeting.appName,
           startedAt: meeting.startedAt,
           duration: formatDurationReadable(meeting.durationSec),
@@ -1318,7 +1324,7 @@ export class PipelineManager extends EventEmitter {
         status: 'completed'
       })
 
-      // Auto-generate concise meeting topic and synchronize title (`YYYY-MM-DD HH:mm 主题`) + audio filenames on disk
+      // Auto-generate concise meeting topic: store clean topic in DB and synchronize timestamped/tagged files on disk
       if (config.ai.autoRenameTitle !== false && trimmedSummary.length > 0 && !controller.signal.aborted) {
         try {
           this.emitProgress(meetingId, jobId, 'summarizing', 97, '正在根据纪要自动更新会议主题与录音文件名…')
@@ -1328,9 +1334,9 @@ export class PipelineManager extends EventEmitter {
             aiApiKey,
             controller.signal
           )
-          if (topic && this.meetingRepo.getRecord(meetingId)) {
-            const unifiedTitle = formatMeetingTitleWithDateTime(meeting.startedAt, topic)
-            savedDetail = this.meetingRepo.renameMeetingWithFiles(meetingId, unifiedTitle)
+          const cleanTopic = stripTitlePrefixes(topic)
+          if (cleanTopic && this.meetingRepo.getRecord(meetingId)) {
+            savedDetail = this.meetingRepo.renameMeetingWithFiles(meetingId, cleanTopic)
           }
         } catch {
           // Never fail or discard the generated summary if topic auto-naming fails

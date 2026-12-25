@@ -1,3 +1,4 @@
+import { getDisplayMeetingTitle } from '../../../shared/title'
 import type { LocaleCode, MeetingStatus, PipelineStage } from '../../../shared/types'
 
 /**
@@ -83,6 +84,17 @@ export function formatShortDate(iso: string, locale: LocaleCode): string {
   }
 }
 
+/**
+ * Formats an ISO timestamp into fixed-width `MM/DD` for aligned right-hand list columns.
+ */
+export function formatCompactMonthDay(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${mm}/${dd}`
+}
+
 export function formatFullDateTime(iso: string, locale: LocaleCode): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
@@ -152,20 +164,15 @@ export function getMeetingBucketMeta(
 }
 
 /**
- * Strips redundant leading `YYYY-MM-DD HH:mm` timestamps from list item titles
- * (because the left list already displays date groups and right-aligned time/duration),
- * falling back to the original title if stripping would leave an empty string.
+ * Returns a clean, uniform display title stripped of leading `【tag】` prefixes
+ * and leading/trailing timestamps, delegating to the shared domain title utility.
  */
-export function getCleanDisplayTitle(title: string): string {
-  const trimmed = title.trim()
-  if (!trimmed) return title
-  const stripped = trimmed
-    .replace(
-      /^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:[\s_T]+\d{1,2}[:\-时点]\d{2}(?:[:\-分]\d{2})?)?[\s_\-—·:：]*/u,
-      ''
-    )
-    .trim()
-  return stripped || trimmed
+export function getCleanDisplayTitle(
+  title: string,
+  fallbackAppName?: string,
+  locale?: LocaleCode
+): string {
+  return getDisplayMeetingTitle(title, fallbackAppName, locale)
 }
 
 export interface AppVisualMeta {

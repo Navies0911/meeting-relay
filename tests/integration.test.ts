@@ -951,14 +951,16 @@ describe('Meeting Relay End-to-End Local HTTP Integration Suite', () => {
     expect(completed.segments[0].speaker).toBe('说话人 1')
     expect(completed.segments[1].speaker).toBe('说话人 2')
 
-    // Auto-updated title with YYYY-MM-DD HH:mm + topic, and renamed audio file & folder under date dir
-    expect(completed.title).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} OceanBase私有化报价对齐$/)
+    // Auto-updated clean DB title + timestamped audio file & folder under date dir
+    expect(completed.title).toBe('OceanBase私有化报价对齐')
     expect(completed.dirPath.replace(/\\/g, '/')).toMatch(
       /\/meetings\/\d{4}-\d{2}-\d{2}\/\d{4}-\d{2}-\d{2} \d{2}-\d{2} OceanBase私有化报价对齐$/
     )
     const renamedAudio = ws.meetingRepo.getAudioFilePath(imported.id, 'system')
     expect(renamedAudio).toBeTruthy()
-    expect(renamedAudio!.replace(/\\/g, '/')).toMatch(/OceanBase私有化报价对齐\.wav$/)
+    expect(renamedAudio!.replace(/\\/g, '/')).toMatch(
+      /\d{4}-\d{2}-\d{2} \d{2}-\d{2} OceanBase私有化报价对齐\.wav$/
+    )
 
     // Audio playback URL works cleanly after rename
     const meetingsRoot = getMeetingsRoot(ws.dataRoot)

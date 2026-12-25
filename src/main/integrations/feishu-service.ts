@@ -1,3 +1,5 @@
+import { normalizeAndSortTags } from '@shared/tags'
+import { getDisplayMeetingTitle } from '@shared/title'
 import type {
   ConnectionTestResult,
   FeishuIntegrationStatus,
@@ -10,6 +12,7 @@ import type { FetchLike } from '../pipeline/asr-client'
 import {
   formatDateTimePrefix,
   formatDurationReadable,
+  formatMeetingTitleWithDateTime,
   formatTagFilePrefix,
   type ConfigStore,
   type MeetingRepo,
@@ -57,11 +60,17 @@ function isValidHttpsWebhookUrl(url: string): boolean {
   }
 }
 
-export function buildFeishuTaggedTitle(meeting: Pick<MeetingDetail, 'title' | 'tags'>): string {
-  const prefix = formatTagFilePrefix(meeting.tags)
-  if (!prefix) return meeting.title
-  if (meeting.title.startsWith(prefix)) return meeting.title
-  return `${prefix}${meeting.title}`
+export function buildFeishuTaggedTitle(
+  meeting: Pick<MeetingDetail, 'title' | 'tags'> &
+    Partial<Pick<MeetingDetail, 'startedAt' | 'appName'>>
+): string {
+  const sortedTags = normalizeAndSortTags(meeting.tags)
+  const prefix = formatTagFilePrefix(sortedTags)
+  const cleanTopic = getDisplayMeetingTitle(meeting.title, meeting.appName)
+  const baseTitle = meeting.startedAt
+    ? formatMeetingTitleWithDateTime(meeting.startedAt, cleanTopic)
+    : cleanTopic
+  return prefix ? `${prefix}${baseTitle}` : baseTitle
 }
 
 export function buildFeishuInteractiveCardPayload(
@@ -69,6 +78,7 @@ export function buildFeishuInteractiveCardPayload(
   options?: { includeSummary?: boolean; includeNotes?: boolean }
 ): Record<string, unknown> {
   const displayTitle = buildFeishuTaggedTitle(meeting)
+  const sortedTags = normalizeAndSortTags(meeting.tags)
   const includeSummary = options?.includeSummary !== false
   const includeNotes = options?.includeNotes !== false
 
@@ -77,8 +87,8 @@ export function buildFeishuInteractiveCardPayload(
     `**时长**：${formatDurationReadable(meeting.durationSec)}`,
     `**来源**：${meeting.appName}`
   ]
-  if (meeting.tags && meeting.tags.length > 0) {
-    metaParts.push(`**标签**：${meeting.tags.map((t) => `【${t}】`).join(' ')}`)
+  if (sortedTags.length > 0) {
+    metaParts.push(`**标签**：${sortedTags.map((t) => `【${t}】`).join(' ')}`)
   }
 
   const elements: Array<Record<string, unknown>> = [

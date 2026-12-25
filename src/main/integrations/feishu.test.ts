@@ -38,22 +38,35 @@ describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () =>
     const repo = new MeetingRepo(db, root)
 
     const meeting = repo.createMeeting({
-      title: '2026-12-25 14:30 产品方案同步',
+      title: '【外部】 2026-12-25 14:30 产品方案同步',
       appId: 'feishu',
       appName: '飞书 / Lark',
       status: 'completed',
-      tags: ['内部', '星云科技']
+      startedAt: '2026-12-25T14:30:00',
+      tags: ['星云科技', '外部', '内部']
     })
     const detail = repo.saveSummary(meeting.id, '## 一、核心概览\n已完成核心里程碑对齐 [02:10]。')
 
+    expect(detail.title).toBe('产品方案同步')
+    expect(detail.tags).toEqual(['内部', '星云科技'])
     expect(buildFeishuTaggedTitle(detail)).toBe('【内部】【星云科技】2026-12-25 14:30 产品方案同步')
+
+    // Even if passed a raw legacy prefixed title and unsorted/conflicting tags, never doubles prefixes
+    expect(
+      buildFeishuTaggedTitle({
+        title: '【外部】 2026-12-25 14:30 产品方案同步',
+        startedAt: '2026-12-25T14:30:00',
+        tags: ['星动纪元', '测试', '内部', '外部']
+      })
+    ).toBe('【外部】【测试】【星动纪元】2026-12-25 14:30 产品方案同步')
 
     const card = buildFeishuInteractiveCardPayload(detail) as {
       msg_type: string
-      card: { header: { title: { content: string } } }
+      card: { header: { title: { content: string } }; elements: Array<{ content?: string }> }
     }
     expect(card.msg_type).toBe('interactive')
     expect(card.card.header.title.content).toBe('【内部】【星云科技】2026-12-25 14:30 产品方案同步')
+    expect(card.card.elements[0]?.content).toContain('【内部】 【星云科技】')
 
     const service = new FeishuService({ configStore, secretStore, meetingRepo: repo })
     expect(service.getStatus()).toEqual({

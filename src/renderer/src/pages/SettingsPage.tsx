@@ -2656,7 +2656,7 @@ export function SettingsPage({
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                          Meeting Relay v{appInfo?.version ?? '0.4.0'}
+                          Meeting Relay v{appInfo?.version ?? '0.4.1'}
                         </span>
                         <span>·</span>
                         <span className="font-mono text-[11px]">

@@ -16,6 +16,12 @@ import {
   unlinkSync
 } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { normalizeAndSortTags } from '@shared/tags'
+import {
+  buildStorageFileTitle,
+  getDisplayMeetingTitle,
+  stripTitlePrefixes
+} from '@shared/title'
 import type {
   AudioFileInfo,
   AudioTrackType,
@@ -40,8 +46,6 @@ import {
   createMeetingDir,
   ensureBaseDirectories,
   formatDateTimePrefix,
-  formatMeetingTitleWithDateTime,
-  formatTaggedFileNameBase,
   getMeetingsRoot,
   resolveUniqueDirPath
 } from './paths'
@@ -743,20 +747,8 @@ function cleanupEmptyParentDirsWithin(childPath: string, stopAtRoot: string): vo
   }
 }
 
-function normalizeTagsList(rawTags?: readonly string[]): string[] {
-  if (!Array.isArray(rawTags)) return []
-  const seen = new Set<string>()
-  const result: string[] = []
-  for (const item of rawTags) {
-    if (typeof item !== 'string') continue
-    const clean = item.trim().replace(/\s+/g, ' ')
-    if (!clean) continue
-    const key = clean.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(clean)
-  }
-  return result
+function normalizeTagsList(rawTags?: readonly string[] | null): string[] {
+  return normalizeAndSortTags(rawTags)
 }
 
 function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -768,10 +760,10 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
 }
 
 function rowToMeetingRecord(row: MeetingDbRow): MeetingRecord {
-  const tags = parseJsonSafe<string[]>(row.tags_json, [])
+  const tags = normalizeTagsList(parseJsonSafe<string[]>(row.tags_json, []))
   return {
     id: row.id,
-    title: row.title,
+    title: getDisplayMeetingTitle(row.title, row.app_name),
     appId: row.app_id,
     appName: row.app_name,
     status: row.status,
@@ -810,8 +802,9 @@ export class MeetingRepo {
     const now = new Date().toISOString()
     const startedAt = input.startedAt ?? now
     const status: MeetingStatus = input.status ?? 'recording'
-    const cleanTitle = input.title.trim() || '未命名会议'
-    const slugHint = input.slugHint || cleanTitle || input.appName || input.appId
+    const appName = input.appName.trim() || '手动录制'
+    const cleanTitle = getDisplayMeetingTitle(input.title, appName)
+    const slugHint = (input.slugHint ? stripTitlePrefixes(input.slugHint) : '') || cleanTitle
     const tags = normalizeTagsList(input.tags)
     const dirPath = createMeetingDir(dataRoot, startedAt, slugHint, id, tags)
     const speakerAliases: SpeakerAliasMap = { ...(input.speakerAliases ?? {}) }
@@ -820,7 +813,7 @@ export class MeetingRepo {
       id,
       title: cleanTitle,
       app_id: input.appId.trim() || 'manual',
-      app_name: input.appName.trim() || '手动录制',
+      app_name: appName,
       status,
       started_at: startedAt,
       ended_at: input.endedAt ?? null,
@@ -935,19 +928,23 @@ export class MeetingRepo {
       .map((t) => t.toLowerCase())
 
     return hits.map((hit) => {
-      if (hit.matchSource !== 'transcript' || tokens.length === 0) {
-        return hit
+      const normalizedHit: SearchResult = {
+        ...hit,
+        title: getDisplayMeetingTitle(hit.title, hit.appName)
       }
-      const row = this.getRow(hit.meetingId)
-      if (!row) return hit
+      if (normalizedHit.matchSource !== 'transcript' || tokens.length === 0) {
+        return normalizedHit
+      }
+      const row = this.getRow(normalizedHit.meetingId)
+      if (!row) return normalizedHit
       const segments = this.readTranscriptSegments(row.dir_path)
       const matchedSeg = segments.find((seg) => {
         const lower = seg.text.toLowerCase()
         return tokens.some((tok) => lower.includes(tok))
       })
-      if (!matchedSeg) return hit
+      if (!matchedSeg) return normalizedHit
       return {
-        ...hit,
+        ...normalizedHit,
         segmentId: matchedSeg.id,
         startSec: matchedSeg.startSec
       }
@@ -963,16 +960,27 @@ export class MeetingRepo {
     mkdirSync(existing.dir_path, { recursive: true })
     const now = new Date().toISOString()
 
-    const title = patch.title !== undefined ? patch.title.trim() || existing.title : existing.title
-    const existingTags = normalizeTagsList(parseJsonSafe<string[]>(existing.tags_json, []))
+    const existingCleanTitle = getDisplayMeetingTitle(existing.title, existing.app_name)
+    const nextCleanTitle =
+      patch.title !== undefined
+        ? stripTitlePrefixes(patch.title) || existingCleanTitle
+        : existingCleanTitle
+    const rawExistingTags = parseJsonSafe<string[]>(existing.tags_json, [])
+    const existingTags = normalizeTagsList(rawExistingTags)
     const tags = patch.tags !== undefined ? normalizeTagsList(patch.tags) : existingTags
-    const titleChanged = patch.title !== undefined && title !== existing.title
-    const tagsChanged = patch.tags !== undefined && !areStringArraysEqual(existingTags, tags)
+    const titleChanged =
+      (patch.title !== undefined && nextCleanTitle !== existing.title) ||
+      nextCleanTitle !== existing.title
+    const tagsChanged =
+      (patch.tags !== undefined && !areStringArraysEqual(existingTags, tags)) ||
+      !areStringArraysEqual(rawExistingTags, tags)
 
     let activeDirPath = existing.dir_path
     if ((titleChanged || tagsChanged) && existing.status !== 'recording') {
-      activeDirPath = this.syncMeetingStoragePaths(existing, title, tags)
+      activeDirPath = this.syncMeetingStoragePaths(existing, nextCleanTitle, tags)
     }
+
+    const title = nextCleanTitle
 
     const speakerAliases =
       patch.speakerAliases !== undefined
@@ -1030,14 +1038,15 @@ export class MeetingRepo {
   }
 
   /**
-   * Renames a meeting's title AND synchronizes its persisted audio filenames and date-organized folder.
+   * Renames a meeting's clean topic title AND synchronizes its persisted timestamped/tagged
+   * audio filenames and date-organized folder on disk.
    */
   renameMeetingWithFiles(meetingId: string, nextTitle: string): MeetingDetail {
     const existing = this.getRow(meetingId)
     if (!existing) {
       throw new Error(`Meeting not found: ${meetingId}`)
     }
-    const cleanTitle = nextTitle.trim()
+    const cleanTitle = stripTitlePrefixes(nextTitle)
     if (!cleanTitle) {
       return this.hydrateDetail(existing)
     }
@@ -1053,6 +1062,7 @@ export class MeetingRepo {
       ...existing,
       title: cleanTitle,
       dir_path: activeDirPath,
+      tags_json: JSON.stringify(existingTags),
       updated_at: now
     }
 
@@ -1068,10 +1078,27 @@ export class MeetingRepo {
     }
 
     const now = new Date().toISOString()
+    const existingCleanTitle = getDisplayMeetingTitle(existing.title, existing.app_name)
+    const nextTitle =
+      patch.title !== undefined
+        ? stripTitlePrefixes(patch.title) || existingCleanTitle
+        : existingCleanTitle
+    const nextStatus = patch.status ?? existing.status
+    const existingTags = normalizeTagsList(parseJsonSafe<string[]>(existing.tags_json, []))
+
+    // When a recording session finishes, synchronize audio filenames & folder on disk
+    // so persisted files always carry `[【sorted tags】]YYYY-MM-DD HH-mm <cleanTopic>`.
+    let activeDirPath = existing.dir_path
+    if (existing.status === 'recording' && nextStatus !== 'recording') {
+      activeDirPath = this.syncMeetingStoragePaths(existing, nextTitle, existingTags)
+    }
+
     const updatedRow: MeetingDbRow = {
       ...existing,
-      title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
-      status: patch.status ?? existing.status,
+      title: nextTitle,
+      status: nextStatus,
+      dir_path: activeDirPath,
+      tags_json: JSON.stringify(existingTags),
       ended_at: patch.endedAt !== undefined ? patch.endedAt : existing.ended_at,
       duration_sec:
         patch.durationSec !== undefined
@@ -1270,20 +1297,22 @@ export class MeetingRepo {
 
     const baseName = basename(sourcePath, ext)
     const now = new Date().toISOString()
+    const appName = input.appName?.trim() || '本地音频导入'
     const rawTopic = input.title?.trim() || baseName || '导入音频会议'
-    const formattedTitle = formatMeetingTitleWithDateTime(now, rawTopic)
+    const cleanTitle = getDisplayMeetingTitle(rawTopic, appName)
 
     const meeting = this.createMeeting({
-      title: formattedTitle,
+      title: cleanTitle,
       appId: 'import',
-      appName: input.appName?.trim() || '本地音频导入',
+      appName,
       status: 'recorded',
       startedAt: now,
       endedAt: now,
-      slugHint: rawTopic
+      slugHint: cleanTitle
     })
 
-    const targetFileName = buildAudioFileName(meeting.title, 'imported', ext)
+    const storageBase = buildStorageFileTitle(now, meeting.title, meeting.tags)
+    const targetFileName = buildAudioFileName(storageBase, 'imported', ext)
     const targetPath = join(meeting.dirPath, targetFileName)
     copyFileSync(sourcePath, targetPath)
 
@@ -1458,7 +1487,7 @@ export class MeetingRepo {
       nextTags !== undefined
         ? normalizeTagsList(nextTags)
         : normalizeTagsList(parseJsonSafe<string[]>(row.tags_json, []))
-    const safeBase = formatTaggedFileNameBase(row.started_at, nextTitle, resolvedTags)
+    const safeBase = buildStorageFileTitle(row.started_at, nextTitle, resolvedTags)
 
     // 1. Rename persisted audio source files inside current meeting folder to match `[【标签】]日期时间 + 主题`
     const located = locateAudioFilesInDir(currentDir)
@@ -1594,7 +1623,7 @@ export class MeetingRepo {
       segmentCount: row.segment_count,
       summaryTemplateId: row.summary_template_id ?? undefined,
       errorMessage: row.error_message ?? undefined,
-      tags: parseJsonSafe<string[]>(row.tags_json, []),
+      tags: normalizeTagsList(parseJsonSafe<string[]>(row.tags_json, [])),
       speakerAliases: parseJsonSafe<SpeakerAliasMap>(row.speaker_aliases_json, {}),
       audioFileNames,
       createdAt: row.created_at,

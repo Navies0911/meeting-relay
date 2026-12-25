@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Calendar,
@@ -28,6 +28,8 @@ import {
 } from 'lucide-react'
 import { getMeetingStatusLabel, t } from '../../../shared/i18n'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
+import { isScopeTag, normalizeAndSortTags, removeMeetingTag } from '../../../shared/tags'
+import { getDisplayMeetingTitle, stripTitlePrefixes } from '../../../shared/title'
 import type {
   FeishuShareTarget,
   LocaleCode,
@@ -98,24 +100,34 @@ export function MeetingDetailView({
     meeting.summaryTemplateId || defaultTemplateId || AUTO_SUMMARY_TEMPLATE_ID
   )
 
+  const displayTitle = useMemo(
+    () => getDisplayMeetingTitle(meeting.title, meeting.appName, locale),
+    [meeting.title, meeting.appName, locale]
+  )
+  const editableTitle = useMemo(
+    () => stripTitlePrefixes(meeting.title) || displayTitle,
+    [meeting.title, displayTitle]
+  )
+  const sortedTags = useMemo(() => normalizeAndSortTags(meeting.tags), [meeting.tags])
+
   // Inline title editing
   const [editingTitle, setEditingTitle] = useState(false)
-  const [draftTitle, setDraftTitle] = useState(meeting.title)
+  const [draftTitle, setDraftTitle] = useState(editableTitle)
 
   // Dropdown menus (Portal-rendered via FloatingPopover to prevent z-index/backdrop-blur clipping)
   const [showTemplateMenu, setShowTemplateMenu] = useState(false)
   const [showMoreMenu, setShowMoreMenu] = useState(false)
-  const [showFeishuMenu, setShowFeishuMenu] = useState(false)
+  const [showShareMenu, setShowShareMenu] = useState(false)
   const [showHeaderTagMenu, setShowHeaderTagMenu] = useState(false)
   const [tagsBusy, setTagsBusy] = useState(false)
   const [feishuSharing, setFeishuSharing] = useState(false)
   const templateMenuRef = useRef<HTMLDivElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
-  const feishuMenuRef = useRef<HTMLDivElement | null>(null)
+  const shareMenuRef = useRef<HTMLDivElement | null>(null)
   const headerTagBtnRef = useRef<HTMLButtonElement | null>(null)
   const closeTemplateMenu = useCallback(() => setShowTemplateMenu(false), [])
   const closeMoreMenu = useCallback(() => setShowMoreMenu(false), [])
-  const closeFeishuMenu = useCallback(() => setShowFeishuMenu(false), [])
+  const closeShareMenu = useCallback(() => setShowShareMenu(false), [])
   const closeHeaderTagMenu = useCallback(() => setShowHeaderTagMenu(false), [])
 
   // Audio player seek & current time
@@ -157,7 +169,11 @@ export function MeetingDetailView({
   useEffect(() => {
     flushPendingNotes()
     setEditingTitle(false)
-    setDraftTitle(meeting.title)
+    setDraftTitle(editableTitle)
+    setShowTemplateMenu(false)
+    setShowMoreMenu(false)
+    setShowShareMenu(false)
+    setShowHeaderTagMenu(false)
     setNotesValue(meeting.notesMarkdown || '')
     lastSavedNotesRef.current = meeting.notesMarkdown || ''
     setNotesSaveState('idle')
@@ -177,8 +193,8 @@ export function MeetingDetailView({
 
   // Keep draftTitle synchronized if updated externally while not editing
   useEffect(() => {
-    if (!editingTitle) setDraftTitle(meeting.title)
-  }, [meeting.title, editingTitle])
+    if (!editingTitle) setDraftTitle(editableTitle)
+  }, [editableTitle, editingTitle])
 
   // Forward search-result timestamp jump ONLY when targeted at this meeting
   useEffect(() => {
@@ -207,15 +223,6 @@ export function MeetingDetailView({
 
   const isRecordingThisMeeting = meeting.status === 'recording'
 
-  const isActivePipeline =
-    Boolean(
-      pipelineProgress &&
-        pipelineProgress.stage !== 'done' &&
-        pipelineProgress.stage !== 'error'
-    ) ||
-    meeting.status === 'transcribing' ||
-    meeting.status === 'summarizing'
-
   const isSummarizing =
     meeting.status === 'summarizing' ||
     pipelineProgress?.stage === 'summarizing' ||
@@ -231,6 +238,8 @@ export function MeetingDetailView({
           )
       ))
 
+  const isActivePipeline = isTranscribing || isSummarizing
+
   const jumpToTimestamp = (sec: number) => {
     setSeekRequest({ sec, nonce: Date.now() })
   }
@@ -238,8 +247,8 @@ export function MeetingDetailView({
   const commitTitle = async () => {
     setEditingTitle(false)
     const trimmed = draftTitle.trim()
-    if (!trimmed || trimmed === meeting.title) {
-      setDraftTitle(meeting.title)
+    if (!trimmed || trimmed === editableTitle) {
+      setDraftTitle(editableTitle)
       return
     }
     try {
@@ -247,7 +256,7 @@ export function MeetingDetailView({
       onMeetingDetailChange(updated)
       toast.success(ui(locale, 'detail.titleSaved'))
     } catch (err) {
-      setDraftTitle(meeting.title)
+      setDraftTitle(editableTitle)
       toast.error(getErrorMessage(err))
     }
   }
@@ -267,11 +276,20 @@ export function MeetingDetailView({
 
   const handleUpdateTags = async (nextTags: string[]) => {
     if (tagsBusy) return
+    const normalized = normalizeAndSortTags(nextTags)
+    const prevMeeting = meeting
+    const targetMeetingId = meeting.id
     setTagsBusy(true)
+    // Optimistically reflect mutual exclusion (内部/外部) & pinyin order immediately
+    onMeetingDetailChange({ ...meeting, tags: normalized })
     try {
-      const updated = await window.meetingRelay.meetings.update(meeting.id, { tags: nextTags })
-      onMeetingDetailChange(updated)
-      const applied = updated.tags ?? []
+      const updated = await window.meetingRelay.meetings.update(targetMeetingId, {
+        tags: normalized
+      })
+      const applied = normalizeAndSortTags(updated.tags)
+      if (activeMeetingIdRef.current === targetMeetingId) {
+        onMeetingDetailChange({ ...updated, tags: applied })
+      }
       if (applied.length > 0) {
         const prefix = applied
           .slice(0, 3)
@@ -282,6 +300,9 @@ export function MeetingDetailView({
         toast.info(ui(locale, 'tags.updatedClearedToast'))
       }
     } catch (err) {
+      if (activeMeetingIdRef.current === targetMeetingId) {
+        onMeetingDetailChange(prevMeeting)
+      }
       toast.error(getErrorMessage(err))
     } finally {
       setTagsBusy(false)
@@ -290,7 +311,7 @@ export function MeetingDetailView({
 
   const handleShareToFeishu = async (target: FeishuShareTarget) => {
     if (feishuSharing || !window.meetingRelay?.integrations?.feishu) return
-    setShowFeishuMenu(false)
+    setShowShareMenu(false)
     setFeishuSharing(true)
     try {
       const res = await window.meetingRelay.integrations.feishu.share({
@@ -316,23 +337,43 @@ export function MeetingDetailView({
     }
   }
 
+  const handleCopySummaryMarkdown = async () => {
+    setShowShareMenu(false)
+    const summaryText = (streamingSummary ?? meeting.summaryMarkdown ?? '').trim()
+    const notesText = (meeting.notesMarkdown ?? '').trim()
+    let payload = summaryText
+    if (!payload && notesText) {
+      payload = `# ${displayTitle}\n\n${notesText}`
+    }
+    if (!payload) {
+      toast.info(
+        locale === 'zh-CN' ? '暂无可复制的纪要或备注内容' : 'No summary or notes to copy yet'
+      )
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(payload)
+      toast.success(ui(locale, 'summary.copied'))
+    } catch {
+      toast.error(locale === 'zh-CN' ? '复制失败' : 'Failed to copy')
+    }
+  }
+
   const handleCopyFeishuMarkdown = async () => {
-    setShowFeishuMenu(false)
-    const tagPrefix = (meeting.tags ?? [])
+    setShowShareMenu(false)
+    const tagPrefix = sortedTags
       .slice(0, 3)
       .map((tag) => `【${tag}】`)
       .join('')
-    const headerTitle = meeting.title.startsWith(tagPrefix)
-      ? meeting.title
-      : `${tagPrefix}${meeting.title}`
+    const headerTitle = `${tagPrefix}${displayTitle}`
     const sections: string[] = [
       `# ${headerTitle}`,
       [
         `- **时间**：${formatFullDateTime(meeting.startedAt, locale)}`,
         `- **时长**：${formatDuration(meeting.durationSec)}`,
         `- **来源**：${meeting.appName}`,
-        ...(meeting.tags && meeting.tags.length > 0
-          ? [`- **标签**：${meeting.tags.map((tag) => `【${tag}】`).join(' ')}`]
+        ...(sortedTags.length > 0
+          ? [`- **标签**：${sortedTags.map((tag) => `【${tag}】`).join(' ')}`]
           : [])
       ].join('\n')
     ]
@@ -491,8 +532,8 @@ export function MeetingDetailView({
     <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F7F8FA] dark:bg-[#0B0E14]">
       {/* Sticky Glass Header (explicit z-20 above scrollable body z-0) */}
       <header className="relative z-20 shrink-0 border-b border-[#E6E9F0] bg-white/95 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#111520]/95">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          {/* Editable Title & Metadata */}
+        {/* Row 1: Spacious Clean Topic Title + Compact 3-Control Action Bar */}
+        <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
             {editingTitle ? (
               <input
@@ -507,248 +548,228 @@ export function MeetingDetailView({
                     void commitTitle()
                   }
                   if (e.key === 'Escape') {
-                    setDraftTitle(meeting.title)
+                    setDraftTitle(editableTitle)
                     setEditingTitle(false)
                   }
                 }}
-                className="w-full max-w-xl rounded-lg border border-indigo-400 bg-white px-2.5 py-1 text-[18px] font-semibold tracking-tight text-[#111827] focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:bg-[#0F1117] dark:text-[#F3F4F6]"
+                className="w-full max-w-2xl rounded-lg border border-indigo-400 bg-white px-2.5 py-1 text-[18px] font-semibold tracking-tight text-[#0F172A] focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:bg-[#0B0E15] dark:text-[#F8FAFC]"
               />
             ) : (
               <button
                 type="button"
-                onClick={() => setEditingTitle(true)}
+                onClick={() => {
+                  setDraftTitle(editableTitle)
+                  setEditingTitle(true)
+                }}
                 title={ui(locale, 'detail.editTitleHint')}
-                className="group inline-flex max-w-full items-center gap-2 rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-[#F3F4F6] dark:hover:bg-[#1C202B]"
+                className="group -ml-1.5 inline-flex max-w-full items-start gap-2 rounded-lg px-1.5 py-0.5 text-left transition-colors hover:bg-[#F3F4F6] dark:hover:bg-white/[0.06]"
               >
-                <h1 className="truncate text-[18px] leading-snug font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]">
-                  {meeting.title}
+                <h1 className="line-clamp-2 text-[18.5px] leading-[1.35] font-semibold tracking-tight text-[#0F172A] dark:text-[#F8FAFC]">
+                  {displayTitle}
                 </h1>
-                <PenLine className="h-3.5 w-3.5 shrink-0 text-[#9CA3AF] opacity-0 transition-opacity group-hover:opacity-100" />
+                <PenLine className="mt-1.5 h-3.5 w-3.5 shrink-0 text-[#94A3B8] opacity-0 transition-opacity group-hover:opacity-100" />
               </button>
             )}
-
-            {/* Metadata Pills */}
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-              <AppBadge
-                appId={meeting.appId}
-                appName={meeting.appName}
-                locale={locale}
-                size="sm"
-              />
-              <span
-                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${getStatusPillClass(meeting.status)}`}
-              >
-                {getMeetingStatusLabel(locale, meeting.status)}
-              </span>
-              <span className="inline-flex items-center gap-1 tabular-nums">
-                <Calendar className="h-3.5 w-3.5 text-[#9CA3AF]" />
-                {formatFullDateTime(meeting.startedAt, locale)}
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                <Clock className="h-3.5 w-3.5 text-[#9CA3AF]" />
-                {formatDuration(meeting.durationSec)}
-              </span>
-              {totalAudioBytes > 0 && (
-                <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <HardDrive className="h-3.5 w-3.5 text-[#9CA3AF]" />
-                  {formatBytes(totalAudioBytes)}
-                </span>
-              )}
-            </div>
-
-            {/* Inline Meeting Tags Row (syncs 【标签】 filename prefix on disk) */}
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              {(meeting.tags ?? []).map((tag) => {
-                const color = getTagColor(tag)
-                return (
-                  <span
-                    key={tag}
-                    data-testid="meeting-tag-chip"
-                    className={`group/tag inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] font-medium transition-colors ${color.pill}`}
-                  >
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
-                    <span>{tag}</span>
-                    <button
-                      type="button"
-                      disabled={tagsBusy}
-                      onClick={() =>
-                        void handleUpdateTags(
-                          (meeting.tags ?? []).filter((tItem) => tItem !== tag)
-                        )
-                      }
-                      aria-label={`Remove ${tag}`}
-                      className="-mr-0.5 ml-0.5 rounded p-0.25 opacity-60 transition-opacity hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/15"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                )
-              })}
-
-              <button
-                ref={headerTagBtnRef}
-                type="button"
-                data-testid="btn-add-tag"
-                disabled={isRecordingThisMeeting || tagsBusy}
-                onClick={() => setShowHeaderTagMenu((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md border border-dashed border-[#D2D8E4] bg-transparent px-2 py-0.5 text-[11.5px] font-medium text-[#64748B] transition-colors hover:border-indigo-400 hover:bg-indigo-50/60 hover:text-[#4338CA] disabled:opacity-45 dark:border-white/[0.14] dark:text-[#94A3B8] dark:hover:border-indigo-400/60 dark:hover:bg-indigo-500/12 dark:hover:text-indigo-300"
-              >
-                <Plus className="h-3 w-3" />
-                <span>{ui(locale, 'tags.addTag')}</span>
-              </button>
-
-              <TagManagerPopover
-                open={showHeaderTagMenu}
-                anchorRef={headerTagBtnRef}
-                onClose={closeHeaderTagMenu}
-                align="left"
-                locale={locale}
-                selectedTags={meeting.tags ?? []}
-                allTags={allTags}
-                busy={tagsBusy}
-                onChangeTags={(next) => void handleUpdateTags(next)}
-              />
-            </div>
           </div>
 
-          {/* Header Action Buttons */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {/* Transcribe / Re-transcribe */}
-            <button
-              type="button"
-              disabled={isRecordingThisMeeting || !hasAnyAudio || isActivePipeline || pipelineActionBusy}
-              onClick={() => void handleTranscribe()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] disabled:opacity-45 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
-            >
-              {isTranscribing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {meeting.hasTranscript
-                  ? t(locale, 'action.retranscribe')
-                  : t(locale, 'action.transcribe')}
-              </span>
-            </button>
-
-            {/* Summarize Split Button with Template Dropdown */}
-            <div ref={templateMenuRef} className="relative inline-flex">
+          {/* Clean Consolidated Top-Right Actions (Primary + Share/Export + Overflow) */}
+          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+            {/* 1. Primary Contextual Action */}
+            {!meeting.hasTranscript ? (
               <button
                 type="button"
-                disabled={isRecordingThisMeeting || !meeting.hasTranscript || isActivePipeline || pipelineActionBusy}
-                onClick={() => void handleSummarize(selectedTemplateId)}
-                className="mr-btn-primary inline-flex items-center gap-1.5 rounded-l-lg px-2.5 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
+                disabled={
+                  isRecordingThisMeeting || !hasAnyAudio || isActivePipeline || pipelineActionBusy
+                }
+                onClick={() => void handleTranscribe()}
+                className="mr-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
               >
-                {isSummarizing ? (
+                {isTranscribing ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="h-3.5 w-3.5" />
                 )}
-                <span>
-                  {meeting.hasSummary
-                    ? t(locale, 'action.resummarize')
-                    : t(locale, 'action.summarize')}
-                </span>
+                <span>{t(locale, 'action.transcribe')}</span>
               </button>
-              <button
-                type="button"
-                disabled={isRecordingThisMeeting || !meeting.hasTranscript || isActivePipeline || pipelineActionBusy}
-                onClick={() => setShowTemplateMenu((v) => !v)}
-                aria-label={t(locale, 'workspace.templateLabel')}
-                className="inline-flex items-center rounded-r-lg border-l border-white/20 bg-[#4F46E5] px-1.5 py-1.5 text-white transition-colors hover:bg-[#4338CA] disabled:opacity-45 dark:bg-[#6366F1] dark:hover:bg-[#818CF8]"
-              >
-                <ChevronDown className="h-3.5 w-3.5" />
-              </button>
-
-              <FloatingPopover
-                open={showTemplateMenu}
-                anchorRef={templateMenuRef}
-                onClose={closeTemplateMenu}
-                align="right"
-                minWidth={288}
-                maxHeight={380}
-                className="w-80 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
-              >
-                <div className="px-2.5 py-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#9CA3AF]">
-                  {t(locale, 'workspace.templateLabel')}
-                </div>
+            ) : (
+              <div ref={templateMenuRef} className="relative inline-flex">
                 <button
                   type="button"
-                  onClick={() => void handleSummarize(AUTO_SUMMARY_TEMPLATE_ID)}
-                  className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                    selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID
-                      ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
-                      : 'text-[#374151] hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]'
-                  }`}
+                  disabled={
+                    isRecordingThisMeeting ||
+                    !meeting.hasTranscript ||
+                    isActivePipeline ||
+                    pipelineActionBusy
+                  }
+                  onClick={() => void handleSummarize(selectedTemplateId)}
+                  className="mr-btn-primary inline-flex items-center gap-1.5 rounded-l-lg px-2.5 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
                 >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#4F46E5] dark:text-indigo-400" />
-                      <span className="truncate">{ui(locale, 'template.autoName')}</span>
-                    </div>
-                    <div className="mt-0.5 line-clamp-2 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                      {ui(locale, 'template.autoDesc')}
-                    </div>
-                  </div>
-                  {selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID && (
-                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  {isSummarizing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
                   )}
+                  <span>
+                    {meeting.hasSummary
+                      ? t(locale, 'action.resummarize')
+                      : t(locale, 'action.summarize')}
+                  </span>
                 </button>
-                <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
-                {templates.map((tpl) => (
+                <button
+                  type="button"
+                  disabled={
+                    isRecordingThisMeeting ||
+                    !meeting.hasTranscript ||
+                    isActivePipeline ||
+                    pipelineActionBusy
+                  }
+                  onClick={() => setShowTemplateMenu((v) => !v)}
+                  aria-label={t(locale, 'workspace.templateLabel')}
+                  className="inline-flex items-center rounded-r-lg border-l border-white/20 bg-[#4F46E5] px-1.5 py-1.5 text-white transition-colors hover:bg-[#4338CA] disabled:opacity-45 dark:bg-[#5B5CF0] dark:hover:bg-[#6D70F8]"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
+
+                <FloatingPopover
+                  open={showTemplateMenu}
+                  anchorRef={templateMenuRef}
+                  onClose={closeTemplateMenu}
+                  align="right"
+                  minWidth={288}
+                  maxHeight={380}
+                  className="w-80 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+                >
+                  <div className="px-2.5 py-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#9CA3AF]">
+                    {t(locale, 'workspace.templateLabel')}
+                  </div>
                   <button
-                    key={tpl.id}
                     type="button"
-                    onClick={() => void handleSummarize(tpl.id)}
+                    onClick={() => void handleSummarize(AUTO_SUMMARY_TEMPLATE_ID)}
                     className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      tpl.id === selectedTemplateId
+                      selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID
                         ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
                         : 'text-[#374151] hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]'
                     }`}
                   >
                     <div className="min-w-0">
-                      <div className="truncate text-xs font-medium">{tpl.name}</div>
-                      <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                        {tpl.description}
+                      <div className="flex items-center gap-1.5 text-xs font-semibold">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#4F46E5] dark:text-indigo-400" />
+                        <span className="truncate">{ui(locale, 'template.autoName')}</span>
+                      </div>
+                      <div className="mt-0.5 line-clamp-2 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                        {ui(locale, 'template.autoDesc')}
                       </div>
                     </div>
-                    {tpl.id === selectedTemplateId && (
+                    {selectedTemplateId === AUTO_SUMMARY_TEMPLATE_ID && (
                       <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     )}
                   </button>
-                ))}
-              </FloatingPopover>
-            </div>
+                  <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+                  {templates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => void handleSummarize(tpl.id)}
+                      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        tpl.id === selectedTemplateId
+                          ? 'bg-indigo-50 text-[#4338CA] dark:bg-indigo-500/18 dark:text-indigo-200'
+                          : 'text-[#374151] hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium">{tpl.name}</div>
+                        <div className="mt-0.5 line-clamp-1 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                          {tpl.description}
+                        </div>
+                      </div>
+                      {tpl.id === selectedTemplateId && (
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      )}
+                    </button>
+                  ))}
+                </FloatingPopover>
+              </div>
+            )}
 
-            {/* Reserved Feishu Share / Cloud Doc Dropdown */}
-            <div ref={feishuMenuRef} className="relative">
+            {/* 2. Consolidated Share & Export Dropdown */}
+            <div ref={shareMenuRef} className="relative">
               <button
                 type="button"
-                data-testid="btn-feishu-share"
+                data-testid="btn-share-export"
                 disabled={isRecordingThisMeeting || feishuSharing}
-                onClick={() => setShowFeishuMenu((v) => !v)}
-                title={ui(locale, 'feishu.menuTitle')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] disabled:opacity-45 dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+                onClick={() => setShowShareMenu((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E6F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#334155] transition-colors hover:bg-[#F7F8FA] hover:text-[#0F172A] disabled:opacity-45 dark:border-white/[0.1] dark:bg-[#171C2B] dark:text-slate-200 dark:hover:bg-[#1E2436]"
               >
                 {feishuSharing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
                 ) : (
-                  <Share2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                  <Share2 className="h-3.5 w-3.5 text-[#4F46E5] dark:text-indigo-400" />
                 )}
-                <span>{ui(locale, 'feishu.shareBtn')}</span>
+                <span>{locale === 'zh-CN' ? '分享与导出' : 'Share & Export'}</span>
                 <ChevronDown className="h-3 w-3 opacity-60" />
               </button>
 
               <FloatingPopover
-                open={showFeishuMenu}
-                anchorRef={feishuMenuRef}
-                onClose={closeFeishuMenu}
+                open={showShareMenu}
+                anchorRef={shareMenuRef}
+                onClose={closeShareMenu}
                 align="right"
-                minWidth={284}
-                className="w-[296px] rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+                minWidth={296}
+                maxHeight={460}
+                className="w-[312px] rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
               >
-                <div className="px-2.5 py-1 text-[11px] font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                {/* Section 1: Local Export & Copy */}
+                <div className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wide text-[#64748B] dark:text-[#94A3B8]">
+                  {locale === 'zh-CN' ? '导出与复制' : 'Export & Copy'}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowShareMenu(false)
+                    void handleExportMarkdown()
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] dark:hover:bg-white/[0.06]"
+                >
+                  <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#4F46E5] dark:text-indigo-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                      {t(locale, 'action.exportMarkdown')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                      {locale === 'zh-CN'
+                        ? '保存会议纪要与手写备注为本地 .md 文件'
+                        : 'Save summary & notes as a local .md file'}
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    !(streamingSummary ?? meeting.summaryMarkdown ?? '').trim() &&
+                    !meeting.notesMarkdown?.trim()
+                  }
+                  onClick={() => void handleCopySummaryMarkdown()}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] disabled:opacity-45 dark:hover:bg-white/[0.06]"
+                >
+                  <Copy className="mt-0.5 h-4 w-4 shrink-0 text-[#64748B] dark:text-slate-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                      {ui(locale, 'summary.copyMarkdown')}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                      {locale === 'zh-CN'
+                        ? '复制当前会议纪要 Markdown 到剪贴板'
+                        : 'Copy summary Markdown to clipboard'}
+                    </div>
+                  </div>
+                </button>
+
+                <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+
+                {/* Section 2: Feishu Sharing */}
+                <div className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wide text-[#64748B] dark:text-[#94A3B8]">
                   {ui(locale, 'feishu.menuTitle')}
                 </div>
 
@@ -807,7 +828,7 @@ export function MeetingDetailView({
                   onClick={() => void handleCopyFeishuMarkdown()}
                   className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F5F7FB] dark:hover:bg-white/[0.06]"
                 >
-                  <Copy className="mt-0.5 h-4 w-4 shrink-0 text-[#64748B] dark:text-slate-400" />
+                  <FileText className="mt-0.5 h-4 w-4 shrink-0 text-[#64748B] dark:text-slate-400" />
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                       {ui(locale, 'feishu.copyFeishuFormat')}
@@ -822,7 +843,7 @@ export function MeetingDetailView({
                 <button
                   type="button"
                   onClick={() => {
-                    setShowFeishuMenu(false)
+                    setShowShareMenu(false)
                     onOpenSettingsTab('integrations')
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#4F46E5] transition-colors hover:bg-indigo-50/70 dark:text-indigo-300 dark:hover:bg-indigo-500/12"
@@ -833,34 +854,13 @@ export function MeetingDetailView({
               </FloatingPopover>
             </div>
 
-            {/* Export Markdown */}
-            <button
-              type="button"
-              onClick={() => void handleExportMarkdown()}
-              title={t(locale, 'action.exportMarkdown')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">{t(locale, 'action.exportMarkdown')}</span>
-            </button>
-
-            {/* Open Local Folder */}
-            <button
-              type="button"
-              onClick={() => void handleOpenFolder()}
-              title={t(locale, 'action.openFolder')}
-              className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white p-1.5 text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-300 dark:hover:bg-[#242938]"
-            >
-              <FolderOpen className="h-4 w-4" />
-            </button>
-
-            {/* More Dropdown */}
+            {/* 3. Utility & Destructive Overflow Menu */}
             <div ref={moreMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => setShowMoreMenu((v) => !v)}
                 aria-label={ui(locale, 'detail.moreActions')}
-                className="inline-flex items-center justify-center rounded-lg border border-[#E5E7EB] bg-white p-1.5 text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-[#111827] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-300 dark:hover:bg-[#242938]"
+                className="inline-flex items-center justify-center rounded-lg border border-[#E2E6F0] bg-white p-1.5 text-[#475569] transition-colors hover:bg-[#F7F8FA] hover:text-[#0F172A] dark:border-white/[0.1] dark:bg-[#171C2B] dark:text-slate-300 dark:hover:bg-[#1E2436]"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </button>
@@ -870,9 +870,46 @@ export function MeetingDetailView({
                 anchorRef={moreMenuRef}
                 onClose={closeMoreMenu}
                 align="right"
-                minWidth={224}
-                className="w-56 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
+                minWidth={228}
+                className="w-60 rounded-xl border border-[#E2E6F0] bg-white p-1.5 shadow-xl shadow-slate-900/15 dark:border-white/[0.1] dark:bg-[#151926] dark:shadow-black/55"
               >
+                <button
+                  type="button"
+                  disabled={
+                    isRecordingThisMeeting || !hasAnyAudio || isActivePipeline || pipelineActionBusy
+                  }
+                  onClick={() => {
+                    setShowMoreMenu(false)
+                    void handleTranscribe()
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#334155] transition-colors hover:bg-[#F5F7FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 text-[#64748B] dark:text-slate-400 ${
+                      isTranscribing ? 'animate-spin text-indigo-500' : ''
+                    }`}
+                  />
+                  <span>
+                    {meeting.hasTranscript
+                      ? t(locale, 'action.retranscribe')
+                      : t(locale, 'action.transcribe')}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false)
+                    void handleOpenFolder()
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#334155] transition-colors hover:bg-[#F5F7FB] dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-[#64748B] dark:text-slate-400" />
+                  <span>{t(locale, 'action.openFolder')}</span>
+                </button>
+
+                <div className="my-1.5 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+
                 <button
                   type="button"
                   disabled={isRecordingThisMeeting || !hasAnyAudio}
@@ -880,26 +917,108 @@ export function MeetingDetailView({
                     setShowMoreMenu(false)
                     setConfirmDeleteAudio(true)
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#374151] transition-colors hover:bg-[#F5F7FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#334155] transition-colors hover:bg-[#F5F7FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
                 >
                   <VolumeX className="h-3.5 w-3.5 text-amber-500" />
                   <span>{t(locale, 'workspace.deleteAudioOnly')}</span>
                 </button>
-                <div className="my-1 h-px bg-[#ECEEF2] dark:bg-white/[0.07]" />
+
                 <button
                   type="button"
                   onClick={() => {
                     setShowMoreMenu(false)
                     setConfirmDeleteMeeting(true)
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>{t(locale, 'action.delete')}</span>
+                  <span>{locale === 'zh-CN' ? '删除该场会议' : 'Delete Meeting'}</span>
                 </button>
               </FloatingPopover>
             </div>
           </div>
+        </div>
+
+        {/* Row 2: Dedicated Scannable Time, Duration, Size, Source & Status Strip */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-[#64748B] dark:text-[#94A3B8]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-[#334155] tabular-nums dark:text-slate-200">
+            <Calendar className="h-3.5 w-3.5 text-[#64748B] dark:text-slate-400" />
+            <span>{formatFullDateTime(meeting.startedAt, locale)}</span>
+          </span>
+
+          <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+            <Clock className="h-3.5 w-3.5 text-[#94A3B8] dark:text-slate-500" />
+            <span>{formatDuration(meeting.durationSec)}</span>
+          </span>
+
+          {totalAudioBytes > 0 && (
+            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+              <HardDrive className="h-3.5 w-3.5 text-[#94A3B8] dark:text-slate-500" />
+              <span>{formatBytes(totalAudioBytes)}</span>
+            </span>
+          )}
+
+          <span className="hidden h-3.5 w-px bg-[#E2E6F0] sm:inline-block dark:bg-white/[0.1]" />
+
+          <AppBadge appId={meeting.appId} appName={meeting.appName} locale={locale} size="sm" />
+
+          <span
+            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium ${getStatusPillClass(meeting.status)}`}
+          >
+            {getMeetingStatusLabel(locale, meeting.status)}
+          </span>
+        </div>
+
+        {/* Row 3: Sorted Meeting Tags (内部/外部 first, then Pinyin) */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {sortedTags.map((tag) => {
+            const color = getTagColor(tag)
+            const scope = isScopeTag(tag)
+            return (
+              <span
+                key={tag}
+                data-testid="meeting-tag-chip"
+                className={`group/tag inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] transition-colors ${
+                  scope ? 'font-semibold' : 'font-medium'
+                } ${color.pill}`}
+              >
+                <span>{tag}</span>
+                <button
+                  type="button"
+                  disabled={tagsBusy}
+                  onClick={() => void handleUpdateTags(removeMeetingTag(sortedTags, tag))}
+                  aria-label={`Remove ${tag}`}
+                  className="-mr-0.5 ml-0.5 rounded p-0.25 opacity-55 transition-opacity hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/15"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            )
+          })}
+
+          <button
+            ref={headerTagBtnRef}
+            type="button"
+            data-testid="btn-add-tag"
+            disabled={isRecordingThisMeeting || tagsBusy}
+            onClick={() => setShowHeaderTagMenu((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md border border-dashed border-[#D2D8E4] bg-transparent px-2 py-0.5 text-[11.5px] font-medium text-[#64748B] transition-colors hover:border-indigo-400 hover:bg-indigo-50/60 hover:text-[#4338CA] disabled:opacity-45 dark:border-white/[0.14] dark:text-[#94A3B8] dark:hover:border-indigo-400/60 dark:hover:bg-indigo-500/12 dark:hover:text-indigo-300"
+          >
+            <Plus className="h-3 w-3" />
+            <span>{ui(locale, 'tags.addTag')}</span>
+          </button>
+
+          <TagManagerPopover
+            open={showHeaderTagMenu}
+            anchorRef={headerTagBtnRef}
+            onClose={closeHeaderTagMenu}
+            align="left"
+            locale={locale}
+            selectedTags={sortedTags}
+            allTags={allTags}
+            busy={tagsBusy}
+            onChangeTags={(next) => void handleUpdateTags(next)}
+          />
         </div>
       </header>
 
@@ -972,21 +1091,28 @@ export function MeetingDetailView({
                 </div>
 
                 {/* Progress Bar & Live Percentage */}
-                <div className="flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0">
-                    <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                      {headline}
-                    </span>
-                    {pipelineProgress?.message && (
-                      <span className="ml-2 truncate text-[#64748B] dark:text-[#94A3B8]">
-                        {pipelineProgress.message}
+                {(() => {
+                  const detailMessage = pipelineProgress?.message?.trim() || ''
+                  const messageStartsWithHeadline =
+                    detailMessage.length > 0 && detailMessage.startsWith(headline)
+                  return (
+                    <div className="flex items-center justify-between gap-3 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                          {messageStartsWithHeadline ? detailMessage : headline}
+                        </span>
+                        {detailMessage && !messageStartsWithHeadline && (
+                          <span className="truncate text-[#64748B] dark:text-[#94A3B8]">
+                            {detailMessage}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-[13px] font-bold text-[#4F46E5] tabular-nums dark:text-indigo-400">
+                        {activePct}%
                       </span>
-                    )}
-                  </div>
-                  <span className="shrink-0 font-mono text-[13px] font-bold text-[#4F46E5] tabular-nums dark:text-indigo-400">
-                    {activePct}%
-                  </span>
-                </div>
+                    </div>
+                  )
+                })()}
 
                 <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/75">
                   <div

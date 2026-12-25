@@ -24,6 +24,7 @@ import {
 } from 'lucide-react'
 import { t } from '../../../shared/i18n'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
+import { isScopeTag, normalizeAndSortTags } from '../../../shared/tags'
 import type {
   LocaleCode,
   MeetingDetail,
@@ -130,19 +131,10 @@ export function SummaryView({
   const bottomTagBtnRef = useRef<HTMLButtonElement | null>(null)
   const closeTagPopover = useCallback(() => setTagPopoverOpen(false), [])
   const closeBottomTagPopover = useCallback(() => setBottomTagPopoverOpen(false), [])
-  const currentTags = meeting.tags ?? []
+  const sortedTags = useMemo(() => normalizeAndSortTags(meeting.tags), [meeting.tags])
 
   const displayMarkdown = streamingText !== null ? streamingText : meeting.summaryMarkdown || ''
   const hasContent = displayMarkdown.trim().length > 0
-  const activePct = Math.round(
-    Math.max(
-      4,
-      Math.min(
-        99,
-        pipelineProgress?.progress ?? (isSummarizing ? 12 : isTranscribing ? 8 : 0)
-      )
-    )
-  )
 
   const handleCopy = async () => {
     if (!displayMarkdown) return
@@ -228,16 +220,18 @@ export function SummaryView({
                 ref={summaryTagBtnRef}
                 type="button"
                 onClick={() => setTagPopoverOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1.5 text-xs font-medium text-[#374151] transition-colors hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]"
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                  sortedTags.length > 0
+                    ? `${getTagColor(sortedTags[0]).pill} ${isScopeTag(sortedTags[0]) ? 'font-semibold' : 'font-medium'} hover:brightness-95 dark:hover:brightness-110`
+                    : 'border-[#E5E7EB] bg-white font-medium text-[#374151] hover:bg-[#F8F9FB] dark:border-[#252A36] dark:bg-[#1C202B] dark:text-slate-200 dark:hover:bg-[#242938]'
+                }`}
               >
-                {currentTags.length > 0 ? (
+                {sortedTags.length > 0 ? (
                   <>
-                    <span
-                      className={`h-2 w-2 rounded-full ${getTagColor(currentTags[0]).dot}`}
-                    />
+                    <Tag className="h-3 w-3 shrink-0 opacity-75" />
                     <span>
-                      {currentTags[0]}
-                      {currentTags.length > 1 ? ` +${currentTags.length - 1}` : ''}
+                      {sortedTags[0]}
+                      {sortedTags.length > 1 ? ` +${sortedTags.length - 1}` : ''}
                     </span>
                   </>
                 ) : (
@@ -253,10 +247,10 @@ export function SummaryView({
                 onClose={closeTagPopover}
                 align="right"
                 locale={locale}
-                selectedTags={currentTags}
+                selectedTags={sortedTags}
                 allTags={allTags}
                 busy={tagsBusy}
-                onChangeTags={onUpdateTags}
+                onChangeTags={(next) => onUpdateTags(normalizeAndSortTags(next))}
               />
             </>
           )}
@@ -296,30 +290,7 @@ export function SummaryView({
         </div>
       </div>
 
-      {/* Streaming live progress bar when polishing content */}
-      {isSummarizing && hasContent && (
-        <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/75 px-3.5 py-2.5 dark:border-indigo-500/30 dark:bg-indigo-500/12">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#4338CA] dark:text-indigo-300">
-            <div className="flex min-w-0 items-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              <span className="truncate">
-                {pipelineProgress?.message || ui(locale, 'summary.streaming')}
-              </span>
-            </div>
-            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">
-              {activePct}%
-            </span>
-          </div>
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/70 dark:bg-indigo-950/70">
-            <div
-              style={{ width: `${activePct}%` }}
-              className="mr-progress-bar h-full rounded-full transition-all duration-300"
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Markdown Card, Active Progress State, or Empty State */}
+      {/* Markdown Card, Calm Pending Placeholder, or Empty State (single progress bar lives in MeetingDetailView) */}
       {hasContent ? (
         <article className="mr-card relative overflow-hidden rounded-2xl p-6 sm:p-7">
           <div className="mr-markdown">
@@ -330,7 +301,7 @@ export function SummaryView({
               <span className="animate-mr-caret ml-1 inline-block h-4 w-2 rounded-xs bg-[#4F46E5] align-middle dark:bg-[#6366F1]" />
             )}
           </div>
-          {!isSummarizing && currentTags.length === 0 && (
+          {!isSummarizing && sortedTags.length === 0 && (
             <div className="mt-6 flex items-center justify-between gap-2 border-t border-[#ECEEF2] pt-3.5 text-xs text-[#64748B] dark:border-white/[0.07] dark:text-[#94A3B8]">
               <span className="inline-flex items-center gap-1.5">
                 <Tag className="h-3.5 w-3.5 opacity-70" />
@@ -350,41 +321,34 @@ export function SummaryView({
                 onClose={closeBottomTagPopover}
                 align="right"
                 locale={locale}
-                selectedTags={currentTags}
+                selectedTags={sortedTags}
                 allTags={allTags}
                 busy={tagsBusy}
-                onChangeTags={onUpdateTags}
+                onChangeTags={(next) => onUpdateTags(normalizeAndSortTags(next))}
               />
             </div>
           )}
         </article>
       ) : isTranscribing || isSummarizing ? (
-        <div className="mr-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">
-          <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
-            <Loader2 className="h-5 w-5 animate-spin" />
+        <div className="mr-card flex flex-col items-center justify-center rounded-2xl px-6 py-12 text-center">
+          <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50/90 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
+            <Loader2 className="h-4.5 w-4.5 animate-spin" />
           </div>
-          <div className="flex items-center gap-2 text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
-            <span>
-              {isSummarizing
-                ? ui(locale, 'pipeline.stepSummarize')
-                : ui(locale, 'pipeline.stepTranscribe')}
-            </span>
-            <span className="font-mono text-[#4F46E5] tabular-nums dark:text-indigo-400">
-              {activePct}%
-            </span>
-          </div>
-          <p className="mt-1.5 max-w-md text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+          <p className="text-[13.5px] font-medium text-[#1E293B] dark:text-[#F1F5F9]">
+            {isSummarizing
+              ? locale === 'zh-CN'
+                ? '正在生成结构化 AI 纪要…'
+                : 'Generating AI summary…'
+              : locale === 'zh-CN'
+                ? '等待语音转写完成后生成纪要…'
+                : 'Waiting for transcription to finish…'}
+          </p>
+          <p className="mt-1.5 max-w-md text-xs text-[#64748B] dark:text-[#94A3B8]">
             {pipelineProgress?.message ||
               (isSummarizing
                 ? ui(locale, 'summary.streaming')
                 : ui(locale, 'summary.transcribingWait'))}
           </p>
-          <div className="mt-5 h-2 w-full max-w-sm overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950/70">
-            <div
-              style={{ width: `${activePct}%` }}
-              className="mr-progress-bar h-full rounded-full transition-all duration-300"
-            />
-          </div>
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#D1D5DB] bg-white/70 px-6 py-14 text-center dark:border-[#2A3040] dark:bg-[#161922]/60">

@@ -11,6 +11,8 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { IPC_CHANNELS } from '@shared/ipc'
+import { normalizeAndSortTags } from '@shared/tags'
+import { buildStorageFileTitle, stripTitlePrefixes } from '@shared/title'
 import type {
   AiModelListOptions,
   AiTestOptions,
@@ -51,7 +53,6 @@ import type {
 import {
   type ConfigStore,
   type CorpusService,
-  formatTaggedFileNameBase,
   getMeetingsRoot,
   type MeetingRepo,
   type SecretStore,
@@ -426,7 +427,11 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   ipcMain.handle(
     IPC_CHANNELS.MEETINGS_UPDATE,
     (_event, meetingId: string, patch: MeetingUpdatePatch): MeetingDetail => {
-      const updated = meetingRepo.update(meetingId, patch)
+      const normalizedPatch: MeetingUpdatePatch =
+        patch.tags !== undefined
+          ? { ...patch, tags: normalizeAndSortTags(patch.tags) }
+          : patch
+      const updated = meetingRepo.update(meetingId, normalizedPatch)
       broadcastMeetingUpdated(updated)
       return updated
     }
@@ -482,7 +487,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
 
       const record = meetingRepo.importAudio({
         filePath,
-        title: options?.title,
+        title: options?.title ? stripTitlePrefixes(options.title) || undefined : undefined,
         appName: options?.appName
       })
       broadcastMeetingUpdated(record)
@@ -509,7 +514,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       }
 
       const cfg = configStore.get()
-      const safeFileName = `${formatTaggedFileNameBase(detail.startedAt, detail.title, detail.tags)}.md`
+      const safeFileName = `${buildStorageFileTitle(detail.startedAt, detail.title, detail.tags)}.md`
       const win = getMainWindow()
       const saveOpts: Electron.SaveDialogOptions = {
         title: cfg.locale === 'en-US' ? 'Export Meeting Markdown' : '导出会议 Markdown 纪要',

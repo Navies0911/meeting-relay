@@ -2,6 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Key, Loader2, Mic, Sparkles, Upload } from 'lucide-react'
 import { t } from '../../../shared/i18n'
 import { getAiPreset, getAsrPreset } from '../../../shared/presets'
+import {
+  compareTagsPinyin,
+  EXTERNAL_TAG,
+  INTERNAL_TAG,
+  isExternalTag,
+  isInternalTag,
+  normalizeAndSortTags
+} from '../../../shared/tags'
+import { getDisplayMeetingTitle } from '../../../shared/title'
 import type {
   AppConfig,
   LocaleCode,
@@ -75,26 +84,27 @@ export function MeetingsPage({
     secretStatus && (aiPreset?.requiresApiKey ?? true) && !secretStatus.hasAiApiKey
   )
 
-  // Collect all tags used across meetings (sorted by usage count, then locale alphabetical)
+  // Collect all tags used across meetings: `内部` / `外部` first, then Chinese Pinyin order
   const allTags = useMemo(() => {
     const counts = new Map<string, { name: string; count: number }>()
     for (const m of meetings) {
-      for (const raw of m.tags ?? []) {
-        const clean = raw.trim()
-        if (!clean) continue
-        const key = clean.toLowerCase()
+      for (const tag of normalizeAndSortTags(m.tags)) {
+        const canonical = isInternalTag(tag)
+          ? INTERNAL_TAG
+          : isExternalTag(tag)
+            ? EXTERNAL_TAG
+            : tag
+        const key = canonical.toLowerCase()
         const existing = counts.get(key)
         if (existing) {
           existing.count++
         } else {
-          counts.set(key, { name: clean, count: 1 })
+          counts.set(key, { name: canonical, count: 1 })
         }
       }
     }
-    return Array.from(counts.values()).sort(
-      (a, b) => b.count - a.count || a.name.localeCompare(b.name, locale)
-    )
-  }, [meetings, locale])
+    return Array.from(counts.values()).sort((a, b) => compareTagsPinyin(a.name, b.name))
+  }, [meetings])
 
   const feishuEnabled = Boolean(config.integrations?.feishu?.enabled)
   const feishuWebhookConfigured = Boolean(config.integrations?.feishu?.webhookUrl?.trim())
@@ -155,8 +165,9 @@ export function MeetingsPage({
           return [record, ...rest]
         })
         onSelectMeetingId(record.id)
+        const displayTitle = getDisplayMeetingTitle(record.title, record.appName, locale)
         toast.success(
-          locale === 'zh-CN' ? `已导入音频：${record.title}` : `Imported audio: ${record.title}`
+          locale === 'zh-CN' ? `已导入音频：${displayTitle}` : `Imported audio: ${displayTitle}`
         )
       }
     } catch (err) {

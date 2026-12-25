@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BUILT_IN_SUMMARY_TEMPLATES,
-  createDefaultConfig
+  createDefaultConfig,
+  getAiPreset,
+  getAsrPreset
 } from '../../shared/presets'
 import type {
   AppConfig,
@@ -14,14 +16,22 @@ import type {
   PromptResponseAction,
   RecordingState,
   SecretStatus,
+  StorageStats,
   SummaryTemplate,
   ThemeMode
 } from '../../shared/types'
 import { MeetingPromptBanner } from './components/MeetingPromptBanner'
 import { RecordingBanner } from './components/RecordingBanner'
-import { Sidebar, type NavView } from './components/Sidebar'
+import {
+  Sidebar,
+  type NavView,
+  type SidebarActivePipeline,
+  type SidebarCorpusStats,
+  type SidebarEngineSummary,
+  type SidebarWorkspaceStats
+} from './components/Sidebar'
 import { useToast } from './components/Toast'
-import { getErrorMessage } from './lib/format'
+import { getDateGroupKey, getErrorMessage } from './lib/format'
 import { CorpusPage } from './pages/CorpusPage'
 import { MeetingsPage } from './pages/MeetingsPage'
 import { SettingsPage, type SettingsTabId } from './pages/SettingsPage'
@@ -84,6 +94,10 @@ export default function App() {
   // Action busy flags
   const [recordingBusy, setRecordingBusy] = useState(false)
   const [promptBusy, setPromptBusy] = useState(false)
+
+  // Lightweight read-only sidebar glance metadata (corpus count & local storage usage)
+  const [corpusStats, setCorpusStats] = useState<SidebarCorpusStats | null>(null)
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null)
 
   // Smooth live recording timer (interpolated between IPC telemetry ticks)
   const [liveDurationMs, setLiveDurationMs] = useState(0)
@@ -321,6 +335,36 @@ export default function App() {
       .catch(() => undefined)
   }, [activeView])
 
+  // Non-blocking refresh of lightweight sidebar metadata (corpus count & local storage size)
+  useEffect(() => {
+    const api = window.meetingRelay
+    if (!api) return
+    let cancelled = false
+
+    api.corpus
+      ?.list?.()
+      .then((entries) => {
+        if (cancelled || !Array.isArray(entries)) return
+        setCorpusStats({
+          total: entries.length,
+          enabled: entries.filter((entry) => entry.enabled).length
+        })
+      })
+      .catch(() => undefined)
+
+    api.app
+      ?.getStorageStats?.()
+      .then((stats) => {
+        if (cancelled || !stats) return
+        setStorageStats(stats)
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
+    }
+  }, [activeView, meetings.length])
+
   const handleUpdateConfig = useCallback(async (patch: DeepPartial<AppConfig>) => {
     // Optimistically apply top-level UI fields (theme / locale / recordingMode) for snappy feedback
     setConfig((prev) => ({
@@ -351,6 +395,16 @@ export default function App() {
       toast.error(getErrorMessage(err))
     })
   }, [config.theme, handleUpdateConfig, toast])
+
+  const handleSelectTheme = useCallback(
+    (next: ThemeMode) => {
+      if (next === config.theme) return
+      void handleUpdateConfig({ theme: next }).catch((err) => {
+        toast.error(getErrorMessage(err))
+      })
+    },
+    [config.theme, handleUpdateConfig, toast]
+  )
 
   const handleToggleRecording = useCallback(async () => {
     if (recordingBusy || !window.meetingRelay?.recording) return
@@ -417,6 +471,100 @@ export default function App() {
     setActiveView('settings')
   }, [])
 
+  const handleSidebarOpenSettingsTab = useCallback((tab: SettingsTabId) => {
+    setSettingsTab(tab)
+    setActiveView('settings')
+  }, [])
+
+  const handleSelectMeetingFromSidebar = useCallback((meetingId: string) => {
+    setSelectedMeetingId(meetingId)
+    setActiveView('meetings')
+  }, [])
+
+  const sidebarWorkspaceStats = useMemo<SidebarWorkspaceStats>(() => {
+    const now = new Date()
+    let todayMeetingsCount = 0
+    let todayDurationSec = 0
+    let recent7DaysCount = 0
+    let totalDurationSec = 0
+
+    for (const meeting of meetings) {
+      const dur = Number.isFinite(meeting.durationSec) && meeting.durationSec > 0 ? meeting.durationSec : 0
+      totalDurationSec += dur
+      const bucket = getDateGroupKey(meeting.startedAt || meeting.createdAt, now)
+      if (bucket === 'today') {
+        todayMeetingsCount++
+        todayDurationSec += dur
+        recent7DaysCount++
+      } else if (bucket === 'yesterday' || bucket === 'last7days') {
+        recent7DaysCount++
+      }
+    }
+
+    return {
+      totalMeetings: meetings.length,
+      todayMeetingsCount,
+      todayDurationSec,
+      recent7DaysCount,
+      totalDurationSec
+    }
+  }, [meetings])
+
+  const sidebarActivePipelines = useMemo<SidebarActivePipeline[]>(() => {
+    const byId = new Map<string, SidebarActivePipeline>()
+    const titleLookup = new Map<string, string>()
+    for (const m of meetings) {
+      titleLookup.set(m.id, m.title)
+    }
+
+    for (const [meetingId, event] of Object.entries(pipelineByMeeting)) {
+      if (event.stage === 'done' || event.stage === 'error') continue
+      byId.set(meetingId, {
+        meetingId,
+        title: titleLookup.get(meetingId) || meetingId,
+        stage: event.stage,
+        progress: event.progress
+      })
+    }
+
+    for (const m of meetings) {
+      if ((m.status === 'transcribing' || m.status === 'summarizing') && !byId.has(m.id)) {
+        byId.set(m.id, {
+          meetingId: m.id,
+          title: m.title,
+          stage: m.status === 'summarizing' ? 'summarizing' : 'transcribing',
+          progress: 0
+        })
+      }
+    }
+
+    return Array.from(byId.values())
+  }, [meetings, pipelineByMeeting])
+
+  const sidebarAsrSummary = useMemo<SidebarEngineSummary>(() => {
+    const preset = getAsrPreset(config.asr.provider)
+    const requiresKey = preset?.requiresApiKey ?? true
+    const ready = !secretStatus || !requiresKey || secretStatus.hasAsrApiKey
+    return {
+      label:
+        (config.locale === 'zh-CN' ? preset?.nameZh : preset?.nameEn) || config.asr.provider,
+      model: config.asr.model || preset?.defaultModel || config.asr.provider,
+      ready
+    }
+  }, [config.asr.provider, config.asr.model, config.locale, secretStatus])
+
+  const sidebarAiSummary = useMemo<SidebarEngineSummary>(() => {
+    const preset = getAiPreset(config.ai.presetId)
+    const requiresKey = preset?.requiresApiKey ?? true
+    const ready = !secretStatus || !requiresKey || secretStatus.hasAiApiKey
+    return {
+      label:
+        (config.locale === 'zh-CN' ? preset?.nameZh : preset?.nameEn) || config.ai.presetId,
+      model: config.ai.model || preset?.defaultModel || config.ai.presetId,
+      ready
+    }
+  }, [config.ai.presetId, config.ai.model, config.locale, secretStatus])
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#F7F8FA] text-[#0F172A] dark:bg-[#0B0E14] dark:text-[#F1F5F9]">
       {/* Left Compact Navigation Rail */}
@@ -426,14 +574,24 @@ export default function App() {
         locale={config.locale}
         theme={config.theme}
         onCycleTheme={handleCycleTheme}
+        onSelectTheme={handleSelectTheme}
         recordingMode={config.recordingMode}
+        detectionConfig={config.detection}
         detectorStatus={detectorStatus}
         recordingState={recordingState}
         recordingBusy={recordingBusy}
         onToggleRecording={() => void handleToggleRecording()}
         onOpenDataFolder={() => void handleOpenDataFolder()}
+        onOpenSettingsTab={handleSidebarOpenSettingsTab}
+        onSelectMeeting={handleSelectMeetingFromSidebar}
         appInfo={appInfo}
         liveDurationMs={liveDurationMs}
+        workspaceStats={sidebarWorkspaceStats}
+        corpusStats={corpusStats}
+        storageStats={storageStats}
+        activePipelines={sidebarActivePipelines}
+        asrSummary={sidebarAsrSummary}
+        aiSummary={sidebarAiSummary}
       />
 
       {/* Main Content Area with Slide-in Top Banners */}

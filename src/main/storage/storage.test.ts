@@ -94,14 +94,20 @@ describe('Storage paths & ConfigStore', () => {
     const dirPath = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '飞书会议', 'a1b2c3d4-9999')
     expect(dirPath.replace(/\\/g, '/')).toMatch(/\/meetings\/2026-12-20\/2026-12-20 09-05 飞书会议$/)
 
-    // Tag filename prefix helpers
+    // Tag filename prefix helpers (scope first, then Chinese Pinyin order, 内部↔外部 mutually exclusive)
     expect(sanitizeTagForFileName('星云/科技:【测试】')).toBe('星云 科技 测试')
     expect(formatTagFilePrefix(['内部', '星云科技', '内部'])).toBe('【内部】【星云科技】')
+    expect(formatTagFilePrefix(['星动纪元', '测试', '外部', '内部', '售后'])).toBe(
+      '【内部】【测试】【售后】'
+    )
     expect(stripLeadingTagPrefixes('【内部】【客户】2026-12-20 09:05 周会')).toBe('2026-12-20 09:05 周会')
     expect(
-      formatTaggedFileNameBase('2026-12-20T09:05:00', '2026-12-20 09:05 周会', ['内部'])
+      formatTaggedFileNameBase('2026-12-20T09:05:00', '【外部】 2026-12-20 09:05 周会', ['内部'])
     ).toBe('【内部】2026-12-20 09-05 周会')
-    const taggedDir = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '周会', 'id1', ['内部', '星云科技'])
+    const taggedDir = buildMeetingDirPath('/data', '2026-12-20T09:05:00', '周会', 'id1', [
+      '星云科技',
+      '内部'
+    ])
     expect(taggedDir.replace(/\\/g, '/')).toMatch(
       /\/meetings\/2026-12-20\/【内部】【星云科技】2026-12-20 09-05 周会$/
     )
@@ -358,12 +364,16 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(obHits[0].snippet.indexOf('OceanBase')).toBeLessThanOrEqual(24)
     repo.delete(mMd.id)
 
-    // Non-WAV import & fallback peaks
-    const srcMp3 = join(root, 'voice-memo.mp3')
+    // Non-WAV import & fallback peaks: DB stores clean title, disk files keep timestamped base
+    const srcMp3 = join(root, '【内部】2026-12-23 10-53 客户语音备忘.mp3')
     writeFileSync(srcMp3, Buffer.alloc(32000, 0xaa))
-    const importedMp3 = repo.importAudio({ filePath: srcMp3, title: '客户语音备忘' })
+    const importedMp3 = repo.importAudio({ filePath: srcMp3 })
+    expect(importedMp3.title).toBe('客户语音备忘')
+    expect(importedMp3.dirPath.replace(/\\/g, '/')).toMatch(/\d{4}-\d{2}-\d{2} \d{2}-\d{2} 客户语音备忘$/)
     expect(importedMp3.hasSystemAudio).toBe(true)
     expect(importedMp3.durationSec).toBeGreaterThan(0)
+    const mp3AudioPath = repo.getAudioFilePath(importedMp3.id, 'system')
+    expect(mp3AudioPath!.replace(/\\/g, '/')).toMatch(/\d{4}-\d{2}-\d{2} \d{2}-\d{2} 客户语音备忘\.mp3$/)
     const mp3Peaks = repo.getAudioPeaks(importedMp3.id, 'system', 24)
     expect(mp3Peaks).toHaveLength(24)
     expect(mp3Peaks.every((p) => p >= 0 && p <= 1)).toBe(true)
@@ -394,9 +404,9 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(md).not.toContain('[00:12] **对方**')
     expect(md).not.toContain('Kubernetes 集群高可用')
 
-    // Renaming meeting title synchronizes folder and persisted audio source filenames under date dir
+    // Renaming meeting title stores clean topic in DB and synchronizes timestamped folder/audio on disk
     const renamedDetail = repo.renameMeetingWithFiles(m1.id, '2026-12-21 14:30 华东客户私有化报价评审')
-    expect(renamedDetail.title).toBe('2026-12-21 14:30 华东客户私有化报价评审')
+    expect(renamedDetail.title).toBe('华东客户私有化报价评审')
     expect(renamedDetail.dirPath.replace(/\\/g, '/')).toMatch(
       /\/meetings\/\d{4}-\d{2}-\d{2}\/\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审$/
     )
@@ -405,16 +415,17 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(renamedMicPath!.replace(/\\/g, '/')).toMatch(/华东客户私有化报价评审_mic\.wav$/)
     expect(existsSync(renamedMicPath!)).toBe(true)
 
-    // Attaching tags prefixes folder and audio filenames with 【标签】 AND makes tags searchable
-    const taggedDetail = repo.update(m1.id, { tags: ['内部', '星云科技'] })
-    expect(taggedDetail.tags).toEqual(['内部', '星云科技'])
+    // Attaching unsorted/conflicting tags normalizes them (内部↔外部 exclusive, scope first, then pinyin)
+    // and prefixes folder & audio filenames with sorted 【标签】 AND makes tags searchable
+    const taggedDetail = repo.update(m1.id, { tags: ['星云科技', '外部', '测试', '内部'] })
+    expect(taggedDetail.tags).toEqual(['内部', '测试', '星云科技'])
     expect(taggedDetail.dirPath.replace(/\\/g, '/')).toMatch(
-      /\/meetings\/\d{4}-\d{2}-\d{2}\/【内部】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审$/
+      /\/meetings\/\d{4}-\d{2}-\d{2}\/【内部】【测试】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审$/
     )
     const taggedMicPath = repo.getAudioFilePath(m1.id, 'mic')
     expect(taggedMicPath).toBeTruthy()
     expect(taggedMicPath!.replace(/\\/g, '/')).toMatch(
-      /【内部】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审_mic\.wav$/
+      /【内部】【测试】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 华东客户私有化报价评审_mic\.wav$/
     )
     expect(existsSync(taggedMicPath!)).toBe(true)
 
@@ -424,9 +435,59 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     const tagHitLong = repo.search('星云科技')
     expect(tagHitLong.some((h) => h.meetingId === m1.id && h.matchSource === 'tags')).toBe(true)
 
-    // Re-renaming title preserves existing 【标签】 prefix on disk
-    const renamedWithTags = repo.renameMeetingWithFiles(m1.id, '2026-12-21 14:30 最终报价定稿')
-    expect(renamedWithTags.dirPath.replace(/\\/g, '/')).toMatch(/【内部】【星云科技】.*最终报价定稿$/)
+    // Re-renaming title preserves existing sorted 【标签】 prefix on disk while keeping DB title clean
+    const renamedWithTags = repo.renameMeetingWithFiles(m1.id, '【外部】 2026-12-21 14:30 最终报价定稿')
+    expect(renamedWithTags.title).toBe('最终报价定稿')
+    expect(renamedWithTags.dirPath.replace(/\\/g, '/')).toMatch(
+      /【内部】【测试】【星云科技】\d{4}-\d{2}-\d{2} \d{2}-\d{2} 最终报价定稿$/
+    )
+
+    // Legacy DB row with prefixed title & unsorted tags reads cleanly and renames without duplication
+    const legacyRowId = 'legacy-prefixed-row'
+    const legacyMeeting = repo.createMeeting({
+      id: legacyRowId,
+      title: '初始标题',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'completed',
+      startedAt: '2026-12-23T10:53:00'
+    })
+    db.connection
+      .prepare('UPDATE meetings SET title = ?, tags_json = ? WHERE id = ?')
+      .run('【内部】 2026-12-23 10:53 艾欧智能周会', JSON.stringify(['星动纪元', '内部', '测试']), legacyRowId)
+
+    const loadedLegacy = repo.get(legacyRowId)
+    expect(loadedLegacy?.title).toBe('艾欧智能周会')
+    expect(loadedLegacy?.tags).toEqual(['内部', '测试', '星动纪元'])
+    const updatedLegacy = repo.update(legacyRowId, { tags: ['珞石', '外部'] })
+    expect(updatedLegacy.title).toBe('艾欧智能周会')
+    expect(updatedLegacy.tags).toEqual(['外部', '珞石'])
+    expect(updatedLegacy.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/2026-12-23\/【外部】【珞石】2026-12-23 10-53 艾欧智能周会$/
+    )
+    expect(legacyMeeting.id).toBe(legacyRowId)
+    repo.delete(legacyRowId)
+
+    // Recording -> recorded transition synchronizes audio filenames with timestamped storage base
+    const recMeeting = repo.createMeeting({
+      title: '飞书会议',
+      appId: 'feishu',
+      appName: '飞书 / Lark',
+      status: 'recording',
+      startedAt: '2026-12-25T14:30:00'
+    })
+    writeFileSync(join(recMeeting.dirPath, '飞书会议_mic.wav'), encodeWavPcm16(wavSamples, 16000, 1))
+    repo.update(recMeeting.id, { tags: ['珞石', '内部'] })
+    const finalizedRec = repo.updateState(recMeeting.id, { status: 'recorded', hasMicAudio: true })
+    expect(finalizedRec.title).toBe('飞书会议')
+    expect(finalizedRec.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/2026-12-25\/【内部】【珞石】2026-12-25 14-30 飞书会议$/
+    )
+    const syncedRecMic = repo.getAudioFilePath(recMeeting.id, 'mic')
+    expect(syncedRecMic!.replace(/\\/g, '/')).toMatch(
+      /【内部】【珞石】2026-12-25 14-30 飞书会议_mic\.wav$/
+    )
+    repo.delete(recMeeting.id)
 
     // Clearing tags cleanly removes 【标签】 prefix on disk
     const untaggedDetail = repo.update(m1.id, { tags: [] })

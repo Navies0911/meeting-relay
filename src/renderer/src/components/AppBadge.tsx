@@ -14,9 +14,42 @@ interface AppBadgeProps {
   appName?: string
   locale: LocaleCode
   size?: 'xs' | 'sm'
+  variant?: 'pill' | 'plain'
 }
 
-export function AppBadge({ appId, appName, locale, size = 'xs' }: AppBadgeProps) {
+function getAppIconColorClass(kind: ReturnType<typeof getAppVisual>['iconKind']): string {
+  switch (kind) {
+    case 'feishu':
+      return 'text-sky-600 dark:text-sky-400'
+    case 'wecom':
+      return 'text-teal-600 dark:text-teal-400'
+    case 'wechat':
+      return 'text-emerald-600 dark:text-emerald-400'
+    case 'tencent':
+      return 'text-blue-600 dark:text-blue-400'
+    case 'dingtalk':
+      return 'text-cyan-600 dark:text-cyan-400'
+    case 'zoom':
+      return 'text-indigo-600 dark:text-indigo-400'
+    case 'teams':
+      return 'text-violet-600 dark:text-violet-400'
+    case 'browser':
+      return 'text-amber-600 dark:text-amber-400'
+    case 'import':
+      return 'text-purple-600 dark:text-purple-400'
+    case 'manual':
+    default:
+      return 'text-slate-500 dark:text-slate-400'
+  }
+}
+
+export function AppBadge({
+  appId,
+  appName,
+  locale,
+  size = 'xs',
+  variant = 'pill'
+}: AppBadgeProps) {
   const meta = getAppVisual(appId, appName)
   const label =
     meta.iconKind === 'manual' && appName
@@ -26,6 +59,7 @@ export function AppBadge({ appId, appName, locale, size = 'xs' }: AppBadgeProps)
         : meta.shortLabelEn
 
   const iconCls = size === 'xs' ? 'h-3 w-3' : 'h-3.5 w-3.5'
+  const iconColor = getAppIconColorClass(meta.iconKind)
 
   const renderIcon = () => {
     switch (meta.iconKind) {
@@ -49,13 +83,26 @@ export function AppBadge({ appId, appName, locale, size = 'xs' }: AppBadgeProps)
     }
   }
 
+  if (variant === 'plain') {
+    return (
+      <span
+        className={`inline-flex max-w-full items-center gap-1 font-medium whitespace-nowrap text-[#475569] dark:text-slate-300 ${
+          size === 'xs' ? 'text-[11px] leading-tight' : 'text-xs'
+        }`}
+      >
+        <span className={`shrink-0 ${iconColor}`}>{renderIcon()}</span>
+        <span className="truncate">{label}</span>
+      </span>
+    )
+  }
+
   return (
     <span
-      className={`inline-flex max-w-full items-center gap-1 rounded-md border font-medium whitespace-nowrap ${
-        size === 'xs' ? 'px-1.5 py-0.5 text-[11px] leading-tight' : 'px-2 py-0.5 text-xs'
-      } ${meta.badgeClass}`}
+      className={`inline-flex max-w-full items-center gap-1.5 rounded-md border border-[#E5E8EF] bg-[#F8F9FB] font-medium whitespace-nowrap text-[#334155] dark:border-white/[0.09] dark:bg-white/[0.05] dark:text-slate-200 ${
+        size === 'xs' ? 'px-1.5 py-0.5 text-[11px] leading-tight' : 'px-2 py-0.5 text-[11.5px]'
+      }`}
     >
-      <span className="shrink-0">{renderIcon()}</span>
+      <span className={`shrink-0 ${iconColor}`}>{renderIcon()}</span>
       <span className="truncate">{label}</span>
     </span>
   )

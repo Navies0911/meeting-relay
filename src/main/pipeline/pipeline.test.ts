@@ -523,8 +523,11 @@ describe('AsrClient & AiClient', () => {
     expect(summaryText).toBe('## 摘要\nGemini 总结完成 [00:10]')
     expect(summaryText).not.toContain('internal thinking')
 
-    // 3. Topic sanitizer strips markdown, quotes, dates, and rejects generic replies
+    // 3. Topic sanitizer strips markdown, quotes, 【tag】 prefixes, dates, and rejects generic replies
     expect(sanitizeGeneratedTopic('「2026-12-21 14:30 华东客户 OceanBase 报价对齐。」')).toBe(
+      '华东客户 OceanBase 报价对齐'
+    )
+    expect(sanitizeGeneratedTopic('【内部】 2026-12-21 14:30 华东客户 OceanBase 报价对齐')).toBe(
       '华东客户 OceanBase 报价对齐'
     )
     expect(sanitizeGeneratedTopic('OK')).toBe('')
@@ -695,10 +698,17 @@ describe('PipelineManager end-to-end orchestration', () => {
     expect(capturedSystemPrompt).toContain('客户核心私有化数据底座')
     expect(completed.summaryMarkdown).toContain('双方确认星云平台报价与 SLA [00:00]')
     expect(streamDeltas.length).toBeGreaterThan(0)
-    // Verify auto-rename updated meeting title with YYYY-MM-DD HH:mm prefix and renamed audio files
-    expect(completed.title).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 确认星云平台报价$/)
-    expect(completed.audioFiles.mic?.filePath.replace(/\\/g, '/')).toMatch(/确认星云平台报价_mic\.wav$/)
-    expect(completed.audioFiles.system?.filePath.replace(/\\/g, '/')).toMatch(/确认星云平台报价_system\.wav$/)
+    // Verify auto-rename stores clean topic in DB title and keeps timestamped audio files on disk
+    expect(completed.title).toBe('确认星云平台报价')
+    expect(completed.dirPath.replace(/\\/g, '/')).toMatch(
+      /\/meetings\/\d{4}-\d{2}-\d{2}\/\d{4}-\d{2}-\d{2} \d{2}-\d{2} 确认星云平台报价$/
+    )
+    expect(completed.audioFiles.mic?.filePath.replace(/\\/g, '/')).toMatch(
+      /\d{4}-\d{2}-\d{2} \d{2}-\d{2} 确认星云平台报价_mic\.wav$/
+    )
+    expect(completed.audioFiles.system?.filePath.replace(/\\/g, '/')).toMatch(
+      /\d{4}-\d{2}-\d{2} \d{2}-\d{2} 确认星云平台报价_system\.wav$/
+    )
 
     // Verify 2-stage Map-Reduce path when transcript exceeds singlePassCharBudget
     let mapCalls = 0

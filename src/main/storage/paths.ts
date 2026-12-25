@@ -10,6 +10,12 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import {
+  buildStorageFileTitle,
+  formatLocalDateTimeForTitle,
+  formatSortedTagPrefix,
+  stripTitlePrefixes
+} from '@shared/title'
 
 export interface StorageRootResolveOptions {
   env?: NodeJS.ProcessEnv
@@ -142,25 +148,23 @@ export function formatDateFolderName(startedAt: Date | string): string {
  * Formats local date and time as `YYYY-MM-DD HH:mm` for unified meeting title prefixes.
  */
 export function formatDateTimePrefix(startedAt: Date | string): string {
-  const d = toSafeDate(startedAt)
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  return formatLocalDateTimeForTitle(startedAt, 'display')
 }
 
 /**
  * Formats local date and time as filesystem-safe `YYYY-MM-DD HH-mm` (no colons).
  */
 export function formatDateTimeFilePrefix(startedAt: Date | string): string {
-  const d = toSafeDate(startedAt)
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}-${pad2(d.getMinutes())}`
+  return formatLocalDateTimeForTitle(startedAt, 'filename')
 }
 
 /**
- * Strips any leading `【tag】` bracket prefixes so tag-prefixed filenames stay idempotent.
+ * Strips any leading `【tag】` or `[tag]` bracket prefixes so tag-prefixed filenames stay idempotent.
  */
 export function stripLeadingTagPrefixes(text: string): string {
   return text
     .trim()
-    .replace(/^(?:【[^】]*】\s*)+/u, '')
+    .replace(/^(?:(?:【[^】]*】|\[[^\]]*\])\s*)+/u, '')
     .trim()
 }
 
@@ -181,32 +185,12 @@ export function sanitizeTagForFileName(tag: string, maxCodePoints = 20): string 
 }
 
 /**
- * Formats one or more tags into a clean filename prefix such as `【内部】` or `【内部】【星云科技】`.
- * Caps total prefix budget so paths stay readable and safely below OS filename limits.
+ * Formats one or more tags into a clean, sorted filename prefix such as `【内部】` or `【内部】【星云科技】`.
+ * Enforces `内部` ↔ `外部` mutual exclusivity (`内部`/`外部` first, then Chinese Pinyin order)
+ * and caps total prefix budget so paths stay readable and safely below OS filename limits.
  */
 export function formatTagFilePrefix(tags?: readonly string[]): string {
-  if (!tags || tags.length === 0) return ''
-  const seen = new Set<string>()
-  const parts: string[] = []
-  let totalChars = 0
-
-  for (const raw of tags) {
-    const clean = sanitizeTagForFileName(raw)
-    if (!clean) continue
-    const key = clean.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-
-    const token = `【${clean}】`
-    const tokenLen = Array.from(token).length
-    if (parts.length > 0 && (parts.length >= 3 || totalChars + tokenLen > 36)) {
-      break
-    }
-    parts.push(token)
-    totalChars += tokenLen
-  }
-
-  return parts.join('')
+  return formatSortedTagPrefix(tags)
 }
 
 /**
@@ -224,22 +208,19 @@ export function stripLeadingDateTimePrefix(text: string): string {
 }
 
 /**
- * Builds the canonical unified meeting title format: `YYYY-MM-DD HH:mm 主题`.
+ * Builds the canonical timestamped title format: `YYYY-MM-DD HH:mm 主题` (used for external exports / Feishu).
  */
 export function formatMeetingTitleWithDateTime(
   startedAt: Date | string,
   topic: string
 ): string {
   const prefix = formatDateTimePrefix(startedAt)
-  const cleanTopic = stripLeadingDateTimePrefix(topic)
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const cleanTopic = stripTitlePrefixes(topic)
   return cleanTopic ? `${prefix} ${cleanTopic}` : prefix
 }
 
 /**
- * Builds the sanitized cross-platform file/folder base name with optional `【标签】` prefix:
+ * Builds the sanitized cross-platform file/folder base name with optional sorted `【标签】` prefix:
  * - Untagged: `2026-12-25 14-30 主题`
  * - Tagged:   `【内部】2026-12-25 14-30 主题`
  */
@@ -248,10 +229,7 @@ export function formatTaggedFileNameBase(
   titleOrHint: string,
   tags?: readonly string[]
 ): string {
-  const untaggedTitle = stripLeadingTagPrefixes(titleOrHint)
-  const formattedTitle = formatMeetingTitleWithDateTime(startedAt, untaggedTitle)
-  const tagPrefix = formatTagFilePrefix(tags)
-  return sanitizeFileNameBase(`${tagPrefix}${formattedTitle}`, 96)
+  return buildStorageFileTitle(startedAt, titleOrHint, tags)
 }
 
 /**
