@@ -334,7 +334,7 @@ export function Sidebar({
             {t(locale, 'app.name')}
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[#64748B] dark:text-[#94A3B8]">
-            <span className="font-mono tracking-tight">v{appInfo?.version ?? '0.4.1'}</span>
+            <span className="font-mono tracking-tight">v{appInfo?.version ?? '0.4.2'}</span>
             <span className="text-slate-300 dark:text-slate-700">·</span>
             <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />

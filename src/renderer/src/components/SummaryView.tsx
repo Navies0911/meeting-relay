@@ -23,6 +23,7 @@ import {
   Tag
 } from 'lucide-react'
 import { t } from '../../../shared/i18n'
+import { formatMarkdownForExport } from '../../../shared/markdown'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
 import { isScopeTag, normalizeAndSortTags } from '../../../shared/tags'
 import type {
@@ -50,6 +51,7 @@ interface SummaryViewProps {
   pipelineProgress: PipelineProgressEvent | null
   hasAiKeyWarning: boolean
   tagsBusy?: boolean
+  includeTimestampsInExport?: boolean
   onUpdateTags: (nextTags: string[]) => void
   onSummarize: (templateId: string) => void
   onJumpToTimestamp: (sec: number) => void
@@ -118,6 +120,7 @@ export function SummaryView({
   pipelineProgress,
   hasAiKeyWarning,
   tagsBusy = false,
+  includeTimestampsInExport = false,
   onUpdateTags,
   onSummarize,
   onJumpToTimestamp,
@@ -138,8 +141,9 @@ export function SummaryView({
 
   const handleCopy = async () => {
     if (!displayMarkdown) return
+    const payload = formatMarkdownForExport(displayMarkdown, Boolean(includeTimestampsInExport))
     try {
-      await navigator.clipboard.writeText(displayMarkdown)
+      await navigator.clipboard.writeText(payload)
       setCopied(true)
       toast.success(ui(locale, 'summary.copied'))
       window.setTimeout(() => setCopied(false), 1800)

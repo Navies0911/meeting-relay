@@ -167,6 +167,7 @@ export interface FeishuShareOptions {
   includeSummary?: boolean
   includeNotes?: boolean
   includeTranscript?: boolean
+  includeTimestamps?: boolean
   folderToken?: string
 }
 
@@ -210,6 +211,8 @@ export interface AppConfig {
   launchAtLogin: boolean
   minimizeToTray: boolean
   showAskNotification: boolean
+  /** Whether to include inline audio timestamps (e.g. [01:23]) when exporting/copying Markdown or sharing to Feishu (default false). */
+  includeTimestampsInExport: boolean
 }
 
 export type DeepPartial<T> = {
@@ -560,6 +563,7 @@ export interface ExportMarkdownOptions {
   includeTranscript?: boolean
   includeSummary?: boolean
   includeNotes?: boolean
+  includeTimestamps?: boolean
 }
 
 export interface ExportResult {

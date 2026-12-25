@@ -27,6 +27,7 @@ import {
   X
 } from 'lucide-react'
 import { getMeetingStatusLabel, t } from '../../../shared/i18n'
+import { formatMarkdownForExport } from '../../../shared/markdown'
 import { AUTO_SUMMARY_TEMPLATE_ID } from '../../../shared/presets'
 import { isScopeTag, normalizeAndSortTags, removeMeetingTag } from '../../../shared/tags'
 import { getDisplayMeetingTitle, stripTitlePrefixes } from '../../../shared/title'
@@ -66,6 +67,7 @@ interface MeetingDetailViewProps {
   defaultTemplateId: string
   feishuEnabled: boolean
   feishuWebhookConfigured: boolean
+  includeTimestampsInExport?: boolean
   pipelineProgress: PipelineProgressEvent | null
   streamingSummary: string | null
   initialJumpSec: { meetingId: string; sec: number; nonce: number } | null
@@ -84,6 +86,7 @@ export function MeetingDetailView({
   defaultTemplateId,
   feishuEnabled,
   feishuWebhookConfigured,
+  includeTimestampsInExport = false,
   pipelineProgress,
   streamingSummary,
   initialJumpSec,
@@ -318,7 +321,8 @@ export function MeetingDetailView({
         meetingId: meeting.id,
         target,
         includeSummary: true,
-        includeNotes: true
+        includeNotes: true,
+        includeTimestamps: Boolean(includeTimestampsInExport)
       })
       if (res.ok) {
         toast.success(res.message)
@@ -339,11 +343,17 @@ export function MeetingDetailView({
 
   const handleCopySummaryMarkdown = async () => {
     setShowShareMenu(false)
-    const summaryText = (streamingSummary ?? meeting.summaryMarkdown ?? '').trim()
-    const notesText = (meeting.notesMarkdown ?? '').trim()
-    let payload = summaryText
-    if (!payload && notesText) {
-      payload = `# ${displayTitle}\n\n${notesText}`
+    const rawSummary = (streamingSummary ?? meeting.summaryMarkdown ?? '').trim()
+    const rawNotes = (meeting.notesMarkdown ?? '').trim()
+    const formattedSummary = rawSummary
+      ? formatMarkdownForExport(rawSummary, Boolean(includeTimestampsInExport)).trim()
+      : ''
+    const formattedNotes = rawNotes
+      ? formatMarkdownForExport(rawNotes, Boolean(includeTimestampsInExport)).trim()
+      : ''
+    let payload = formattedSummary
+    if (!payload && formattedNotes) {
+      payload = `# ${displayTitle}\n\n${formattedNotes}`
     }
     if (!payload) {
       toast.info(
@@ -377,11 +387,25 @@ export function MeetingDetailView({
           : [])
       ].join('\n')
     ]
-    if (meeting.summaryMarkdown?.trim()) {
-      sections.push(meeting.summaryMarkdown.trim())
+    const rawSummary = (streamingSummary ?? meeting.summaryMarkdown ?? '').trim()
+    if (rawSummary) {
+      const formattedSummary = formatMarkdownForExport(
+        rawSummary,
+        Boolean(includeTimestampsInExport)
+      ).trim()
+      if (formattedSummary) {
+        sections.push(formattedSummary)
+      }
     }
-    if (meeting.notesMarkdown?.trim()) {
-      sections.push(`## 补充备注\n\n${meeting.notesMarkdown.trim()}`)
+    const rawNotes = (meeting.notesMarkdown ?? '').trim()
+    if (rawNotes) {
+      const formattedNotes = formatMarkdownForExport(
+        rawNotes,
+        Boolean(includeTimestampsInExport)
+      ).trim()
+      if (formattedNotes) {
+        sections.push(`## 补充备注\n\n${formattedNotes}`)
+      }
     }
     try {
       await navigator.clipboard.writeText(sections.join('\n\n---\n\n'))
@@ -473,7 +497,8 @@ export function MeetingDetailView({
         meetingId: meeting.id,
         includeSummary: true,
         includeTranscript: false,
-        includeNotes: true
+        includeNotes: true,
+        includeTimestamps: Boolean(includeTimestampsInExport)
       })
       if (res.canceled) return
       if (res.ok && res.filePath) {
@@ -1249,6 +1274,7 @@ export function MeetingDetailView({
                 pipelineProgress={pipelineProgress}
                 hasAiKeyWarning={hasAiKeyWarning}
                 tagsBusy={tagsBusy}
+                includeTimestampsInExport={Boolean(includeTimestampsInExport)}
                 onUpdateTags={(nextTags) => void handleUpdateTags(nextTags)}
                 onSummarize={(tplId) => void handleSummarize(tplId)}
                 onJumpToTimestamp={jumpToTimestamp}
@@ -1264,6 +1290,7 @@ export function MeetingDetailView({
                 isTranscribing={isTranscribing}
                 pipelineProgress={pipelineProgress}
                 hasAsrKeyWarning={hasAsrKeyWarning}
+                includeTimestampsInExport={Boolean(includeTimestampsInExport)}
                 onJumpToTimestamp={jumpToTimestamp}
                 onRenameSpeaker={handleRenameSpeaker}
                 onTranscribe={() => void handleTranscribe()}

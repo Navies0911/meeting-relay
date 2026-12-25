@@ -1,3 +1,4 @@
+import { formatMarkdownForExport } from '@shared/markdown'
 import { normalizeAndSortTags } from '@shared/tags'
 import { getDisplayMeetingTitle } from '@shared/title'
 import type {
@@ -75,12 +76,13 @@ export function buildFeishuTaggedTitle(
 
 export function buildFeishuInteractiveCardPayload(
   meeting: MeetingDetail,
-  options?: { includeSummary?: boolean; includeNotes?: boolean }
+  options?: { includeSummary?: boolean; includeNotes?: boolean; includeTimestamps?: boolean }
 ): Record<string, unknown> {
   const displayTitle = buildFeishuTaggedTitle(meeting)
   const sortedTags = normalizeAndSortTags(meeting.tags)
   const includeSummary = options?.includeSummary !== false
   const includeNotes = options?.includeNotes !== false
+  const includeTimestamps = options?.includeTimestamps === true
 
   const metaParts: string[] = [
     `**时间**：${formatDateTimePrefix(meeting.startedAt)}`,
@@ -98,7 +100,7 @@ export function buildFeishuInteractiveCardPayload(
     }
   ]
 
-  const summary = meeting.summaryMarkdown.trim()
+  const summary = formatMarkdownForExport(meeting.summaryMarkdown, includeTimestamps).trim()
   if (includeSummary && summary) {
     // Keep within Feishu interactive card size limits cleanly
     const truncatedSummary =
@@ -110,7 +112,7 @@ export function buildFeishuInteractiveCardPayload(
     })
   }
 
-  const notes = meeting.notesMarkdown.trim()
+  const notes = formatMarkdownForExport(meeting.notesMarkdown, includeTimestamps).trim()
   if (includeNotes && notes) {
     elements.push({ tag: 'hr' })
     elements.push({
@@ -182,8 +184,11 @@ export class FeishuService {
       }
     }
 
-    const cfg = this.configStore.get().integrations.feishu
+    const appConfig = this.configStore.get()
+    const cfg = appConfig.integrations.feishu
     const target = options.target ?? cfg.defaultTarget ?? 'cloud-doc'
+    const includeTimestamps =
+      options.includeTimestamps ?? appConfig.includeTimestampsInExport ?? false
 
     if (target === 'cloud-doc') {
       const appId = cfg.appId.trim()
@@ -196,7 +201,8 @@ export class FeishuService {
             meetingId: meeting.id,
             includeSummary: options.includeSummary !== false,
             includeNotes: options.includeNotes !== false,
-            includeTranscript: options.includeTranscript === true
+            includeTranscript: options.includeTranscript === true,
+            includeTimestamps
           })
           const created = await this.cloudDocAdapter.createCloudDocument({
             appId,
@@ -243,7 +249,8 @@ export class FeishuService {
 
     const payload = buildFeishuInteractiveCardPayload(meeting, {
       includeSummary: options.includeSummary,
-      includeNotes: options.includeNotes
+      includeNotes: options.includeNotes,
+      includeTimestamps
     })
 
     const controller = new AbortController()

@@ -67,6 +67,19 @@ describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () =>
     expect(card.msg_type).toBe('interactive')
     expect(card.card.header.title.content).toBe('【内部】【星云科技】2026-12-25 14:30 产品方案同步')
     expect(card.card.elements[0]?.content).toContain('【内部】 【星云科技】')
+    // Default card strips inline audio jump timestamps
+    const cardSummaryEl = card.card.elements.find((el) => el.content?.includes('核心里程碑对齐'))
+    expect(cardSummaryEl?.content).toContain('已完成核心里程碑对齐。')
+    expect(cardSummaryEl?.content).not.toContain('[02:10]')
+
+    // Opting into includeTimestamps: true preserves inline timestamps
+    const cardWithTs = buildFeishuInteractiveCardPayload(detail, { includeTimestamps: true }) as {
+      card: { elements: Array<{ content?: string }> }
+    }
+    const cardSummaryWithTs = cardWithTs.card.elements.find((el) =>
+      el.content?.includes('核心里程碑对齐')
+    )
+    expect(cardSummaryWithTs?.content).toContain('[02:10]')
 
     const service = new FeishuService({ configStore, secretStore, meetingRepo: repo })
     expect(service.getStatus()).toEqual({
@@ -122,6 +135,7 @@ describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () =>
     secretStore.set('feishuAppSecret', 'sec_test_999')
 
     const postedBodies: Array<Record<string, unknown>> = []
+    const cloudDocBodies: string[] = []
     const mockFetch: FetchLike = async (_url, init) => {
       postedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
       return new Response(JSON.stringify({ code: 0, msg: 'success' }), {
@@ -139,17 +153,21 @@ describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () =>
         createCloudDocument: async (input) => {
           expect(input.title).toContain('【内部】')
           expect(input.folderToken).toBe('fldcn123')
+          cloudDocBodies.push(input.markdownBody)
           return { docUrl: 'https://feishu.cn/docx/mock123', documentId: 'mock123' }
         }
       }
     })
 
+    // Default config (includeTimestampsInExport = false): webhook card & cloud doc strip [01:05]
     const webhookRes = await service.shareMeeting({
       meetingId: meeting.id,
       target: 'webhook-card'
     })
     expect(webhookRes.ok).toBe(true)
     expect(postedBodies[0]?.msg_type).toBe('interactive')
+    expect(JSON.stringify(postedBodies[0])).not.toContain('[01:05]')
+    expect(JSON.stringify(postedBodies[0])).toContain('达成 Q4 交付目标。')
 
     const docRes = await service.shareMeeting({
       meetingId: meeting.id,
@@ -157,6 +175,23 @@ describe('Feishu Integration Service (Reserved Cloud Doc + Webhook Card)', () =>
     })
     expect(docRes.ok).toBe(true)
     expect(docRes.docUrl).toBe('https://feishu.cn/docx/mock123')
+    expect(cloudDocBodies[0]).not.toContain('[01:05]')
+    expect(cloudDocBodies[0]).toContain('达成 Q4 交付目标。')
+
+    // Turning includeTimestampsInExport ON in config preserves timestamps across both targets
+    configStore.update({ includeTimestampsInExport: true })
+    await service.shareMeeting({ meetingId: meeting.id, target: 'webhook-card' })
+    expect(JSON.stringify(postedBodies[1])).toContain('[01:05]')
+    await service.shareMeeting({ meetingId: meeting.id, target: 'cloud-doc' })
+    expect(cloudDocBodies[1]).toContain('[01:05]')
+
+    // Explicit per-call override (includeTimestamps: false) overrides config true
+    await service.shareMeeting({
+      meetingId: meeting.id,
+      target: 'cloud-doc',
+      includeTimestamps: false
+    })
+    expect(cloudDocBodies[2]).not.toContain('[01:05]')
 
     const webhookTest = await service.testConnection({ target: 'webhook-card' })
     expect(webhookTest.ok).toBe(true)

@@ -341,6 +341,10 @@ const UI_DICT = {
 
     // General & About
     'settings.showAskNotification': '弹窗确认模式下同步发送系统桌面通知',
+    'settings.exportSectionTitle': '导出与分享',
+    'settings.includeTimestampsInExport': '导出/复制 Markdown 及导入飞书时添加时间戳',
+    'settings.includeTimestampsInExportHint':
+      '默认关闭：导出 .md 文档、复制纪要/转写或导入/分享至飞书时自动移除正文中的 [01:23] 音频跳转时间戳（应用内仍支持点击回听）；开启后将保留时间戳。',
     'settings.privacyTitle': '100% 本地优先 · 零云同步',
     'settings.privacyBody':
       '所有会议录音、SQLite 全文索引、语料库与 Markdown 笔记均只保存在你的本地硬盘中。API 密钥使用操作系统级加密存储（DPAPI / Keychain / Secret Service），仅在你主动发起转写或总结时直连你配置的模型接口。',
@@ -688,6 +692,10 @@ const UI_DICT = {
 
     // General & About
     'settings.showAskNotification': 'Also send an OS notification in Ask mode',
+    'settings.exportSectionTitle': 'Export & Sharing',
+    'settings.includeTimestampsInExport': 'Include timestamps in Markdown export, copy & Feishu',
+    'settings.includeTimestampsInExportHint':
+      'Off by default: removes inline [01:23] audio jump timestamps when exporting .md files, copying summaries/transcripts, or sharing to Feishu (in-app clickable playback jumps remain unaffected). Enable to preserve timestamps.',
     'settings.privacyTitle': '100% Local-First · Zero Cloud Sync',
     'settings.privacyBody':
       'Recordings, SQLite FTS5 search index, vocabulary corpus, and Markdown notes live strictly on your local disk. API keys are encrypted via OS secure storage and sent only directly to the ASR/AI endpoints you configure.',

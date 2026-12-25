@@ -16,6 +16,7 @@ import {
   unlinkSync
 } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { formatMarkdownForExport } from '@shared/markdown'
 import { normalizeAndSortTags } from '@shared/tags'
 import {
   buildStorageFileTitle,
@@ -598,16 +599,22 @@ function resolveSpeakerLabel(
 
 export function renderTranscriptMarkdown(
   segments: TranscriptSegment[],
-  speakerAliases: SpeakerAliasMap
+  speakerAliases: SpeakerAliasMap,
+  options?: { includeTimestamps?: boolean }
 ): string {
   if (segments.length === 0) {
     return ''
   }
+  const includeTimestamps = options?.includeTimestamps !== false
   const lines: string[] = []
   for (const seg of segments) {
-    const ts = formatTimestampMmSs(seg.startSec)
     const speaker = resolveSpeakerLabel(seg, speakerAliases)
-    lines.push(`[${ts}] **${speaker}**: ${seg.text.trim()}`)
+    if (includeTimestamps) {
+      const ts = formatTimestampMmSs(seg.startSec)
+      lines.push(`[${ts}] **${speaker}**: ${seg.text.trim()}`)
+    } else {
+      lines.push(`**${speaker}**: ${seg.text.trim()}`)
+    }
   }
   return `${lines.join('\n\n')}\n`
 }
@@ -1353,6 +1360,8 @@ export class MeetingRepo {
     const includeNotes = options.includeNotes !== false
     // Exported Markdown excludes raw transcript by default (only included if explicitly requested true)
     const includeTranscript = options.includeTranscript === true
+    // Exported Markdown strips inline audio timestamps by default unless explicitly opted in
+    const includeTimestamps = options.includeTimestamps === true
 
     const parts: string[] = []
     parts.push(`# ${detail.title}`)
@@ -1367,16 +1376,26 @@ export class MeetingRepo {
       ].join('\n')
     )
 
-    if (includeSummary && detail.summaryMarkdown.trim()) {
-      parts.push(`## AI 会议纪要\n\n${detail.summaryMarkdown.trim()}`)
+    const formattedSummary = formatMarkdownForExport(
+      detail.summaryMarkdown,
+      includeTimestamps
+    ).trim()
+    if (includeSummary && formattedSummary) {
+      parts.push(`## AI 会议纪要\n\n${formattedSummary}`)
     }
 
-    if (includeNotes && detail.notesMarkdown.trim()) {
-      parts.push(`## 手写备注\n\n${detail.notesMarkdown.trim()}`)
+    const formattedNotes = formatMarkdownForExport(
+      detail.notesMarkdown,
+      includeTimestamps
+    ).trim()
+    if (includeNotes && formattedNotes) {
+      parts.push(`## 手写备注\n\n${formattedNotes}`)
     }
 
     if (includeTranscript && detail.segments.length > 0) {
-      const transcriptMd = renderTranscriptMarkdown(detail.segments, detail.speakerAliases).trim()
+      const transcriptMd = renderTranscriptMarkdown(detail.segments, detail.speakerAliases, {
+        includeTimestamps
+      }).trim()
       parts.push(`## 对话转写记录\n\n${transcriptMd}`)
     }
 

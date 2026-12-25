@@ -95,17 +95,20 @@ interface SettingsPageProps {
 function ToggleSwitch({
   checked,
   onChange,
-  disabled = false
+  disabled = false,
+  testId
 }: {
   checked: boolean
   onChange: (next: boolean) => void
   disabled?: boolean
+  testId?: string
 }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      data-testid={testId}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
@@ -2072,6 +2075,21 @@ export function SettingsPage({
                       onChange={(v) => void patchAi({ enableCorpusGlossary: v }, true)}
                     />
                   </div>
+                  <div className="flex items-start justify-between gap-4 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
+                    <div className="min-w-0">
+                      <div>{ui(locale, 'settings.includeTimestampsInExport')}</div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
+                        {ui(locale, 'settings.includeTimestampsInExportHint')}
+                      </div>
+                    </div>
+                    <div className="pt-0.5">
+                      <ToggleSwitch
+                        checked={Boolean(config.includeTimestampsInExport)}
+                        onChange={(v) => void savePatch({ includeTimestampsInExport: v }, true)}
+                        testId="toggle-export-timestamps-ai"
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* Test AI Connection */}
@@ -2623,6 +2641,35 @@ export function SettingsPage({
                 </div>
               </div>
 
+              {/* Export & Sharing Preferences */}
+              <div className="rounded-2xl border border-[#ECEEF2] bg-white p-5 shadow-xs dark:border-[#252A36] dark:bg-[#161922]">
+                <div className="flex items-center gap-2">
+                  <Share2 className="h-4 w-4 text-[#4F46E5] dark:text-indigo-400" />
+                  <h3 className="text-[14px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                    {ui(locale, 'settings.exportSectionTitle')}
+                  </h3>
+                </div>
+                <div className="mt-3.5 rounded-xl border border-[#ECEEF2] bg-[#F8F9FB]/70 dark:border-[#252A36] dark:bg-[#0F1117]">
+                  <div className="flex items-start justify-between gap-4 px-4 py-3.5 text-xs text-[#374151] dark:text-slate-300">
+                    <div className="min-w-0">
+                      <div className="font-medium text-[#111827] dark:text-[#F3F4F6]">
+                        {ui(locale, 'settings.includeTimestampsInExport')}
+                      </div>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
+                        {ui(locale, 'settings.includeTimestampsInExportHint')}
+                      </p>
+                    </div>
+                    <div className="pt-0.5">
+                      <ToggleSwitch
+                        checked={Boolean(config.includeTimestampsInExport)}
+                        onChange={(v) => void savePatch({ includeTimestampsInExport: v }, true)}
+                        testId="toggle-export-timestamps-general"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Privacy Statement Card */}
               <div className="rounded-2xl border border-emerald-200/70 bg-gradient-to-br from-emerald-50/60 via-white to-white p-5 shadow-xs dark:border-emerald-500/25 dark:from-emerald-950/25 dark:via-[#161922] dark:to-[#161922]">
                 <div className="flex items-start gap-3">
@@ -2656,7 +2703,7 @@ export function SettingsPage({
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                          Meeting Relay v{appInfo?.version ?? '0.4.1'}
+                          Meeting Relay v{appInfo?.version ?? '0.4.2'}
                         </span>
                         <span>·</span>
                         <span className="font-mono text-[11px]">

@@ -530,9 +530,13 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
         return { ok: false, canceled: true }
       }
 
+      const includeTimestamps =
+        options.includeTimestamps ?? cfg.includeTimestampsInExport ?? false
+
       return meetingRepo.exportMarkdown({
         ...options,
         includeTranscript: false,
+        includeTimestamps,
         outputPath: saveRes.filePath
       })
     }

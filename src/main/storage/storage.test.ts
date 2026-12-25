@@ -195,6 +195,16 @@ describe('Storage paths & ConfigStore', () => {
     expect(resetCfg.ai.defaultTemplateId).toBe('auto')
     expect(resetCfg.ai.maxTokens).toBe(16384)
     expect(resetCfg.ai.autoRenameTitle).toBe(true)
+    expect(resetCfg.includeTimestampsInExport).toBe(false)
+
+    // includeTimestampsInExport defaults to false for legacy configs and persists when toggled on
+    const toggledOn = store.update({ includeTimestampsInExport: true })
+    expect(toggledOn.includeTimestampsInExport).toBe(true)
+    expect(new ConfigStore({ dataRoot: root }).get().includeTimestampsInExport).toBe(true)
+    const legacyNoFlag = JSON.parse(readFileSync(store.getConfigPath(), 'utf8')) as Record<string, unknown>
+    delete legacyNoFlag.includeTimestampsInExport
+    writeFileSync(store.getConfigPath(), JSON.stringify(legacyNoFlag, null, 2))
+    expect(new ConfigStore({ dataRoot: root }).get().includeTimestampsInExport).toBe(false)
   })
 })
 
@@ -286,8 +296,8 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
         rawText: '我们关注年度报价与私有化部署方案，特别是 Kubernetes 集群高可用。'
       }
     ])
-    repo.saveSummary(m1.id, '## 摘要\n客户确认需要私有化部署与 SLA 保障。')
-    repo.update(m1.id, { notesMarkdown: '重点跟进：张总下周复审合同。' })
+    repo.saveSummary(m1.id, '## 摘要\n客户确认需要私有化部署与 SLA 保障 [02:10]。')
+    repo.update(m1.id, { notesMarkdown: '重点跟进：张总下周复审合同 [05:30]。' })
 
     const m2 = repo.createMeeting({
       title: 'Zoom Quarterly Sync',
@@ -397,12 +407,37 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(expRes.ok).toBe(true)
     const md = readFileSync(exportOut, 'utf8')
     expect(md).toContain('# 飞书商务客户对接会')
-    expect(md).toContain('私有化部署与 SLA 保障')
-    expect(md).toContain('重点跟进：张总下周复审合同')
+    expect(md).toContain('私有化部署与 SLA 保障。')
+    expect(md).toContain('重点跟进：张总下周复审合同。')
+    // Exported Markdown strips inline audio jump timestamps by default
+    expect(md).not.toContain('[02:10]')
+    expect(md).not.toContain('[05:30]')
     // Exported Markdown must NOT include raw transcript content by default
     expect(md).not.toContain('对话转写记录')
     expect(md).not.toContain('[00:12] **对方**')
     expect(md).not.toContain('Kubernetes 集群高可用')
+
+    // Explicit includeTimestamps: true preserves summary/notes/transcript timestamps; false strips transcript timestamps too
+    const mdWithTs = repo.buildExportMarkdown({
+      meetingId: m1.id,
+      includeTranscript: true,
+      includeTimestamps: true
+    })
+    expect(mdWithTs).toContain('[02:10]')
+    expect(mdWithTs).toContain('[05:30]')
+    expect(mdWithTs).toContain('[00:12] **对方**:')
+
+    const mdTranscriptNoTs = repo.buildExportMarkdown({
+      meetingId: m1.id,
+      includeTranscript: true,
+      includeTimestamps: false
+    })
+    expect(mdTranscriptNoTs).not.toContain('[02:10]')
+    expect(mdTranscriptNoTs).not.toContain('[00:12]')
+    expect(mdTranscriptNoTs).toContain('**对方**:')
+
+    // Local archival transcript.md keeps timestamps intact
+    expect(readFileSync(join(m1.dirPath, 'transcript.md'), 'utf8')).toContain('[00:12] **对方**:')
 
     // Renaming meeting title stores clean topic in DB and synchronizes timestamped folder/audio on disk
     const renamedDetail = repo.renameMeetingWithFiles(m1.id, '2026-12-21 14:30 华东客户私有化报价评审')

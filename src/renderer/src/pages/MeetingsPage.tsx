@@ -240,6 +240,7 @@ export function MeetingsPage({
             defaultTemplateId={config.ai.defaultTemplateId}
             feishuEnabled={feishuEnabled}
             feishuWebhookConfigured={feishuWebhookConfigured}
+            includeTimestampsInExport={Boolean(config.includeTimestampsInExport)}
             pipelineProgress={pipelineByMeeting[selectedDetail.id] ?? null}
             streamingSummary={streamingByMeeting[selectedDetail.id] ?? null}
             initialJumpSec={pendingJumpSec}

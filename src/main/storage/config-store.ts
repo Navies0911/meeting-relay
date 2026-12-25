@@ -362,7 +362,11 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
     locale: asEnum(raw.locale, VALID_LOCALES, defaults.locale),
     launchAtLogin: asBoolean(raw.launchAtLogin, defaults.launchAtLogin),
     minimizeToTray: asBoolean(raw.minimizeToTray, defaults.minimizeToTray),
-    showAskNotification: asBoolean(raw.showAskNotification, defaults.showAskNotification)
+    showAskNotification: asBoolean(raw.showAskNotification, defaults.showAskNotification),
+    includeTimestampsInExport: asBoolean(
+      raw.includeTimestampsInExport,
+      defaults.includeTimestampsInExport
+    )
   }
 }
 

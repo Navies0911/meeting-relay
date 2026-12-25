@@ -618,7 +618,8 @@ export function createDefaultConfig(): AppConfig {
     locale: 'zh-CN',
     launchAtLogin: false,
     minimizeToTray: true,
-    showAskNotification: true
+    showAskNotification: true,
+    includeTimestampsInExport: false
   }
 }
 

@@ -31,6 +31,7 @@ interface TranscriptViewProps {
   isTranscribing: boolean
   pipelineProgress: PipelineProgressEvent | null
   hasAsrKeyWarning: boolean
+  includeTimestampsInExport?: boolean
   onJumpToTimestamp: (sec: number) => void
   onRenameSpeaker: (speakerKey: string, newName: string) => Promise<void>
   onTranscribe: () => void
@@ -178,6 +179,7 @@ export function TranscriptView({
   isTranscribing,
   pipelineProgress,
   hasAsrKeyWarning,
+  includeTimestampsInExport = false,
   onJumpToTimestamp,
   onRenameSpeaker,
   onTranscribe,
@@ -251,7 +253,11 @@ export function TranscriptView({
   const handleCopyAll = async () => {
     if (segments.length === 0) return
     const text = segments
-      .map((s) => `[${formatTimestamp(s.startSec)}] ${getSpeakerLabel(s)}: ${s.text}`)
+      .map((s) =>
+        includeTimestampsInExport
+          ? `[${formatTimestamp(s.startSec)}] ${getSpeakerLabel(s)}: ${s.text}`
+          : `${getSpeakerLabel(s)}: ${s.text}`
+      )
       .join('\n')
     try {
       await navigator.clipboard.writeText(text)
