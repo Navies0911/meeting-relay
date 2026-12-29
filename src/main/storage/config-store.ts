@@ -4,6 +4,7 @@ import {
   AUTO_SUMMARY_TEMPLATE_ID,
   CURRENT_CONFIG_VERSION,
   DEFAULT_AI_MAX_TOKENS,
+  DEFAULT_ASR_CHUNK_SECONDS,
   createDefaultAppRules,
   createDefaultConfig
 } from '@shared/presets'
@@ -13,6 +14,7 @@ import type {
   AppConfig,
   AppRule,
   AppRuleAction,
+  AsrAsyncMode,
   AsrProtocolType,
   AsrProviderId,
   AudioRetentionMode,
@@ -40,7 +42,8 @@ const VALID_APP_RULE_ACTIONS: ReadonlySet<AppRuleAction> = new Set([
 ])
 const VALID_AUDIO_SCOPES: ReadonlySet<AudioScope> = new Set(['auto', 'app', 'system'])
 const VALID_RETENTION_MODES: ReadonlySet<AudioRetentionMode> = new Set(['keep', 'auto-delete'])
-const VALID_ASR_PROTOCOLS: ReadonlySet<AsrProtocolType> = new Set(['openai', 'gemini'])
+const VALID_ASR_PROTOCOLS: ReadonlySet<AsrProtocolType> = new Set(['auto', 'openai', 'gemini'])
+const VALID_ASR_ASYNC_MODES: ReadonlySet<AsrAsyncMode> = new Set(['auto', 'always', 'off'])
 const VALID_ASR_PROVIDERS: ReadonlySet<AsrProviderId> = new Set([
   'google-gemini',
   'openai-whisper',
@@ -83,6 +86,13 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
   return Math.round(clampNumber(value, fallback, min, max))
+}
+
+function normalizeVersion(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback
+  }
+  return Math.max(1, Math.round(value))
 }
 
 function clampSilenceAutoStopMinutes(value: unknown, fallback: number): number {
@@ -207,10 +217,12 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
 
   const asrProvider = asEnum(rawAsr.provider, VALID_ASR_PROVIDERS, defaults.asr.provider)
   const inferredAsrProtocol: AsrProtocolType =
-    asrProvider === 'google-gemini' ? 'gemini' : defaults.asr.protocol
+    asrProvider === 'google-gemini' && (!baseConfig || rawAsr.provider === 'google-gemini')
+      ? 'gemini'
+      : defaults.asr.protocol
 
   return {
-    version: clampInteger(raw.version, defaults.version, 1, 100),
+    version: normalizeVersion(raw.version, defaults.version),
     recordingMode: asEnum(raw.recordingMode, VALID_RECORDING_MODES, defaults.recordingMode),
     detection: {
       enabled: asBoolean(rawDetection.enabled, defaults.detection.enabled),
@@ -302,7 +314,9 @@ export function normalizeConfig(raw: unknown, baseConfig?: AppConfig): AppConfig
       baseUrl: asTrimmedString(rawAsr.baseUrl, defaults.asr.baseUrl),
       model: asTrimmedString(rawAsr.model, defaults.asr.model),
       language: asTrimmedString(rawAsr.language, defaults.asr.language) || 'auto',
-      chunkSeconds: clampInteger(rawAsr.chunkSeconds, defaults.asr.chunkSeconds, 30, 300),
+      chunkSeconds: clampInteger(rawAsr.chunkSeconds, defaults.asr.chunkSeconds, 15, 300),
+      asyncMode: asEnum(rawAsr.asyncMode, VALID_ASR_ASYNC_MODES, defaults.asr.asyncMode),
+      concurrency: clampInteger(rawAsr.concurrency, defaults.asr.concurrency, 0, 6),
       customHeaders:
         'customHeaders' in rawAsr
           ? sanitizeHeaders(rawAsr.customHeaders, {})
@@ -454,7 +468,11 @@ export class ConfigStore {
       const rawText = readFileSync(this.configPath, 'utf8')
       const parsed: unknown = JSON.parse(rawText)
       const rawObj = isPlainObject(parsed) ? parsed : null
-      const rawVersion = typeof rawObj?.version === 'number' ? rawObj.version : 1
+      if (!rawObj) {
+        return createDefaultConfig()
+      }
+      const rawVersion =
+        typeof rawObj.version === 'number' && Number.isFinite(rawObj.version) ? rawObj.version : 1
       const normalized = normalizeConfig(parsed)
 
       if (rawVersion < CURRENT_CONFIG_VERSION) {
@@ -465,6 +483,11 @@ export class ConfigStore {
         // v1/v2 -> v3 migration: raise legacy 4096 maxTokens cap to 16384 to prevent summary truncation on long meetings / thinking models
         if (rawVersion < 3 && normalized.ai.maxTokens === 4096) {
           normalized.ai.maxTokens = DEFAULT_AI_MAX_TOKENS
+        }
+        // v1/v2/v3 -> v4 migration: lower legacy factory default 120s chunkSeconds to 85s (safely below 90s/120s upstream sync caps)
+        // while preserving any user-customized value (e.g. 90, 60, 150).
+        if (rawVersion < 4 && normalized.asr.chunkSeconds === 120) {
+          normalized.asr.chunkSeconds = DEFAULT_ASR_CHUNK_SECONDS
         }
         normalized.version = CURRENT_CONFIG_VERSION
         atomicWriteFileSync(this.configPath, `${JSON.stringify(normalized, null, 2)}\n`)

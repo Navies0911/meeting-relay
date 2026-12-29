@@ -12,10 +12,11 @@ import type {
   SummaryTemplate
 } from './types'
 
-export const CURRENT_CONFIG_VERSION = 3
+export const CURRENT_CONFIG_VERSION = 4
 export const AUTO_SUMMARY_TEMPLATE_ID = 'auto'
 export const DEFAULT_FALLBACK_TEMPLATE_ID = 'general-meeting'
 export const DEFAULT_AI_MAX_TOKENS = 16384
+export const DEFAULT_ASR_CHUNK_SECONDS = 85
 
 export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   {
@@ -107,19 +108,19 @@ export const ASR_PROVIDER_PRESETS: readonly AsrProviderPreset[] = [
   },
   {
     id: 'custom',
-    protocol: 'openai',
+    protocol: 'auto',
     nameZh: '自定义 API（OpenAI / Gemini）',
     nameEn: 'Custom API (OpenAI / Gemini)',
     baseUrl: 'https://api.example.com/v1',
-    defaultModel: 'gemini-transcribe-1',
-    suggestedModels: ['gemini-transcribe-1', 'whisper-1', 'gpt-4o-transcribe'],
+    defaultModel: 'Qwen3-ASR-1.7B',
+    suggestedModels: ['Qwen3-ASR-1.7B', 'whisper-1', 'gpt-4o-transcribe', 'gemini-transcribe-1'],
     requiresApiKey: true,
     supportsVerboseJson: true,
     supportsDiarization: true,
     notesZh:
-      '支持任意自定义代理或自托管语音转文本接口：可切换 OpenAI 兼容协议（/audio/transcriptions）或 Google Gemini 原生协议（/interactions 与 :generateContent，适配 gemini-transcribe-1）。',
+      '自动识别 OpenAI 兼容（/audio/transcriptions）、长音频异步（/meetings/transcribe）及 Google Gemini 原生协议；适配 NewAPI、Qwen3-ASR-1.7B、whisper-1、gpt-4o-transcribe、gemini-transcribe-1 等网关与自托管接口。',
     notesEn:
-      'Any custom proxy or self-hosted STT endpoint: switch between OpenAI-compatible (/audio/transcriptions) or native Google Gemini protocol (for gemini-transcribe-1 and Gemini models).'
+      'Auto-detects OpenAI-compatible (/audio/transcriptions), async long-audio (/meetings/transcribe), and native Google Gemini protocols; compatible with NewAPI, Qwen3-ASR-1.7B, whisper-1, gpt-4o-transcribe, and gemini-transcribe-1.'
   }
 ]
 
@@ -578,11 +579,13 @@ export function createDefaultConfig(): AppConfig {
     },
     asr: {
       provider: defaultAsr.id,
-      protocol: defaultAsr.protocol,
+      protocol: 'auto',
       baseUrl: defaultAsr.baseUrl,
       model: defaultAsr.defaultModel,
       language: 'zh',
-      chunkSeconds: 120,
+      chunkSeconds: DEFAULT_ASR_CHUNK_SECONDS,
+      asyncMode: 'auto',
+      concurrency: 0,
       customHeaders: {},
       autoTranscribe: true,
       enableCorpusPrompt: true,

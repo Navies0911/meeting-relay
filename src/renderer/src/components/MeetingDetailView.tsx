@@ -76,7 +76,10 @@ interface MeetingDetailViewProps {
   onMeetingDetailChange: (updated: MeetingDetail) => void
   onMeetingDeleted: (meetingId: string) => void
   onOpenSettingsTab: (tab: 'asr' | 'ai' | 'integrations') => void
+  onClearPipeline?: (meetingId: string) => void
 }
+
+const CLEAR_PIPELINE_EVENT = 'meeting-relay:clear-pipeline'
 
 export function MeetingDetailView({
   meeting,
@@ -94,7 +97,8 @@ export function MeetingDetailView({
   hasAiKeyWarning,
   onMeetingDetailChange,
   onMeetingDeleted,
-  onOpenSettingsTab
+  onOpenSettingsTab,
+  onClearPipeline
 }: MeetingDetailViewProps) {
   const toast = useToast()
 
@@ -167,6 +171,7 @@ export function MeetingDetailView({
   const [confirmDeleteMeeting, setConfirmDeleteMeeting] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [pipelineActionBusy, setPipelineActionBusy] = useState(false)
+  const [cancellingPipeline, setCancellingPipeline] = useState(false)
 
   // Sync local state when switching to another meeting
   useEffect(() => {
@@ -177,6 +182,7 @@ export function MeetingDetailView({
     setShowMoreMenu(false)
     setShowShareMenu(false)
     setShowHeaderTagMenu(false)
+    setCancellingPipeline(false)
     setNotesValue(meeting.notesMarkdown || '')
     lastSavedNotesRef.current = meeting.notesMarkdown || ''
     setNotesSaveState('idle')
@@ -484,10 +490,30 @@ export function MeetingDetailView({
   }
 
   const handleCancelPipeline = async () => {
+    if (cancellingPipeline) return
+    const targetId = meeting.id
+    setCancellingPipeline(true)
     try {
-      await window.meetingRelay.pipeline.cancel(meeting.id)
+      await window.meetingRelay.pipeline.cancel(targetId)
     } catch (err) {
       toast.error(getErrorMessage(err))
+    } finally {
+      // Always clear any stuck/stale renderer progress state even if no backend job was running
+      onClearPipeline?.(targetId)
+      window.dispatchEvent(
+        new CustomEvent(CLEAR_PIPELINE_EVENT, { detail: { meetingId: targetId } })
+      )
+      try {
+        const fresh = await window.meetingRelay?.meetings?.get?.(targetId)
+        if (fresh && activeMeetingIdRef.current === targetId) {
+          onMeetingDetailChange(fresh)
+        }
+      } catch {
+        // ignore secondary refresh failure
+      }
+      if (activeMeetingIdRef.current === targetId) {
+        setCancellingPipeline(false)
+      }
     }
   }
 
@@ -1107,10 +1133,15 @@ export function MeetingDetailView({
 
                   <button
                     type="button"
+                    disabled={cancellingPipeline}
                     onClick={() => void handleCancelPipeline()}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-rose-600 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-slate-300 dark:hover:text-rose-400"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#E5E7EB] bg-white px-2.5 py-1 text-xs font-medium text-[#4B5563] transition-colors hover:bg-[#F8F9FB] hover:text-rose-600 disabled:opacity-50 dark:border-white/[0.08] dark:bg-[#191E2D] dark:text-slate-300 dark:hover:text-rose-400"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    {cancellingPipeline ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <X className="h-3.5 w-3.5" />
+                    )}
                     <span>{t(locale, 'action.cancel')}</span>
                   </button>
                 </div>

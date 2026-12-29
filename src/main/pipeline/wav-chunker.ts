@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { inspectAudioFile } from '../storage/meeting-repo'
+import { decodeAudioFileToWavBuffer, type AudioDecodeFallback } from './audio-decoder'
 
 export interface ParsedWavAudio {
   sampleRate: number
@@ -39,7 +40,7 @@ export interface AudioChunk {
 }
 
 export interface WavChunkOptions extends VadOptions {
-  /** Target max chunk duration in seconds (clamped 30-300, default 90). */
+  /** Target max chunk duration in seconds (clamped 15-300, default 85). */
   targetChunkSec?: number
   /** Hard byte limit per chunk WAV buffer (default ~20 MB). */
   maxChunkBytes?: number
@@ -49,7 +50,15 @@ export interface WavChunkOptions extends VadOptions {
   maxSampleRate?: number
 }
 
-const DEFAULT_TARGET_CHUNK_SEC = 90
+export interface PrepareAudioChunksAsyncOptions extends WavChunkOptions {
+  decodeFallback?: AudioDecodeFallback
+  signal?: AbortSignal
+  ffmpegPath?: string
+}
+
+export const DEFAULT_TARGET_CHUNK_SEC = 85
+export const MIN_TARGET_CHUNK_SEC = 15
+export const MAX_TARGET_CHUNK_SEC = 300
 const DEFAULT_MAX_CHUNK_BYTES = 20 * 1024 * 1024
 const DEFAULT_MAX_SAMPLE_RATE = 16000
 
@@ -389,6 +398,12 @@ export function detectSpeechSpans(
   return merged
 }
 
+function createAbortError(message = 'Audio chunking aborted'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
 function splitLongSpanByEnergy(
   samples: Float32Array,
   sampleRate: number,
@@ -397,12 +412,14 @@ function splitLongSpanByEnergy(
   maxChunkSec: number
 ): Array<{ startSec: number; endSec: number }> {
   const result: Array<{ startSec: number; endSec: number }> = []
-  let cursor = startSec
+  const safeMaxSec = Math.max(1, maxChunkSec)
+  let cursor = Number(startSec.toFixed(3))
+  const finalEnd = Number(endSec.toFixed(3))
 
-  while (endSec - cursor > maxChunkSec + 0.05) {
-    const idealCut = cursor + maxChunkSec
+  while (finalEnd - cursor > safeMaxSec + 1e-6) {
+    const idealCut = Number((cursor + safeMaxSec).toFixed(3))
     // Search for lowest-energy 30ms window in the trailing 20% before idealCut
-    const searchStart = Math.max(cursor + maxChunkSec * 0.8, cursor + 1)
+    const searchStart = Math.max(cursor + safeMaxSec * 0.8, cursor + 1)
     const stepSamples = Math.max(1, Math.round(sampleRate * 0.03))
     let bestCut = idealCut
     let minEnergy = Number.POSITIVE_INFINITY
@@ -418,29 +435,78 @@ function splitLongSpanByEnergy(
       }
     }
 
-    if (bestCut <= cursor + 1) {
-      bestCut = idealCut
+    let cut = Number(Math.min(idealCut, bestCut).toFixed(3))
+    if (cut <= cursor + 1) {
+      cut = idealCut
     }
+    if (cut - cursor > safeMaxSec + 1e-6) {
+      cut = idealCut
+    }
+    if (cut <= cursor) {
+      break
+    }
+
     result.push({
-      startSec: Number(cursor.toFixed(3)),
-      endSec: Number(bestCut.toFixed(3))
+      startSec: cursor,
+      endSec: cut
     })
-    cursor = bestCut
+    cursor = cut
   }
 
-  if (endSec - cursor > 0.05) {
-    result.push({
-      startSec: Number(cursor.toFixed(3)),
-      endSec: Number(endSec.toFixed(3))
-    })
+  if (finalEnd - cursor > 0.05) {
+    const clampedEnd = Math.min(finalEnd, Number((cursor + safeMaxSec).toFixed(3)))
+    if (clampedEnd - cursor > 0.05) {
+      result.push({
+        startSec: cursor,
+        endSec: clampedEnd
+      })
+    }
   }
 
   return result
 }
 
+function encodeWindowsToChunks(
+  monoSamples: Float32Array,
+  targetRate: number,
+  windows: Array<{ startSec: number; endSec: number }>,
+  effectiveMaxSec: number,
+  prefix: string
+): AudioChunk[] {
+  const chunks: AudioChunk[] = []
+  const maxSamplesPerChunk = Math.floor(effectiveMaxSec * targetRate)
+  const minSamplesPerChunk = Math.round(targetRate * 0.1)
+
+  for (const win of windows) {
+    const startSample = Math.max(0, Math.floor(win.startSec * targetRate))
+    const endSample = Math.min(
+      monoSamples.length,
+      Math.ceil(win.endSec * targetRate),
+      startSample + maxSamplesPerChunk
+    )
+    if (endSample - startSample < minSamplesPerChunk) {
+      continue
+    }
+    const slice = monoSamples.subarray(startSample, endSample)
+    const wavBuf = encodeWavPcm16(slice, targetRate, 1)
+    const chunkIdx = chunks.length
+    chunks.push({
+      index: chunkIdx,
+      buffer: wavBuf,
+      fileName: `${prefix}-chunk-${String(chunkIdx + 1).padStart(3, '0')}.wav`,
+      mimeType: 'audio/wav',
+      offsetSec: Number((startSample / targetRate).toFixed(3)),
+      durationSec: Number((slice.length / targetRate).toFixed(3)),
+      rms: Number(computeRms(slice).toFixed(6))
+    })
+  }
+
+  return chunks
+}
+
 /**
  * Chunks a WAV Buffer into VAD-boundary-aligned in-memory 16-bit PCM WAV buffers
- * with exact `offsetSec` timestamps, respecting target duration (30-300s) and byte caps (~20MB).
+ * with exact `offsetSec` timestamps, respecting target duration (15-300s) and byte caps (~20MB).
  */
 export function chunkWavBuffer(buffer: Buffer, options?: WavChunkOptions): AudioChunk[] {
   const parsed = parseWavBuffer(buffer)
@@ -456,8 +522,8 @@ export function chunkWavBuffer(buffer: Buffer, options?: WavChunkOptions): Audio
       : parsed.samples
 
   const targetChunkSec = Math.min(
-    300,
-    Math.max(30, Math.round(options?.targetChunkSec ?? DEFAULT_TARGET_CHUNK_SEC))
+    MAX_TARGET_CHUNK_SEC,
+    Math.max(MIN_TARGET_CHUNK_SEC, Math.round(options?.targetChunkSec ?? DEFAULT_TARGET_CHUNK_SEC))
   )
   const maxChunkBytes = Math.max(256 * 1024, options?.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES)
   const maxSecByBytes = Math.max(10, Math.floor((maxChunkBytes - 44) / (targetRate * 2)))
@@ -481,6 +547,10 @@ export function chunkWavBuffer(buffer: Buffer, options?: WavChunkOptions): Audio
     }
   }
 
+  if (atomicSpans.length === 0) {
+    return []
+  }
+
   // Merge adjacent speech spans into chunks up to effectiveMaxSec (keeping real timestamps!)
   const chunkWindows: Array<{ startSec: number; endSec: number }> = []
   let curStart = atomicSpans[0].startSec
@@ -498,31 +568,87 @@ export function chunkWavBuffer(buffer: Buffer, options?: WavChunkOptions): Audio
   }
   chunkWindows.push({ startSec: curStart, endSec: curEnd })
 
-  const chunks: AudioChunk[] = []
-  chunkWindows.forEach((win, idx) => {
-    const startSample = Math.max(0, Math.floor(win.startSec * targetRate))
-    const endSample = Math.min(monoSamples.length, Math.ceil(win.endSec * targetRate))
-    if (endSample - startSample < Math.round(targetRate * 0.1)) {
-      return
-    }
-    const slice = monoSamples.subarray(startSample, endSample)
-    const wavBuf = encodeWavPcm16(slice, targetRate, 1)
-    chunks.push({
-      index: idx,
-      buffer: wavBuf,
-      fileName: `${prefix}-chunk-${String(idx + 1).padStart(3, '0')}.wav`,
-      mimeType: 'audio/wav',
-      offsetSec: Number((startSample / targetRate).toFixed(3)),
-      durationSec: Number((slice.length / targetRate).toFixed(3)),
-      rms: Number(computeRms(slice).toFixed(6))
-    })
-  })
-
-  return chunks
+  return encodeWindowsToChunks(monoSamples, targetRate, chunkWindows, effectiveMaxSec, prefix)
 }
 
 /**
- * Prepares an audio file for ASR upload:
+ * Re-splits an existing WAV AudioChunk into sub-chunks strictly <= `maxSec` (clamped 15..300s),
+ * preserving exact timeline offsets by shifting every child chunk's `offsetSec` by `chunk.offsetSec`.
+ * Even if VAD finds no silence or filters out quiet audio, forcibly splits via energy-guided cuts
+ * so no sub-chunk can ever exceed `maxSec`.
+ */
+export function resplitAudioChunk(chunk: AudioChunk, maxSec: number): AudioChunk[] {
+  const normalizedMime = chunk.mimeType.toLowerCase()
+  if (normalizedMime !== 'audio/wav' && normalizedMime !== 'audio/x-wav') {
+    return [chunk]
+  }
+
+  let parsed: ParsedWavAudio
+  try {
+    parsed = parseWavBuffer(chunk.buffer)
+  } catch {
+    return [chunk]
+  }
+
+  if (parsed.samples.length === 0) {
+    return []
+  }
+
+  const rawMax = Number.isFinite(maxSec) ? Math.floor(maxSec) : DEFAULT_TARGET_CHUNK_SEC
+  const safeMaxSec = Math.min(MAX_TARGET_CHUNK_SEC, Math.max(MIN_TARGET_CHUNK_SEC, rawMax))
+  const baseName = chunk.fileName.replace(/\.wav$/i, '') || 'audio'
+  const subPrefix = `${baseName}-part`
+
+  let subChunks = chunkWavBuffer(chunk.buffer, {
+    targetChunkSec: safeMaxSec,
+    fileNamePrefix: subPrefix
+  })
+
+  // Fallback forced split if VAD returned empty (e.g. quiet audio) or any sub-chunk somehow exceeds safeMaxSec
+  if (subChunks.length === 0 || subChunks.some((sub) => sub.durationSec > safeMaxSec)) {
+    const targetRate =
+      parsed.sampleRate > DEFAULT_MAX_SAMPLE_RATE ? DEFAULT_MAX_SAMPLE_RATE : parsed.sampleRate
+    const monoSamples =
+      parsed.sampleRate > DEFAULT_MAX_SAMPLE_RATE
+        ? resampleMonoLinear(parsed.samples, parsed.sampleRate, targetRate)
+        : parsed.samples
+    const maxSecByBytes = Math.max(
+      10,
+      Math.floor((DEFAULT_MAX_CHUNK_BYTES - 44) / (targetRate * 2))
+    )
+    const effectiveMaxSec = Math.min(safeMaxSec, maxSecByBytes)
+    const totalDurationSec = monoSamples.length / targetRate
+
+    const windows =
+      totalDurationSec > effectiveMaxSec
+        ? splitLongSpanByEnergy(monoSamples, targetRate, 0, totalDurationSec, effectiveMaxSec)
+        : [{ startSec: 0, endSec: totalDurationSec }]
+
+    subChunks = encodeWindowsToChunks(monoSamples, targetRate, windows, effectiveMaxSec, subPrefix)
+  }
+
+  return subChunks.map((sub, idx) => ({
+    ...sub,
+    index: idx,
+    offsetSec: Number((chunk.offsetSec + sub.offsetSec).toFixed(3))
+  }))
+}
+
+function buildRawFileFallbackChunk(filePath: string, rawBuffer: Buffer): AudioChunk {
+  const info = inspectAudioFile(filePath, 'system')
+  return {
+    index: 0,
+    buffer: rawBuffer,
+    fileName: basename(filePath),
+    mimeType: getAudioMimeType(filePath),
+    offsetSec: 0,
+    durationSec: info?.durationSec ?? 0,
+    rms: 0.1
+  }
+}
+
+/**
+ * Prepares an audio file for ASR upload (synchronous, backward-compatible):
  * - WAV files run through Adaptive Energy VAD chunking into <=20MB WAV buffers.
  * - Non-WAV compressed files (MP3/M4A/OGG/WebM/FLAC/AAC) are passed directly with accurate MIME type.
  */
@@ -543,16 +669,58 @@ export function prepareAudioChunks(filePath: string, options?: WavChunkOptions):
     return chunkWavBuffer(rawBuffer, options)
   }
 
-  const info = inspectAudioFile(filePath, 'system')
-  return [
-    {
-      index: 0,
-      buffer: rawBuffer,
-      fileName: basename(filePath),
-      mimeType: getAudioMimeType(filePath),
-      offsetSec: 0,
-      durationSec: info?.durationSec ?? 0,
-      rms: 0.1
+  return [buildRawFileFallbackChunk(filePath, rawBuffer)]
+}
+
+/**
+ * Prepares an audio file for ASR upload asynchronously with universal decoding:
+ * - WAV files run directly through Adaptive Energy VAD chunking (`chunkWavBuffer`).
+ * - Non-WAV compressed files (MP3/M4A/MP4/OGG/WebM/FLAC/AAC) are decoded to 16kHz mono PCM16 WAV
+ *   via `decodeAudioFileToWavBuffer` (ffmpeg or fallback decoder) and then strictly chunked.
+ * - If decoding fails completely (no ffmpeg and no fallback succeeds), gracefully falls back
+ *   to returning the single raw file chunk rather than crashing.
+ */
+export async function prepareAudioChunksAsync(
+  filePath: string,
+  options?: PrepareAudioChunksAsyncOptions
+): Promise<AudioChunk[]> {
+  if (options?.signal?.aborted) {
+    throw createAbortError()
+  }
+
+  if (!existsSync(filePath)) {
+    return []
+  }
+
+  const stat = statSync(filePath)
+  if (!stat.isFile() || stat.size === 0) {
+    return []
+  }
+
+  const ext = extname(filePath).toLowerCase()
+  if (ext === '.wav') {
+    const rawBuffer = readFileSync(filePath)
+    return chunkWavBuffer(rawBuffer, options)
+  }
+
+  const decodedWav = await decodeAudioFileToWavBuffer(filePath, {
+    decodeFallback: options?.decodeFallback,
+    signal: options?.signal,
+    ffmpegPath: options?.ffmpegPath
+  })
+
+  if (options?.signal?.aborted) {
+    throw createAbortError()
+  }
+
+  if (decodedWav) {
+    try {
+      return chunkWavBuffer(decodedWav, options)
+    } catch {
+      // Invalid WAV buffer returned by decoder; fall back to raw file chunk below
     }
-  ]
+  }
+
+  const rawBuffer = readFileSync(filePath)
+  return [buildRawFileFallbackChunk(filePath, rawBuffer)]
 }

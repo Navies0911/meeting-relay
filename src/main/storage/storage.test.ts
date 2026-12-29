@@ -2,6 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  ASR_PROVIDER_PRESETS,
+  CURRENT_CONFIG_VERSION,
+  DEFAULT_ASR_CHUNK_SECONDS,
+  createDefaultConfig,
+  getAsrPreset
+} from '@shared/presets'
 import { encodeWavPcm16 } from '../pipeline/wav-chunker'
 import {
   ConfigStore,
@@ -132,7 +139,7 @@ describe('Storage paths & ConfigStore', () => {
         protocol: 'gemini',
         model: 'gemini-transcribe-1',
         enableDiarization: true,
-        chunkSeconds: 10, // clamps to 30
+        chunkSeconds: 10, // clamps to 15
         customHeaders: { 'X-Org': 'acme', '  ': 'bad' }
       },
       ai: {
@@ -154,7 +161,7 @@ describe('Storage paths & ConfigStore', () => {
     expect(updated.asr.protocol).toBe('gemini')
     expect(updated.asr.model).toBe('gemini-transcribe-1')
     expect(updated.asr.enableDiarization).toBe(true)
-    expect(updated.asr.chunkSeconds).toBe(30)
+    expect(updated.asr.chunkSeconds).toBe(15)
     expect(updated.asr.customHeaders).toEqual({ 'X-Org': 'acme' })
     expect(updated.ai.provider).toBe('gemini')
     expect(updated.ai.autoRenameTitle).toBe(false)
@@ -165,33 +172,45 @@ describe('Storage paths & ConfigStore', () => {
     const zeroSilence = store.update({ detection: { silenceAutoStopMinutes: 0 } })
     expect(zeroSilence.detection.silenceAutoStopMinutes).toBe(0)
 
-    // Legacy v1 config.json containing removed `temperature`, legacy `business-client` default, and 4096 maxTokens migrates cleanly to v3
+    // Legacy v1 config.json containing removed `temperature`, legacy `business-client` default, 4096 maxTokens, and 120s chunkSeconds migrates cleanly to v4
     const rawDisk = JSON.parse(readFileSync(store.getConfigPath(), 'utf8')) as Record<string, unknown>
     rawDisk.version = 1
     ;(rawDisk.ai as Record<string, unknown>).temperature = 0.7
     ;(rawDisk.ai as Record<string, unknown>).defaultTemplateId = 'business-client'
     ;(rawDisk.ai as Record<string, unknown>).maxTokens = 4096
+    ;(rawDisk.asr as Record<string, unknown>).chunkSeconds = 120
     writeFileSync(store.getConfigPath(), JSON.stringify(rawDisk, null, 2))
     const reloaded = new ConfigStore({ dataRoot: root }).get()
-    expect(reloaded.version).toBe(3)
+    expect(reloaded.version).toBe(4)
     expect(reloaded.recordingMode).toBe('auto')
     expect(reloaded.detection.silenceAutoStopMinutes).toBe(0)
     expect(reloaded.ai.defaultTemplateId).toBe('auto')
     expect(reloaded.ai.maxTokens).toBe(16384)
+    expect(reloaded.asr.chunkSeconds).toBe(85)
+    expect(reloaded.asr.asyncMode).toBe('auto')
+    expect(reloaded.asr.concurrency).toBe(0)
     expect(reloaded.integrations.feishu.enabled).toBe(false)
     expect('temperature' in reloaded.ai).toBe(false)
 
-    // Explicit v3 user choice of 'business-client' & custom maxTokens is preserved across reloads
+    // Explicit v4 user choice of 'business-client', custom maxTokens & 120s chunkSeconds is preserved across reloads
     store.reload()
-    store.update({ ai: { defaultTemplateId: 'business-client', maxTokens: 32768 } })
+    store.update({
+      ai: { defaultTemplateId: 'business-client', maxTokens: 32768 },
+      asr: { chunkSeconds: 120 }
+    })
     const explicitReloaded = new ConfigStore({ dataRoot: root }).get()
     expect(explicitReloaded.ai.defaultTemplateId).toBe('business-client')
     expect(explicitReloaded.ai.maxTokens).toBe(32768)
+    expect(explicitReloaded.asr.chunkSeconds).toBe(120)
 
     // Reset restores factory defaults
     const resetCfg = store.reset()
+    expect(resetCfg.version).toBe(CURRENT_CONFIG_VERSION)
     expect(resetCfg.recordingMode).toBe('ask')
-    expect(resetCfg.asr.chunkSeconds).toBe(120)
+    expect(resetCfg.asr.protocol).toBe('auto')
+    expect(resetCfg.asr.chunkSeconds).toBe(DEFAULT_ASR_CHUNK_SECONDS)
+    expect(resetCfg.asr.asyncMode).toBe('auto')
+    expect(resetCfg.asr.concurrency).toBe(0)
     expect(resetCfg.ai.defaultTemplateId).toBe('auto')
     expect(resetCfg.ai.maxTokens).toBe(16384)
     expect(resetCfg.ai.autoRenameTitle).toBe(true)
@@ -205,6 +224,231 @@ describe('Storage paths & ConfigStore', () => {
     delete legacyNoFlag.includeTimestampsInExport
     writeFileSync(store.getConfigPath(), JSON.stringify(legacyNoFlag, null, 2))
     expect(new ConfigStore({ dataRoot: root }).get().includeTimestampsInExport).toBe(false)
+  })
+
+  it('migrates v1/v2/v3 configs to v4 while preserving user customizations and keeping forward-compatibility', () => {
+    // 1. Real-world v3 config with custom chunkSeconds (90), protocol ('openai'), baseUrl, model & customHeaders
+    const rootCustomV3 = makeTempDir()
+    const customV3Path = join(rootCustomV3, 'config.json')
+    writeFileSync(
+      customV3Path,
+      JSON.stringify(
+        {
+          version: 3,
+          asr: {
+            provider: 'custom',
+            protocol: 'openai',
+            baseUrl: 'https://api.io-ai.tech/v1',
+            model: 'Qwen3-ASR-1.7B',
+            language: 'zh',
+            chunkSeconds: 90,
+            customHeaders: { 'X-Gateway': 'newapi' },
+            enableDiarization: false
+          }
+        },
+        null,
+        2
+      )
+    )
+    const migratedCustomV3 = new ConfigStore({ dataRoot: rootCustomV3 }).get()
+    expect(migratedCustomV3.version).toBe(4)
+    expect(migratedCustomV3.asr.provider).toBe('custom')
+    expect(migratedCustomV3.asr.protocol).toBe('openai')
+    expect(migratedCustomV3.asr.baseUrl).toBe('https://api.io-ai.tech/v1')
+    expect(migratedCustomV3.asr.model).toBe('Qwen3-ASR-1.7B')
+    expect(migratedCustomV3.asr.language).toBe('zh')
+    expect(migratedCustomV3.asr.chunkSeconds).toBe(90)
+    expect(migratedCustomV3.asr.customHeaders).toEqual({ 'X-Gateway': 'newapi' })
+    expect(migratedCustomV3.asr.enableDiarization).toBe(false)
+    expect(migratedCustomV3.asr.asyncMode).toBe('auto')
+    expect(migratedCustomV3.asr.concurrency).toBe(0)
+
+    // 2. v3 config with legacy factory default chunkSeconds=120 migrates 120 -> 85
+    const rootFactoryV3 = makeTempDir()
+    writeFileSync(
+      join(rootFactoryV3, 'config.json'),
+      JSON.stringify(
+        {
+          version: 3,
+          asr: {
+            provider: 'openai-whisper',
+            protocol: 'openai',
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'whisper-1',
+            chunkSeconds: 120
+          }
+        },
+        null,
+        2
+      )
+    )
+    const migratedFactoryV3 = new ConfigStore({ dataRoot: rootFactoryV3 }).get()
+    expect(migratedFactoryV3.version).toBe(4)
+    expect(migratedFactoryV3.asr.chunkSeconds).toBe(85)
+    expect(migratedFactoryV3.asr.protocol).toBe('openai')
+    expect(migratedFactoryV3.asr.model).toBe('whisper-1')
+
+    // 3. v2 config preserves v2 business-client choice, migrates 4096 -> 16384 and 120 -> 85, while preserving custom 60s
+    const rootV2 = makeTempDir()
+    writeFileSync(
+      join(rootV2, 'config.json'),
+      JSON.stringify(
+        {
+          version: 2,
+          ai: { defaultTemplateId: 'business-client', maxTokens: 4096 },
+          asr: { provider: 'groq-whisper', protocol: 'openai', chunkSeconds: 60 }
+        },
+        null,
+        2
+      )
+    )
+    const migratedV2 = new ConfigStore({ dataRoot: rootV2 }).get()
+    expect(migratedV2.version).toBe(4)
+    expect(migratedV2.ai.defaultTemplateId).toBe('business-client')
+    expect(migratedV2.ai.maxTokens).toBe(16384)
+    expect(migratedV2.asr.chunkSeconds).toBe(60)
+    expect(migratedV2.asr.provider).toBe('groq-whisper')
+
+    // 4. Legacy v1 config without protocol field infers 'gemini' for google-gemini provider
+    const rootV1Gemini = makeTempDir()
+    writeFileSync(
+      join(rootV1Gemini, 'config.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          asr: {
+            provider: 'google-gemini',
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+            model: 'gemini-transcribe-1',
+            chunkSeconds: 120
+          }
+        },
+        null,
+        2
+      )
+    )
+    const migratedV1Gemini = new ConfigStore({ dataRoot: rootV1Gemini }).get()
+    expect(migratedV1Gemini.version).toBe(4)
+    expect(migratedV1Gemini.asr.protocol).toBe('gemini')
+    expect(migratedV1Gemini.asr.chunkSeconds).toBe(85)
+
+    // 5. Forward compatibility: future config version (> CURRENT_CONFIG_VERSION) with extra unknown fields & future enums
+    const rootFuture = makeTempDir()
+    const futurePath = join(rootFuture, 'config.json')
+    const futurePayload = {
+      version: 7,
+      futureTopLevelFeature: { enabled: true, rollout: 'beta' },
+      asr: {
+        provider: 'custom',
+        protocol: 'future-protocol-v9',
+        baseUrl: 'https://future.example.com/v2',
+        model: 'future-asr-3',
+        chunkSeconds: 120,
+        asyncMode: 'future-batch-mode',
+        concurrency: 4,
+        futureNestedOption: ['a', 'b']
+      }
+    }
+    writeFileSync(futurePath, JSON.stringify(futurePayload, null, 2))
+
+    const futureStore = new ConfigStore({ dataRoot: rootFuture })
+    const loadedFuture = futureStore.get()
+    expect(loadedFuture.version).toBe(7) // Not downgraded
+    expect(loadedFuture.asr.baseUrl).toBe('https://future.example.com/v2')
+    expect(loadedFuture.asr.model).toBe('future-asr-3')
+    expect(loadedFuture.asr.chunkSeconds).toBe(120) // No < 4 migration applied to future version
+    expect(loadedFuture.asr.protocol).toBe('auto') // Unknown enum safely falls back
+    expect(loadedFuture.asr.asyncMode).toBe('auto') // Unknown enum safely falls back
+    expect(loadedFuture.asr.concurrency).toBe(4)
+
+    // Disk file was NOT needlessly rewritten on load, so unknown future fields on disk stay intact
+    const rawFutureOnDisk = JSON.parse(readFileSync(futurePath, 'utf8')) as Record<string, unknown>
+    expect(rawFutureOnDisk.version).toBe(7)
+    expect(rawFutureOnDisk.futureTopLevelFeature).toEqual({ enabled: true, rollout: 'beta' })
+
+    // Updating a field on a future-version config does not downgrade version
+    const updatedFuture = futureStore.update({ theme: 'dark' })
+    expect(updatedFuture.version).toBe(7)
+    expect(updatedFuture.theme).toBe('dark')
+
+    // 6. Corrupt non-object JSON returns clean v4 defaults without throwing
+    const rootCorrupt = makeTempDir()
+    writeFileSync(join(rootCorrupt, 'config.json'), '["not-an-object"]')
+    const corruptLoaded = new ConfigStore({ dataRoot: rootCorrupt }).get()
+    expect(corruptLoaded.version).toBe(CURRENT_CONFIG_VERSION)
+    expect(corruptLoaded.asr.chunkSeconds).toBe(DEFAULT_ASR_CHUNK_SECONDS)
+  })
+
+  it('normalizes auto protocol, asyncMode, concurrency, and preserves presets compatibility', () => {
+    const defaults = createDefaultConfig()
+    expect(defaults.version).toBe(4)
+    expect(defaults.asr.protocol).toBe('auto')
+    expect(defaults.asr.chunkSeconds).toBe(85)
+    expect(defaults.asr.asyncMode).toBe('auto')
+    expect(defaults.asr.concurrency).toBe(0)
+
+    const presetIds = ASR_PROVIDER_PRESETS.map((p) => p.id)
+    expect(presetIds).toEqual(
+      expect.arrayContaining([
+        'google-gemini',
+        'openai-whisper',
+        'openai-gpt4o-transcribe',
+        'groq-whisper',
+        'siliconflow-sensevoice',
+        'local-whisper',
+        'custom'
+      ])
+    )
+    const customPreset = getAsrPreset('custom')
+    expect(customPreset?.protocol).toBe('auto')
+    expect(customPreset?.suggestedModels).toEqual(
+      expect.arrayContaining(['Qwen3-ASR-1.7B', 'whisper-1', 'gpt-4o-transcribe', 'gemini-transcribe-1'])
+    )
+
+    const root = makeTempDir()
+    const store = new ConfigStore({ dataRoot: root })
+
+    // Valid values & numeric clamps
+    expect(
+      store.update({ asr: { protocol: 'auto', asyncMode: 'always', concurrency: 99, chunkSeconds: 500 } })
+        .asr
+    ).toMatchObject({
+      protocol: 'auto',
+      asyncMode: 'always',
+      concurrency: 6,
+      chunkSeconds: 300
+    })
+
+    expect(
+      store.update({ asr: { asyncMode: 'off', concurrency: -4, chunkSeconds: 5 } }).asr
+    ).toMatchObject({
+      asyncMode: 'off',
+      concurrency: 0,
+      chunkSeconds: 15
+    })
+
+    expect(
+      store.update({ asr: { concurrency: 2.6 } }).asr.concurrency
+    ).toBe(3)
+
+    // Invalid enum / NaN values preserve current valid values
+    const afterInvalid = store.update({
+      asr: {
+        protocol: 'invalid-proto' as never,
+        asyncMode: 'invalid-mode' as never,
+        concurrency: Number.NaN
+      }
+    })
+    expect(afterInvalid.asr.protocol).toBe('auto')
+    expect(afterInvalid.asr.asyncMode).toBe('off')
+    expect(afterInvalid.asr.concurrency).toBe(3)
+
+    // Explicit protocol='auto' on google-gemini is preserved across unrelated ASR patches
+    store.update({ asr: { provider: 'google-gemini', protocol: 'auto' } })
+    const afterLangPatch = store.update({ asr: { language: 'en' } })
+    expect(afterLangPatch.asr.provider).toBe('google-gemini')
+    expect(afterLangPatch.asr.protocol).toBe('auto')
+    expect(afterLangPatch.asr.language).toBe('en')
   })
 })
 
@@ -270,6 +514,54 @@ describe('SecretStore', () => {
     secrets.set('asrApiKey', 'sk-safe-key')
     expect(secrets.getStatus().storageBackend).toBe('safeStorage')
     expect(secrets.get('asrApiKey')).toBe('sk-safe-key')
+
+    const copyStatus = secrets.copy('asrApiKey', 'aiApiKey')
+    expect(copyStatus).toEqual({
+      hasAsrApiKey: true,
+      hasAiApiKey: true,
+      hasFeishuAppSecret: false,
+      storageBackend: 'safeStorage'
+    })
+    expect(secrets.get('aiApiKey')).toBe('sk-safe-key')
+  })
+
+  it('copies secrets cleanly between keys with proper re-encryption and preserves target when source is absent', () => {
+    const root = makeTempDir()
+    const secrets = new SecretStore({ dataRoot: root, safeStorage: null })
+
+    secrets.set('aiApiKey', 'sk-gateway-shared-999')
+    const copied = secrets.copy('aiApiKey', 'asrApiKey')
+    expect(copied).toEqual({
+      hasAsrApiKey: true,
+      hasAiApiKey: true,
+      hasFeishuAppSecret: false,
+      storageBackend: 'encryptedFile'
+    })
+
+    // Fresh reload verifies AES-GCM AAD re-encryption under destination key name
+    const reloaded = new SecretStore({ dataRoot: root, safeStorage: null })
+    expect(reloaded.get('asrApiKey')).toBe('sk-gateway-shared-999')
+    expect(reloaded.get('aiApiKey')).toBe('sk-gateway-shared-999')
+
+    const rawFile = readFileSync(secrets.getSecretsPath(), 'utf8')
+    expect(rawFile).not.toContain('sk-gateway-shared-999')
+
+    // Copying from an unset source key does NOT erase an existing destination secret
+    const noOpMissing = reloaded.copy('feishuAppSecret', 'asrApiKey')
+    expect(noOpMissing.hasAsrApiKey).toBe(true)
+    expect(reloaded.get('asrApiKey')).toBe('sk-gateway-shared-999')
+
+    // Copying a key onto itself is a safe no-op
+    const selfCopy = reloaded.copy('aiApiKey', 'aiApiKey')
+    expect(selfCopy.hasAiApiKey).toBe(true)
+    expect(reloaded.get('aiApiKey')).toBe('sk-gateway-shared-999')
+
+    // Copying in the reverse direction overwrites target cleanly
+    reloaded.set('asrApiKey', 'sk-new-asr-key')
+    reloaded.copy('asrApiKey', 'aiApiKey')
+    expect(new SecretStore({ dataRoot: root, safeStorage: null }).get('aiApiKey')).toBe(
+      'sk-new-asr-key'
+    )
   })
 })
 

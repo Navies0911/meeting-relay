@@ -13,7 +13,9 @@ export type AudioRetentionMode = 'keep' | 'auto-delete'
 
 export type MeetingAppCategory = 'dedicated' | 'im' | 'wechat' | 'browser' | 'custom'
 
-export type AsrProtocolType = 'openai' | 'gemini'
+export type AsrProtocolType = 'auto' | 'openai' | 'gemini'
+
+export type AsrAsyncMode = 'auto' | 'always' | 'off'
 
 export type AsrProviderId =
   | 'google-gemini'
@@ -106,13 +108,17 @@ export interface AudioConfig {
 
 export interface AsrConfig {
   provider: AsrProviderId
-  /** API protocol: OpenAI-compatible `/audio/transcriptions` or native Google Gemini API. */
+  /** API protocol: auto-detect, OpenAI-compatible `/audio/transcriptions`, or native Google Gemini API. */
   protocol: AsrProtocolType
   baseUrl: string
   model: string
   language: string
-  /** Target semantic VAD chunk duration in seconds (recommended 60-150). */
+  /** Target semantic VAD chunk duration in seconds (recommended <= 85; range 15-300). */
   chunkSeconds: number
+  /** Long-audio async transcription mode: auto-probe `/v1/meetings/transcribe`, always async, or sync-only. */
+  asyncMode: AsrAsyncMode
+  /** Max concurrent sync ASR chunk uploads (0 = auto AIMD adaptive concurrency, or 1..6 explicit override). */
+  concurrency: number
   customHeaders: Record<string, string>
   autoTranscribe: boolean
   /** Inject enabled domain corpus terms into ASR prompt / custom vocabulary (with PromptEcho guard). */
@@ -451,12 +457,38 @@ export type PipelineStage =
   | 'error'
 
 export interface PipelineProgressEvent {
+  jobId?: string
   meetingId: string
   stage: PipelineStage
   /** Completion percentage 0 - 100. */
   progress: number
   message: string
   detail?: string
+  error?: string
+}
+
+export interface AudioDecodeRequest {
+  /** Unique correlation ID matching the corresponding AudioDecodeResult. */
+  requestId: string
+  /** Encoded source audio bytes (e.g. MP3/M4A/OGG/FLAC/WebM) sent from main process. */
+  audioData: Uint8Array
+  /** Optional original file name or extension hint (for diagnostics). */
+  fileName?: string
+  /** Optional MIME type hint (e.g. "audio/mpeg"). */
+  mimeType?: string
+  /** Desired mono PCM16 WAV output sample rate in Hz (default 16000). */
+  targetSampleRate?: number
+}
+
+export interface AudioDecodeResult {
+  /** Correlation ID from AudioDecodeRequest. */
+  requestId: string
+  ok: boolean
+  /** Decoded 16kHz mono PCM16 WAV file bytes when ok === true. */
+  wavData?: Uint8Array
+  /** Optional decoded audio duration in seconds. */
+  durationSec?: number
+  /** Error message when ok === false. */
   error?: string
 }
 
@@ -523,12 +555,21 @@ export interface ModelListResult {
   statusCode?: number
 }
 
+export interface AsrCapabilities {
+  protocol?: 'openai' | 'gemini'
+  supportsAsyncMeetings?: boolean
+  supportsVerboseJson?: boolean
+  supportsDiarization?: boolean
+  maxSyncChunkSec?: number
+}
+
 export interface ConnectionTestResult {
   ok: boolean
   latencyMs: number
   message: string
   statusCode?: number
   detail?: string
+  capabilities?: AsrCapabilities
 }
 
 export interface SearchResult {

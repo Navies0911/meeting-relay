@@ -19,16 +19,20 @@
 import {
   app,
   BrowserWindow,
+  ipcMain,
   nativeTheme,
   Notification,
   shell
 } from 'electron'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { t } from '@shared/i18n'
 import { IPC_CHANNELS } from '@shared/ipc'
 import type {
   AppConfig,
+  AudioDecodeRequest,
+  AudioDecodeResult,
   DetectedMeetingCandidate,
   MeetingRecord,
   NavigateEventPayload,
@@ -48,7 +52,11 @@ import {
   SecretStore,
   TemplateService
 } from './storage'
-import { PipelineManager } from './pipeline'
+import {
+  getAudioMimeType,
+  PipelineManager,
+  type AudioDecodeFallback
+} from './pipeline'
 import { FeishuService } from './integrations'
 import {
   LinuxAudioDetector,
@@ -104,6 +112,156 @@ let activeNotification: Notification | null = null
 let recordingStartInFlight = false
 let stopFinalizePromise: Promise<MeetingRecord | null> | null = null
 const finalizedRecordingIds = new Set<string>()
+
+const RENDERER_AUDIO_DECODE_TIMEOUT_MS = 90_000
+const RENDERER_AUDIO_DECODE_MAX_BYTES = 250 * 1024 * 1024
+
+interface PendingAudioDecodeEntry {
+  resolve: (wavBuffer: Buffer | null) => void
+  cleanup: () => void
+}
+
+const pendingAudioDecodes = new Map<string, PendingAudioDecodeEntry>()
+
+function handleRendererAudioDecodeResponse(
+  _event: Electron.IpcMainEvent,
+  result: AudioDecodeResult
+): void {
+  if (!result || typeof result.requestId !== 'string') {
+    return
+  }
+  const pending = pendingAudioDecodes.get(result.requestId)
+  if (!pending) {
+    return
+  }
+  pending.cleanup()
+  if (result.ok && result.wavData && result.wavData.byteLength > 44) {
+    pending.resolve(
+      Buffer.from(result.wavData.buffer, result.wavData.byteOffset, result.wavData.byteLength)
+    )
+    return
+  }
+  if (!result.ok && result.error) {
+    console.error('[meeting-relay:pipeline]', 'Renderer Web Audio decode failed:', result.error)
+  }
+  pending.resolve(null)
+}
+
+function clearPendingAudioDecodes(): void {
+  for (const pending of Array.from(pendingAudioDecodes.values())) {
+    pending.cleanup()
+    pending.resolve(null)
+  }
+  pendingAudioDecodes.clear()
+}
+
+/**
+ * Decodes non-WAV audio files (MP3/M4A/FLAC/OGG/WebM/AAC) via Electron's built-in Chromium
+ * Web Audio API in the renderer when `ffmpeg` is unavailable (e.g. fresh Windows installs).
+ * Safe against hidden/destroyed windows, timeouts, and AbortSignal cancellation.
+ */
+function createRendererAudioDecodeFallback(): AudioDecodeFallback {
+  return async (filePath: string, signal?: AbortSignal): Promise<Buffer | null> => {
+    if (signal?.aborted) {
+      return null
+    }
+    const win = mainWindow
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+      return null
+    }
+
+    let fileBuf: Buffer
+    try {
+      const stat = statSync(filePath)
+      if (stat.size <= 0 || stat.size > RENDERER_AUDIO_DECODE_MAX_BYTES) {
+        return null
+      }
+      fileBuf = readFileSync(filePath)
+    } catch {
+      return null
+    }
+
+    if (signal?.aborted || win.isDestroyed() || win.webContents.isDestroyed()) {
+      return null
+    }
+
+    const requestId = randomUUID()
+    const wc = win.webContents
+
+    return new Promise<Buffer | null>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (wavBuffer: Buffer | null): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(wavBuffer)
+      }
+
+      const onAbort = (): void => {
+        finish(null)
+      }
+
+      const onWindowUnavailable = (): void => {
+        finish(null)
+      }
+
+      const cleanup = (): void => {
+        pendingAudioDecodes.delete(requestId)
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        signal?.removeEventListener('abort', onAbort)
+        if (!win.isDestroyed()) {
+          win.removeListener('closed', onWindowUnavailable)
+        }
+        if (!wc.isDestroyed()) {
+          wc.removeListener('destroyed', onWindowUnavailable)
+          wc.removeListener('render-process-gone', onWindowUnavailable)
+        }
+      }
+
+      pendingAudioDecodes.set(requestId, {
+        resolve: (buf) => {
+          if (settled) return
+          settled = true
+          resolve(buf)
+        },
+        cleanup
+      })
+
+      timer = setTimeout(() => {
+        finish(null)
+      }, RENDERER_AUDIO_DECODE_TIMEOUT_MS)
+
+      signal?.addEventListener('abort', onAbort, { once: true })
+      win.once('closed', onWindowUnavailable)
+      wc.once('destroyed', onWindowUnavailable)
+      wc.once('render-process-gone', onWindowUnavailable)
+
+      const request: AudioDecodeRequest = {
+        requestId,
+        audioData: new Uint8Array(fileBuf.buffer, fileBuf.byteOffset, fileBuf.byteLength),
+        fileName: basename(filePath),
+        mimeType: getAudioMimeType(filePath),
+        targetSampleRate: 16000
+      }
+
+      try {
+        wc.send(IPC_CHANNELS.EVENT_DECODE_AUDIO_REQUEST, request)
+      } catch (err) {
+        console.error(
+          '[meeting-relay:pipeline]',
+          'Failed to dispatch renderer Web Audio decode request:',
+          err instanceof Error ? err.message : String(err)
+        )
+        finish(null)
+      }
+    })
+  }
+}
 
 function sendToRenderer(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
@@ -362,8 +520,12 @@ function finalizeRecordingSummary(summary: RecorderStopSummary): MeetingRecord |
       finalized.durationSec >= cfg.audio.minAutoTranscribeSec &&
       isAsrConfiguredForAutoTranscribe(cfg, secretStore)
     ) {
-      void pipelineManager.transcribe({ meetingId: finalized.id }).catch(() => {
-        // PipelineManager handles error status persistence & UI progress notification.
+      void pipelineManager.transcribe({ meetingId: finalized.id }).catch((err) => {
+        console.error(
+          '[meeting-relay:pipeline]',
+          `Auto-transcribe failed after recording (${finalized.id}):`,
+          err instanceof Error ? err.message : String(err)
+        )
       })
     }
   }
@@ -505,13 +667,17 @@ function initializeApp(): void {
   meetingRepo = new MeetingRepo(db, runtimeDataRoot)
   corpusService = new CorpusService(db)
   templateService = new TemplateService(db)
+  ipcMain.removeListener(IPC_CHANNELS.AUDIO_DECODE_RESPONSE, handleRendererAudioDecodeResponse)
+  ipcMain.on(IPC_CHANNELS.AUDIO_DECODE_RESPONSE, handleRendererAudioDecodeResponse)
+
   pipelineManager = new PipelineManager({
     configStore,
     secretStore,
     meetingRepo,
     corpusService,
     templateService,
-    db
+    db,
+    decodeFallback: createRendererAudioDecodeFallback()
   })
   feishuService = new FeishuService({
     configStore,
@@ -740,8 +906,10 @@ async function shutdownGracefully(): Promise<void> {
       // Best-effort recording finalization.
     }
 
-    // 2. Cancel running ASR / AI pipeline jobs
+    // 2. Cancel running ASR / AI pipeline jobs and pending renderer audio decodes
     try {
+      clearPendingAudioDecodes()
+      ipcMain.removeListener(IPC_CHANNELS.AUDIO_DECODE_RESPONSE, handleRendererAudioDecodeResponse)
       pipelineManager?.cancelAll()
     } catch {
       // Ignore.

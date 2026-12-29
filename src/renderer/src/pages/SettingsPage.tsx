@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   CloudUpload,
+  Copy,
   Cpu,
   ExternalLink,
   Eye,
@@ -38,6 +39,7 @@ import {
   AI_PROVIDER_PRESETS,
   ASR_PROVIDER_PRESETS,
   AUTO_SUMMARY_TEMPLATE_ID,
+  DEFAULT_ASR_CHUNK_SECONDS,
   MEETING_APP_PRESETS,
   getAiPreset,
   getAsrPreset
@@ -48,6 +50,7 @@ import type {
   AppConfig,
   AppInfo,
   AppRuleAction,
+  AsrAsyncMode,
   AsrConfig,
   AsrProtocolType,
   AudioConfig,
@@ -213,6 +216,8 @@ export function SettingsPage({
   const [asrKeyInput, setAsrKeyInput] = useState('')
   const [showAsrKey, setShowAsrKey] = useState(false)
   const [savingAsrKey, setSavingAsrKey] = useState(false)
+  const [reusingAiForAsr, setReusingAiForAsr] = useState(false)
+  const [showAdvancedAsr, setShowAdvancedAsr] = useState(false)
   const [testingAsr, setTestingAsr] = useState(false)
   const [asrTestResult, setAsrTestResult] = useState<ConnectionTestResult | null>(null)
   const [fetchedAsrModels, setFetchedAsrModels] = useState<ModelOption[]>([])
@@ -325,7 +330,10 @@ export function SettingsPage({
         const res = await window.meetingRelay.pipeline.listAsrModels({
           protocol: opts?.protocol ?? config.asr.protocol,
           baseUrl: targetBaseUrl,
-          apiKey: opts?.apiKey !== undefined ? opts.apiKey : asrKeyInput.trim() || undefined
+          apiKey:
+            opts?.apiKey !== undefined
+              ? opts.apiKey.trim() || undefined
+              : asrKeyInput.trim() || undefined
         })
         if (res.ok) {
           setFetchedAsrModels(res.models)
@@ -626,6 +634,81 @@ export function SettingsPage({
       toast.error(msg)
     } finally {
       setTestingFeishu(false)
+    }
+  }
+
+  const canReuseAiForAsr = Boolean(
+    (config.ai.baseUrl.trim() && !config.ai.baseUrl.includes('example.com')) ||
+      secretStatus?.hasAiApiKey
+  )
+
+  const handleReuseAiForAsr = async () => {
+    if (reusingAiForAsr || !canReuseAiForAsr) return
+    setReusingAiForAsr(true)
+    try {
+      const targetBaseUrl = config.ai.baseUrl.trim()
+      const usableAiUrl = targetBaseUrl && !targetBaseUrl.includes('example.com') ? targetBaseUrl : ''
+      const hasAiKey = Boolean(secretStatus?.hasAiApiKey)
+
+      let nextProtocol: AsrProtocolType = config.asr.protocol
+      let nextProvider = config.asr.provider
+
+      if (usableAiUrl) {
+        const normalizedTarget = usableAiUrl.replace(/\/+$/, '').toLowerCase()
+        const matchedPreset = ASR_PROVIDER_PRESETS.find(
+          (p) =>
+            p.id !== 'custom' && p.baseUrl.replace(/\/+$/, '').toLowerCase() === normalizedTarget
+        )
+        nextProvider = matchedPreset?.id ?? 'custom'
+        nextProtocol = matchedPreset ? matchedPreset.protocol : 'auto'
+
+        setAsrBaseUrl(usableAiUrl)
+        setAsrTestResult(null)
+        setFetchedAsrModels([])
+        setAsrModelsError(null)
+
+        await patchAsr(
+          {
+            provider: nextProvider,
+            protocol: nextProtocol,
+            baseUrl: usableAiUrl
+          },
+          true
+        )
+      }
+
+      let nextSecretStatus = secretStatus
+      let copiedKey = false
+      if (hasAiKey && window.meetingRelay?.secrets?.copy) {
+        nextSecretStatus = await window.meetingRelay.secrets.copy('aiApiKey', 'asrApiKey')
+        onSecretStatusChange(nextSecretStatus)
+        setAsrKeyInput('')
+        copiedKey = Boolean(nextSecretStatus?.hasAsrApiKey)
+      }
+
+      if (usableAiUrl && copiedKey) {
+        toast.success(ui(locale, 'settings.reusedAiToast'))
+      } else if (usableAiUrl) {
+        toast.success(ui(locale, 'settings.reusedAiUrlOnlyToast'))
+      } else if (copiedKey) {
+        toast.success(ui(locale, 'settings.reusedAiKeyOnlyToast'))
+      }
+
+      const effectiveUrl = usableAiUrl || asrBaseUrl.trim()
+      if (effectiveUrl && !effectiveUrl.includes('example.com')) {
+        const effectiveHasKey = Boolean(nextSecretStatus?.hasAsrApiKey)
+        lastAutoFetchAsrKeyRef.current = `${nextProtocol}|${effectiveUrl}|${effectiveHasKey ? '1' : '0'}`
+        void handleFetchAsrModels({
+          protocol: nextProtocol,
+          baseUrl: effectiveUrl,
+          apiKey: '',
+          silent: true
+        })
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err))
+    } finally {
+      setReusingAiForAsr(false)
     }
   }
 
@@ -1544,51 +1627,34 @@ export function SettingsPage({
                   </p>
                 )}
 
-                {/* Protocol, Endpoint, API Key, Model */}
+                {/* Core Setup: Base URL (+ One-Click Reuse AI), API Key, Model */}
                 <div className="mt-5 grid grid-cols-1 gap-4">
-                  {/* ASR Protocol selector */}
                   <div>
-                    <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                      {ui(locale, 'settings.asrProtocol')}
-                    </label>
-                    <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
-                      {(
-                        [
-                          {
-                            id: 'gemini' as AsrProtocolType,
-                            label: ui(locale, 'settings.protocolGemini')
-                          },
-                          {
-                            id: 'openai' as AsrProtocolType,
-                            label: ui(locale, 'settings.protocolOpenai')
-                          }
-                        ] as const
-                      ).map((proto) => (
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'settings.baseUrl')}
+                      </label>
+                      {canReuseAiForAsr && (
                         <button
-                          key={proto.id}
                           type="button"
-                          data-testid={`asr-protocol-${proto.id}`}
-                          onClick={() => {
-                            setFetchedAsrModels([])
-                            setAsrModelsError(null)
-                            void patchAsr({ protocol: proto.id }, true)
-                          }}
-                          className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
-                            config.asr.protocol === proto.id
-                              ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
-                              : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
-                          }`}
+                          data-testid="asr-reuse-ai-btn"
+                          disabled={reusingAiForAsr}
+                          onClick={() => void handleReuseAiForAsr()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2.5 py-1 text-[11.5px] font-medium text-[#4338CA] transition-all hover:border-indigo-300 hover:bg-indigo-100/80 disabled:opacity-55 dark:border-indigo-500/30 dark:bg-indigo-500/12 dark:text-indigo-300 dark:hover:bg-indigo-500/20"
                         >
-                          {proto.label}
+                          {reusingAiForAsr ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {reusingAiForAsr
+                              ? ui(locale, 'settings.reusingAiForAsr')
+                              : ui(locale, 'settings.reuseAiForAsr')}
+                          </span>
                         </button>
-                      ))}
+                      )}
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                      {ui(locale, 'settings.baseUrl')}
-                    </label>
                     <input
                       type="url"
                       value={asrBaseUrl}
@@ -1598,7 +1664,8 @@ export function SettingsPage({
                           void patchAsr({ baseUrl: asrBaseUrl.trim() }, true)
                         }
                       }}
-                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
+                      placeholder={ui(locale, 'settings.asrBaseUrlPlaceholder')}
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs text-[#111827] placeholder-[#9CA3AF] focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/15 focus:outline-none dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
                     />
                   </div>
 
@@ -1682,51 +1749,34 @@ export function SettingsPage({
                     loading={fetchingAsrModels}
                     fetchError={asrModelsError}
                     onFetchModels={() => void handleFetchAsrModels()}
-                    recommendedModelId="gemini-transcribe-1"
+                    recommendedModelId={
+                      activeAsrPreset?.recommended ? activeAsrPreset.defaultModel : undefined
+                    }
                     autoOpenNonce={asrDropdownNonce}
                     testIdPrefix="asr"
                   />
 
-                  {/* Language & Chunk Duration */}
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                        {ui(locale, 'settings.language')}
-                      </label>
-                      <select
-                        value={config.asr.language}
-                        onChange={(e) => void patchAsr({ language: e.target.value }, true)}
-                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
-                      >
-                        <option value="auto">{ui(locale, 'settings.langAuto')}</option>
-                        <option value="zh">{ui(locale, 'settings.langZh')}</option>
-                        <option value="en">{ui(locale, 'settings.langEn')}</option>
-                        <option value="ja">{ui(locale, 'settings.langJa')}</option>
-                        <option value="ko">{ui(locale, 'settings.langKo')}</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
-                        {ui(locale, 'settings.chunkDuration')}
-                      </label>
-                      <BufferedNumberInput
-                        min={30}
-                        max={300}
-                        step={10}
-                        fallback={120}
-                        value={config.asr.chunkSeconds}
-                        onCommit={(sec) =>
-                          void patchAsr({ chunkSeconds: Math.round(sec) }, true)
-                        }
-                        className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs tabular-nums dark:border-white/[0.08] dark:bg-[#0B0E15]"
-                      />
-                    </div>
+                  {/* Essential Business Controls: Language + 2 Key Toggles */}
+                  <div className="pt-1">
+                    <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                      {ui(locale, 'settings.language')}
+                    </label>
+                    <select
+                      value={config.asr.language}
+                      onChange={(e) => void patchAsr({ language: e.target.value }, true)}
+                      className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] focus:border-indigo-400 focus:bg-white focus:outline-none sm:max-w-xs dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
+                    >
+                      <option value="auto">{ui(locale, 'settings.langAuto')}</option>
+                      <option value="zh">{ui(locale, 'settings.langZh')}</option>
+                      <option value="en">{ui(locale, 'settings.langEn')}</option>
+                      <option value="ja">{ui(locale, 'settings.langJa')}</option>
+                      <option value="ko">{ui(locale, 'settings.langKo')}</option>
+                    </select>
                   </div>
                 </div>
 
-                {/* ASR Behavior Toggles */}
-                <div className="mt-5 divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
+                {/* Essential Toggles: Auto-Transcribe & Speaker Diarization */}
+                <div className="mt-4 divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
                   {[
                     {
                       label: ui(locale, 'settings.autoTranscribe'),
@@ -1737,26 +1787,6 @@ export function SettingsPage({
                       label: ui(locale, 'settings.enableDiarization'),
                       checked: config.asr.enableDiarization,
                       onChange: (v: boolean) => void patchAsr({ enableDiarization: v }, true)
-                    },
-                    {
-                      label: ui(locale, 'settings.requestWordTimestamps'),
-                      checked: config.asr.requestVerboseJson,
-                      onChange: (v: boolean) => void patchAsr({ requestVerboseJson: v }, true)
-                    },
-                    {
-                      label: ui(locale, 'settings.enableCorpusPrompt'),
-                      checked: config.asr.enableCorpusPrompt,
-                      onChange: (v: boolean) => void patchAsr({ enableCorpusPrompt: v }, true)
-                    },
-                    {
-                      label: ui(locale, 'settings.enablePostCorrection'),
-                      checked: config.asr.enablePostCorrection,
-                      onChange: (v: boolean) => void patchAsr({ enablePostCorrection: v }, true)
-                    },
-                    {
-                      label: ui(locale, 'settings.enableCrossTrackDedup'),
-                      checked: config.asr.enableCrossTrackDedup,
-                      onChange: (v: boolean) => void patchAsr({ enableCrossTrackDedup: v }, true)
                     }
                   ].map((row) => (
                     <div
@@ -1769,47 +1799,303 @@ export function SettingsPage({
                   ))}
                 </div>
 
-                {/* Test Connection Row */}
-                <div className="mt-5 flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    disabled={testingAsr}
-                    onClick={() => void handleTestAsr()}
-                    className="mr-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-50"
-                  >
-                    {testingAsr ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Zap className="h-3.5 w-3.5" />
-                    )}
-                    <span>
-                      {testingAsr
-                        ? ui(locale, 'settings.testing')
-                        : t(locale, 'action.testConnection')}
-                    </span>
-                  </button>
-
-                  {asrTestResult && (
-                    <div
-                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                        asrTestResult.ok
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/12 dark:text-emerald-300'
-                          : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300'
-                      }`}
+                {/* Test Connection Row + Detected Capability Badges */}
+                <div className="mt-5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={testingAsr}
+                      onClick={() => void handleTestAsr()}
+                      className="mr-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-50"
                     >
-                      {asrTestResult.ok ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      {testingAsr ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        <Zap className="h-3.5 w-3.5" />
                       )}
                       <span>
-                        {asrTestResult.ok
-                          ? ui(locale, 'settings.testOk', { ms: asrTestResult.latencyMs })
-                          : asrTestResult.message}
+                        {testingAsr
+                          ? ui(locale, 'settings.testing')
+                          : t(locale, 'action.testConnection')}
+                      </span>
+                    </button>
+
+                    {asrTestResult?.ok && (
+                      <div className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/12 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>{ui(locale, 'settings.testOk', { ms: asrTestResult.latencyMs })}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Capability Badges on Successful Connection Test */}
+                  {asrTestResult?.ok && asrTestResult.capabilities && (
+                    <div
+                      data-testid="asr-capability-badges"
+                      className="mt-2.5 flex flex-wrap items-center gap-1.5"
+                    >
+                      {asrTestResult.capabilities.protocol && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200/80 bg-indigo-50/80 px-2.5 py-0.5 text-[11px] font-medium text-[#4338CA] dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-200">
+                          {asrTestResult.capabilities.protocol === 'gemini'
+                            ? ui(locale, 'settings.capProtocolGemini')
+                            : ui(locale, 'settings.capProtocolOpenai')}
+                        </span>
+                      )}
+                      {asrTestResult.capabilities.supportsAsyncMeetings && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200/80 bg-emerald-50/80 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          <Check className="h-3 w-3" />
+                          {ui(locale, 'settings.capAsyncMeetings')}
+                        </span>
+                      )}
+                      {asrTestResult.capabilities.supportsDiarization && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-sky-200/80 bg-sky-50/80 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                          {ui(locale, 'settings.capDiarization')}
+                        </span>
+                      )}
+                      {asrTestResult.capabilities.supportsVerboseJson && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-[#475569] dark:border-white/[0.1] dark:bg-[#191E2D] dark:text-slate-300">
+                          {ui(locale, 'settings.capVerboseJson')}
+                        </span>
+                      )}
+                      {typeof asrTestResult.capabilities.maxSyncChunkSec === 'number' &&
+                        asrTestResult.capabilities.maxSyncChunkSec > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#475569] dark:border-white/[0.1] dark:bg-[#191E2D] dark:text-slate-300">
+                            {ui(locale, 'settings.capMaxSyncChunk', {
+                              sec: asrTestResult.capabilities.maxSyncChunkSec
+                            })}
+                          </span>
+                        )}
+                      <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-[#475569] dark:border-white/[0.1] dark:bg-[#191E2D] dark:text-slate-300">
+                        {(config.asr.concurrency ?? 0) === 0
+                          ? ui(locale, 'settings.capAdaptiveConcurrency')
+                          : ui(locale, 'settings.capFixedConcurrency', {
+                              n: config.asr.concurrency
+                            })}
                       </span>
                     </div>
                   )}
+
+                  {/* Full Error Message on Failed Connection Test */}
+                  {asrTestResult && !asrTestResult.ok && (
+                    <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/12 dark:text-rose-300">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <div className="min-w-0 flex-1 break-words whitespace-pre-wrap">
+                        <div className="font-medium">{asrTestResult.message}</div>
+                        {asrTestResult.detail &&
+                          !asrTestResult.message.includes(asrTestResult.detail) && (
+                            <div className="mt-1 font-mono text-[11px] opacity-85">
+                              {asrTestResult.detail}
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
                 </div>
+              </div>
+
+              {/* Collapsible Advanced Compatibility Panel (Collapsed by Default) */}
+              <div className="mr-card rounded-2xl">
+                <button
+                  type="button"
+                  data-testid="asr-advanced-toggle"
+                  aria-expanded={showAdvancedAsr}
+                  onClick={() => setShowAdvancedAsr((v) => !v)}
+                  className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Sliders className="h-4 w-4 shrink-0 text-[#64748B] dark:text-[#94A3B8]" />
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                        {ui(locale, 'settings.asrAdvancedTitle')}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11.5px] text-[#6B7280] dark:text-[#9CA3AF]">
+                        {ui(locale, 'settings.asrAdvancedSubtitle')}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="hidden rounded-lg bg-[#F3F4F6] px-2 py-0.5 font-mono text-[11px] text-[#64748B] sm:inline-block dark:bg-[#1C202B] dark:text-slate-400">
+                      {config.asr.protocol} · {config.asr.asyncMode ?? 'auto'} ·{' '}
+                      {config.asr.chunkSeconds}s
+                    </span>
+                    {showAdvancedAsr ? (
+                      <ChevronDown className="h-4 w-4 text-[#6B7280]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[#6B7280]" />
+                    )}
+                  </div>
+                </button>
+
+                {showAdvancedAsr && (
+                  <div className="space-y-4 border-t border-[#ECEEF2] px-5 py-4 dark:border-white/[0.07]">
+                    {/* Protocol Selector */}
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'settings.asrProtocol')}
+                      </label>
+                      <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
+                        {(
+                          [
+                            {
+                              id: 'auto' as AsrProtocolType,
+                              label: ui(locale, 'settings.protocolAuto')
+                            },
+                            {
+                              id: 'openai' as AsrProtocolType,
+                              label: ui(locale, 'settings.protocolOpenaiShort')
+                            },
+                            {
+                              id: 'gemini' as AsrProtocolType,
+                              label: ui(locale, 'settings.protocolGeminiShort')
+                            }
+                          ] as const
+                        ).map((proto) => (
+                          <button
+                            key={proto.id}
+                            type="button"
+                            data-testid={`asr-protocol-${proto.id}`}
+                            onClick={() => {
+                              setFetchedAsrModels([])
+                              setAsrModelsError(null)
+                              setAsrTestResult(null)
+                              void patchAsr({ protocol: proto.id }, true)
+                            }}
+                            className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
+                              config.asr.protocol === proto.id
+                                ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
+                                : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {proto.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Long-Audio Async Mode */}
+                    <div>
+                      <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                        {ui(locale, 'settings.asrAsyncMode')}
+                      </label>
+                      <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
+                        {(
+                          [
+                            {
+                              id: 'auto' as AsrAsyncMode,
+                              label: ui(locale, 'settings.asrAsyncAuto')
+                            },
+                            {
+                              id: 'always' as AsrAsyncMode,
+                              label: ui(locale, 'settings.asrAsyncAlways')
+                            },
+                            {
+                              id: 'off' as AsrAsyncMode,
+                              label: ui(locale, 'settings.asrAsyncOff')
+                            }
+                          ] as const
+                        ).map((mode) => (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            data-testid={`asr-async-${mode.id}`}
+                            onClick={() => void patchAsr({ asyncMode: mode.id }, true)}
+                            className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
+                              (config.asr.asyncMode ?? 'auto') === mode.id
+                                ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
+                                : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {mode.label}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+                        {ui(locale, 'settings.asrAsyncHint')}
+                      </p>
+                    </div>
+
+                    {/* Sync Chunk Duration & Max Concurrency */}
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                          {ui(locale, 'settings.syncChunkDuration')}
+                        </label>
+                        <BufferedNumberInput
+                          min={15}
+                          max={300}
+                          step={5}
+                          fallback={DEFAULT_ASR_CHUNK_SECONDS}
+                          value={config.asr.chunkSeconds}
+                          onCommit={(sec) =>
+                            void patchAsr({ chunkSeconds: Math.round(sec) }, true)
+                          }
+                          className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 font-mono text-xs tabular-nums dark:border-white/[0.08] dark:bg-[#0B0E15]"
+                        />
+                        <p className="mt-1 text-[11px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+                          {ui(locale, 'settings.syncChunkHint')}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
+                          {ui(locale, 'settings.asrMaxConcurrency')}
+                        </label>
+                        <select
+                          value={String(config.asr.concurrency ?? 0)}
+                          onChange={(e) =>
+                            void patchAsr({ concurrency: Number(e.target.value) }, true)
+                          }
+                          className="w-full rounded-xl border border-[#E2E5EC] bg-[#F8F9FC] px-3 py-2 text-xs text-[#111827] dark:border-white/[0.08] dark:bg-[#0B0E15] dark:text-[#F3F4F6]"
+                        >
+                          <option value="0">{ui(locale, 'settings.asrConcurrencyAuto')}</option>
+                          {[1, 2, 3, 4, 5, 6].map((n) => (
+                            <option key={n} value={String(n)}>
+                              {ui(locale, 'settings.asrConcurrencyFixed', { n })}
+                            </option>
+                          ))}
+                        </select>
+                        <p className="mt-1 text-[11px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+                          {ui(locale, 'settings.asrConcurrencyHint')}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Technical Post-Processing & Compatibility Toggles */}
+                    <div className="divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
+                      {[
+                        {
+                          label: ui(locale, 'settings.requestWordTimestamps'),
+                          checked: config.asr.requestVerboseJson,
+                          onChange: (v: boolean) => void patchAsr({ requestVerboseJson: v }, true)
+                        },
+                        {
+                          label: ui(locale, 'settings.enableCorpusPrompt'),
+                          checked: config.asr.enableCorpusPrompt,
+                          onChange: (v: boolean) => void patchAsr({ enableCorpusPrompt: v }, true)
+                        },
+                        {
+                          label: ui(locale, 'settings.enablePostCorrection'),
+                          checked: config.asr.enablePostCorrection,
+                          onChange: (v: boolean) => void patchAsr({ enablePostCorrection: v }, true)
+                        },
+                        {
+                          label: ui(locale, 'settings.enableCrossTrackDedup'),
+                          checked: config.asr.enableCrossTrackDedup,
+                          onChange: (v: boolean) =>
+                            void patchAsr({ enableCrossTrackDedup: v }, true)
+                        }
+                      ].map((row) => (
+                        <div
+                          key={row.label}
+                          className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300"
+                        >
+                          <span>{row.label}</span>
+                          <ToggleSwitch checked={row.checked} onChange={row.onChange} />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -2703,7 +2989,7 @@ export function SettingsPage({
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                          Meeting Relay v{appInfo?.version ?? '0.4.2'}
+                          Meeting Relay v{appInfo?.version ?? '0.5.0'}
                         </span>
                         <span>·</span>
                         <span className="font-mono text-[11px]">

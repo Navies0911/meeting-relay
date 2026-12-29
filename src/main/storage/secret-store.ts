@@ -192,6 +192,17 @@ export class SecretStore {
     return this.getStatus()
   }
 
+  copy(from: SecretKeyName, to: SecretKeyName): SecretStatus {
+    if (from === to) {
+      return this.getStatus()
+    }
+    const value = this.get(from)
+    if (!value || !value.trim()) {
+      return this.getStatus()
+    }
+    return this.set(to, value)
+  }
+
   private loadEnvelope(): SecretsEnvelope {
     if (!existsSync(this.secretsPath)) {
       return { version: 1, entries: {} }

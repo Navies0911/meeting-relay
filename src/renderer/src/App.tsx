@@ -8,10 +8,13 @@ import {
 import type {
   AppConfig,
   AppInfo,
+  AudioDecodeRequest,
+  AudioDecodeResult,
   DeepPartial,
   DetectedMeetingCandidate,
   DetectorStatus,
   MeetingRecord,
+  MeetingStatus,
   PipelineProgressEvent,
   PromptResponseAction,
   RecordingState,
@@ -47,6 +50,135 @@ const INITIAL_RECORDING_STATE: RecordingState = {
   sysLevel: 0,
   startedAt: null,
   warnings: []
+}
+
+const TERMINAL_MEETING_STATUSES = new Set<MeetingStatus>([
+  'error',
+  'completed',
+  'transcribed',
+  'recorded'
+])
+
+const CLEAR_PIPELINE_EVENT = 'meeting-relay:clear-pipeline'
+
+function encodeMonoPcm16Wav(samples: Float32Array, sampleRate: number): Uint8Array {
+  const numSamples = samples.length
+  const dataBytes = numSamples * 2
+  const buffer = new ArrayBuffer(44 + dataBytes)
+  const view = new DataView(buffer)
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i))
+    }
+  }
+
+  writeAscii(0, 'RIFF')
+  view.setUint32(4, 36 + dataBytes, true)
+  writeAscii(8, 'WAVE')
+  writeAscii(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeAscii(36, 'data')
+  view.setUint32(40, dataBytes, true)
+
+  let offset = 44
+  for (let i = 0; i < numSamples; i++) {
+    const raw = samples[i]
+    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0
+    const int16 =
+      clamped < 0
+        ? Math.max(-32768, Math.round(clamped * 32768))
+        : Math.min(32767, Math.round(clamped * 32767))
+    view.setInt16(offset, int16, true)
+    offset += 2
+  }
+
+  return new Uint8Array(buffer)
+}
+
+async function decodeAudioRequestToWav(request: AudioDecodeRequest): Promise<AudioDecodeResult> {
+  const targetSampleRate =
+    typeof request.targetSampleRate === 'number' &&
+    Number.isFinite(request.targetSampleRate) &&
+    request.targetSampleRate >= 8000 &&
+    request.targetSampleRate <= 96000
+      ? Math.round(request.targetSampleRate)
+      : 16000
+
+  const AudioCtxCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  const OfflineAudioCtxCtor =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext
+
+  if (!AudioCtxCtor || !OfflineAudioCtxCtor) {
+    return {
+      requestId: request.requestId,
+      ok: false,
+      error: 'Web Audio API is unavailable in renderer'
+    }
+  }
+
+  let audioCtx: AudioContext | null = null
+  try {
+    const rawInput = request.audioData as Uint8Array | ArrayBuffer | ArrayLike<number>
+    const rawBytes =
+      rawInput instanceof Uint8Array
+        ? rawInput
+        : rawInput instanceof ArrayBuffer
+          ? new Uint8Array(rawInput)
+          : new Uint8Array(rawInput)
+
+    if (rawBytes.byteLength === 0) {
+      return {
+        requestId: request.requestId,
+        ok: false,
+        error: 'Empty audio input buffer'
+      }
+    }
+
+    audioCtx = new AudioCtxCtor()
+    const decoded = await audioCtx.decodeAudioData(rawBytes.slice().buffer)
+    const durationSec =
+      Number.isFinite(decoded.duration) && decoded.duration > 0
+        ? decoded.duration
+        : decoded.length / Math.max(1, decoded.sampleRate)
+    const targetLength = Math.max(1, Math.ceil(durationSec * targetSampleRate))
+
+    const offlineCtx = new OfflineAudioCtxCtor(1, targetLength, targetSampleRate)
+    const source = offlineCtx.createBufferSource()
+    source.buffer = decoded
+    source.connect(offlineCtx.destination)
+    source.start(0)
+
+    const rendered = await offlineCtx.startRendering()
+    const wavData = encodeMonoPcm16Wav(rendered.getChannelData(0), targetSampleRate)
+
+    return {
+      requestId: request.requestId,
+      ok: true,
+      wavData,
+      durationSec: rendered.duration || durationSec
+    }
+  } catch (err) {
+    return {
+      requestId: request.requestId,
+      ok: false,
+      error: getErrorMessage(err, 'Failed to decode audio via Web Audio API')
+    }
+  } finally {
+    if (audioCtx && audioCtx.state !== 'closed') {
+      await audioCtx.close().catch(() => undefined)
+    }
+  }
 }
 
 function sortMeetingsNewestFirst(list: MeetingRecord[]): MeetingRecord[] {
@@ -90,6 +222,40 @@ export default function App() {
     {}
   )
   const [streamingByMeeting, setStreamingByMeeting] = useState<Record<string, string>>({})
+  // Track jobIds that already emitted terminal ('done' | 'error') or were cancelled so late events never revive stuck UI
+  const terminalJobIdsRef = useRef<Set<string>>(new Set())
+
+  const markJobTerminal = useCallback((jobId?: string) => {
+    if (!jobId) return
+    const set = terminalJobIdsRef.current
+    set.add(jobId)
+    if (set.size > 200) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+  }, [])
+
+  const clearMeetingPipelineState = useCallback(
+    (meetingId: string) => {
+      setPipelineByMeeting((prev) => {
+        const existing = prev[meetingId]
+        if (!existing) return prev
+        if (existing.jobId) {
+          markJobTerminal(existing.jobId)
+        }
+        const copy = { ...prev }
+        delete copy[meetingId]
+        return copy
+      })
+      setStreamingByMeeting((prev) => {
+        if (!(meetingId in prev)) return prev
+        const copy = { ...prev }
+        delete copy[meetingId]
+        return copy
+      })
+    },
+    [markJobTerminal]
+  )
 
   // Action busy flags
   const [recordingBusy, setRecordingBusy] = useState(false)
@@ -239,6 +405,9 @@ export default function App() {
           next[idx] = { ...next[idx], ...meeting }
           return sortMeetingsNewestFirst(next)
         })
+        if (TERMINAL_MEETING_STATUSES.has(meeting.status)) {
+          clearMeetingPipelineState(meeting.id)
+        }
         if (selectedMeetingIdRef.current === meeting.id) {
           setDetailRefreshNonce((n) => n + 1)
         } else if (selectedMeetingIdRef.current === null) {
@@ -254,39 +423,42 @@ export default function App() {
           }
           return next
         })
-        setPipelineByMeeting((prev) => {
-          if (!(meetingId in prev)) return prev
-          const copy = { ...prev }
-          delete copy[meetingId]
-          return copy
-        })
-        setStreamingByMeeting((prev) => {
-          if (!(meetingId in prev)) return prev
-          const copy = { ...prev }
-          delete copy[meetingId]
-          return copy
-        })
+        clearMeetingPipelineState(meetingId)
       }),
 
       events.onPipelineProgress((event) => {
         if (event.stage === 'done' || event.stage === 'error') {
+          markJobTerminal(event.jobId)
           setPipelineByMeeting((prev) => {
+            const current = prev[event.meetingId]
+            if (!current) return prev
+            // Never wipe a newer job's progress if a stale terminal event from an older jobId arrives late
+            if (event.jobId && current.jobId && current.jobId !== event.jobId) {
+              return prev
+            }
             const copy = { ...prev }
             delete copy[event.meetingId]
             return copy
           })
           setDetailRefreshNonce((n) => n + 1)
-        } else {
-          setPipelineByMeeting((prev) => ({
-            ...prev,
-            [event.meetingId]: event
-          }))
+          return
         }
+
+        // Ignore late non-terminal events from a job that already finished, errored, or was cancelled
+        if (event.jobId && terminalJobIdsRef.current.has(event.jobId)) {
+          return
+        }
+
+        setPipelineByMeeting((prev) => ({
+          ...prev,
+          [event.meetingId]: event
+        }))
       }),
 
       events.onSummaryStream((chunk) => {
         if (chunk.done) {
           setStreamingByMeeting((prev) => {
+            if (!(chunk.meetingId in prev)) return prev
             const copy = { ...prev }
             delete copy[chunk.meetingId]
             return copy
@@ -304,10 +476,30 @@ export default function App() {
         if (payload.view) setActiveView(payload.view)
         if (payload.meetingId) setSelectedMeetingId(payload.meetingId)
         if (payload.settingsTab) setSettingsTab(payload.settingsTab)
-      })
+      }),
+
+      ...(events.onDecodeAudioRequest
+        ? [
+            events.onDecodeAudioRequest((request) => {
+              void decodeAudioRequestToWav(request).then((result) => {
+                window.meetingRelay?.pipeline?.respondAudioDecode?.(result)
+              })
+            })
+          ]
+        : [])
     ]
 
+    const handleClearPipelineEvent = (e: Event) => {
+      const meetingId = (e as CustomEvent<{ meetingId?: string }>).detail?.meetingId
+      if (meetingId) {
+        clearMeetingPipelineState(meetingId)
+        setDetailRefreshNonce((n) => n + 1)
+      }
+    }
+    window.addEventListener(CLEAR_PIPELINE_EVENT, handleClearPipelineEvent)
+
     return () => {
+      window.removeEventListener(CLEAR_PIPELINE_EVENT, handleClearPipelineEvent)
       for (const unsub of unsubs) {
         try {
           unsub()
@@ -316,7 +508,7 @@ export default function App() {
         }
       }
     }
-  }, [])
+  }, [clearMeetingPipelineState, markJobTerminal])
 
   // Refresh config & secret status whenever navigating into Settings so tray/detector edits reflect immediately
   useEffect(() => {

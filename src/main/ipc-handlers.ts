@@ -289,6 +289,13 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
     return secretStore.delete(key)
   })
 
+  ipcMain.handle(
+    IPC_CHANNELS.SECRETS_COPY,
+    (_event, from: SecretKeyName, to: SecretKeyName): SecretStatus => {
+      return secretStore.copy(from, to)
+    }
+  )
+
   // --- App, Storage & OS Utilities ---
 
   ipcMain.handle(IPC_CHANNELS.APP_GET_INFO, (): AppInfo => {
@@ -496,8 +503,12 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       const shouldAutoTranscribe =
         options?.autoTranscribe !== undefined ? options.autoTranscribe : cfg.asr.autoTranscribe
       if (shouldAutoTranscribe && isAsrConfiguredForAutoTranscribe(cfg, secretStore)) {
-        void pipelineManager.transcribe({ meetingId: record.id }).catch(() => {
-          // PipelineManager already persists error state and emits progress events.
+        void pipelineManager.transcribe({ meetingId: record.id }).catch((err) => {
+          console.error(
+            '[meeting-relay:pipeline]',
+            `Auto-transcribe failed after audio import (${record.id}):`,
+            err instanceof Error ? err.message : String(err)
+          )
         })
       }
 

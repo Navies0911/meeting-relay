@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { extname, join } from 'node:path'
 import type {
+  AsrCapabilities,
   AsrProtocolType,
   AudioTrackType,
   ConnectionTestResult,
@@ -6,10 +10,27 @@ import type {
   ModelListResult,
   ModelOption
 } from '@shared/types'
+import { decodeAudioFileToWavBuffer, type AudioDecodeFallback } from './audio-decoder'
 import type { RawAsrSegment } from './transcript-postprocess'
-import { type AudioChunk, encodeWavPcm16 } from './wav-chunker'
+import {
+  type AudioChunk,
+  chunkWavBuffer,
+  encodeWavPcm16,
+  resplitAudioChunk
+} from './wav-chunker'
 
 export type FetchLike = typeof fetch
+
+export interface EndpointCapabilities {
+  resolvedProtocol?: 'openai' | 'gemini'
+  supportsAsyncMeetings?: boolean
+  supportsVerboseJson?: boolean
+  supportsResponseFormatParam?: boolean
+  supportsDiarizeParam?: boolean
+  supportsPromptParam?: boolean
+  supportsTemperatureParam?: boolean
+  maxSyncChunkSec?: number
+}
 
 export interface AsrRequestConfig {
   protocol?: AsrProtocolType
@@ -22,18 +43,57 @@ export interface AsrRequestConfig {
   customVocabulary?: string[]
   customHeaders?: Record<string, string>
   requestVerboseJson?: boolean
-  /** Request speaker diarization when supported by the model (e.g. gemini-transcribe-1). */
+  /** Request speaker diarization when supported by the model (e.g. gemini-transcribe-1, Qwen3-ASR). */
   enableDiarization?: boolean
   locale?: LocaleCode
   timeoutMs?: number
   maxRetries?: number
   signal?: AbortSignal
+  /** Invoked immediately on HTTP 429 so adaptive concurrency pools can throttle cleanly. */
+  onRateLimit?: (retryAfterMs: number) => void
+  /** Optional source file path for non-WAV 413 decode+resplit recovery. */
+  sourceFilePath?: string
+  /** Optional renderer Web Audio fallback decoder for non-WAV 413 recovery when ffmpeg is missing. */
+  decodeFallback?: AudioDecodeFallback
 }
+
+export interface AsyncMeetingProgress {
+  jobId: string
+  status: string
+  stage?: string
+  /** Normalized progress in 0..1 when reported by upstream. */
+  progress?: number
+  message?: string
+}
+
+export interface AsyncMeetingTranscribeRequest extends AsrRequestConfig {
+  fileBuffer: Buffer
+  fileName: string
+  mimeType: string
+  track: AudioTrackType
+  /** Optional context string (defaults to `prompt` when omitted). */
+  context?: string
+  /** Initial polling delay in ms (default 2000). */
+  pollInitialDelayMs?: number
+  /** Max polling delay in ms (default 4000). */
+  pollMaxDelayMs?: number
+  /** Max total async wait time in ms (default 45 minutes). */
+  maxTotalWaitMs?: number
+  /** Max stall time without status/stage/progress change in ms (default 8 minutes). */
+  maxStallWaitMs?: number
+  onProgress?: (info: AsyncMeetingProgress) => void
+}
+
+export type AsyncMeetingTranscribeResult =
+  | { supported: true; jobId: string; segments: RawAsrSegment[] }
+  | { supported: false; statusCode: number; reason: string }
 
 export interface AsrClientOptions {
   fetchImpl?: FetchLike
   /** Override base retry delay in ms (useful for fast deterministic unit tests). */
   baseRetryDelayMs?: number
+  /** Override 429 retry base delay in ms (default 2000 in prod, or `baseRetryDelayMs` when explicitly supplied). */
+  rateLimitBaseDelayMs?: number
 }
 
 export interface AsrTestClientOptions {
@@ -55,47 +115,137 @@ export interface AsrModelListClientOptions {
   signal?: AbortSignal
 }
 
+interface HttpTextResponse {
+  ok: boolean
+  status: number
+  headers: Headers
+  bodyText: string
+}
+
 interface WhisperVerboseSegment {
-  start?: number
-  end?: number
+  start?: number | string
+  end?: number | string
+  start_sec?: number | string
+  end_sec?: number | string
+  startSec?: number | string
+  endSec?: number | string
+  start_time?: number | string
+  end_time?: number | string
   text?: string
-  speaker?: string
+  speaker?: unknown
+  speaker_id?: unknown
+  speaker_label?: unknown
+  speaker_tag?: unknown
   avg_logprob?: number
   no_speech_prob?: number
 }
 
-interface WhisperResponseJson {
+interface WhisperWordItem {
+  word?: string
   text?: string
-  segments?: WhisperVerboseSegment[]
+  start?: number | string
+  end?: number | string
+  speaker?: unknown
+  speaker_id?: unknown
+  speaker_label?: unknown
+  speaker_tag?: unknown
 }
 
-interface GeminiWordAnnotation {
+interface WhisperResponseJson {
+  text?: string
+  markdown?: string
+  segments?: WhisperVerboseSegment[]
+  words?: WhisperWordItem[]
+}
+
+interface WordAnnotation {
   startSec: number
   endSec: number
   text: string
   speaker?: string
 }
 
+interface OpenAiFormParams {
+  format: 'verbose_json' | 'json' | 'none'
+  includeDiarize: boolean
+  includePrompt: boolean
+  includeTemperature: boolean
+}
+
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
-const DEFAULT_TIMEOUT_MS = 180_000
+const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_TEST_TIMEOUT_MS = 25_000
 const DEFAULT_MODELS_TIMEOUT_MS = 20_000
+const DEFAULT_POLL_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RETRIES = 3
+const MAX_TIMEOUT_RETRIES = 1
+const MAX_RETRY_AFTER_MS = 60_000
+const DEFAULT_ASYNC_POLL_INITIAL_MS = 2_000
+const DEFAULT_ASYNC_POLL_MAX_MS = 4_000
+const DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS = 45 * 60_000
+const DEFAULT_ASYNC_MAX_STALL_WAIT_MS = 8 * 60_000
+const MAX_RESPLIT_DEPTH = 3
+
+function isWhisperCppInferenceUrl(baseUrl: string): boolean {
+  return baseUrl.trim().replace(/\/+$/, '').toLowerCase().endsWith('/inference')
+}
+
+/**
+ * Normalizes an OpenAI-compatible ASR Base URL into its API base (e.g. `https://api.io-ai.tech/v1`).
+ * Seamlessly accepts bare hosts (`https://api.io-ai.tech`), `/v1`, `/v1/audio/transcriptions`,
+ * `/v1/meetings/transcribe`, `/v1/chat/completions`, or `/v1/models`.
+ */
+export function resolveOpenAiApiBase(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    throw new Error('ASR Base URL is required')
+  }
+  const stripped = trimmed
+    .replace(/\/audio\/transcriptions$/i, '')
+    .replace(/\/meetings\/transcribe$/i, '')
+    .replace(/\/meetings$/i, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/models$/i, '')
+    .replace(/\/inference$/i, '')
+    .replace(/\/+$/, '')
+
+  try {
+    const parsed = new URL(stripped)
+    if (!parsed.pathname || parsed.pathname === '/') {
+      return `${stripped}/v1`
+    }
+  } catch {
+    // Non-standard URL string; preserve stripped form as-is
+  }
+  return stripped
+}
 
 /**
  * Resolves the OpenAI-compatible transcription endpoint.
- * Appends `/audio/transcriptions` unless the URL already ends with `/audio/transcriptions` or `/inference`.
+ * Preserves whisper.cpp `/inference`; otherwise normalizes bare host / `/v1` / endpoint paths
+ * into `<apiBase>/audio/transcriptions`.
  */
 export function resolveAsrEndpoint(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '')
   if (!trimmed) {
     throw new Error('ASR Base URL is required')
   }
-  const lower = trimmed.toLowerCase()
-  if (lower.endsWith('/audio/transcriptions') || lower.endsWith('/inference')) {
+  if (trimmed.toLowerCase().endsWith('/inference')) {
     return trimmed
   }
-  return `${trimmed}/audio/transcriptions`
+  return `${resolveOpenAiApiBase(trimmed)}/audio/transcriptions`
+}
+
+export function resolveAsyncMeetingsTranscribeEndpoint(baseUrl: string): string {
+  return `${resolveOpenAiApiBase(baseUrl)}/meetings/transcribe`
+}
+
+export function resolveAsyncMeetingStatusEndpoint(baseUrl: string, jobId: string): string {
+  return `${resolveOpenAiApiBase(baseUrl)}/meetings/${encodeURIComponent(jobId)}?include_text=true`
+}
+
+export function resolveAsyncMeetingsListEndpoint(baseUrl: string): string {
+  return `${resolveOpenAiApiBase(baseUrl)}/meetings`
 }
 
 export function resolveOpenAiModelsEndpoint(baseUrl: string): string {
@@ -103,14 +253,7 @@ export function resolveOpenAiModelsEndpoint(baseUrl: string): string {
   if (!trimmed) {
     throw new Error('Base URL is required')
   }
-  const stripped = trimmed
-    .replace(/\/audio\/transcriptions$/i, '')
-    .replace(/\/chat\/completions$/i, '')
-    .replace(/\/inference$/i, '')
-  if (stripped.toLowerCase().endsWith('/models')) {
-    return stripped
-  }
-  return `${stripped}/models`
+  return `${resolveOpenAiApiBase(trimmed)}/models`
 }
 
 export function resolveGeminiApiBase(baseUrl: string): string {
@@ -120,6 +263,9 @@ export function resolveGeminiApiBase(baseUrl: string): string {
   }
   const stripped = trimmed
     .replace(/\/openai$/i, '')
+    .replace(/\/audio\/transcriptions$/i, '')
+    .replace(/\/meetings\/transcribe$/i, '')
+    .replace(/\/meetings$/i, '')
     .replace(/\/interactions$/i, '')
     .replace(/\/models$/i, '')
     .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/i, '')
@@ -174,6 +320,37 @@ export function isGeminiTranscribeModel(model: string): boolean {
   return normalizeGeminiModelId(model).toLowerCase().includes('transcribe')
 }
 
+export function isGeminiModelName(model?: string): boolean {
+  if (!model) return false
+  return normalizeGeminiModelId(model).toLowerCase().startsWith('gemini-')
+}
+
+/**
+ * Infers concrete ASR protocol (`'openai'` or `'gemini'`) from `protocol`, `baseUrl`, and `model`.
+ */
+export function inferAsrProtocol(
+  protocol: AsrProtocolType | undefined,
+  baseUrl: string,
+  model?: string
+): 'openai' | 'gemini' {
+  if (protocol === 'openai' || protocol === 'gemini') {
+    return protocol
+  }
+  const lowerUrl = baseUrl.trim().toLowerCase()
+  if (
+    lowerUrl.includes('generativelanguage.googleapis.com') ||
+    lowerUrl.includes(':generatecontent') ||
+    lowerUrl.includes(':streamgeneratecontent') ||
+    /\/interactions(?:\/|$|\?)/.test(lowerUrl)
+  ) {
+    return 'gemini'
+  }
+  if (isGeminiModelName(model)) {
+    return 'gemini'
+  }
+  return 'openai'
+}
+
 export function mapLanguageToBcp47(language?: string): string | null {
   const raw = language?.trim()
   if (!raw || raw.toLowerCase() === 'auto') {
@@ -214,6 +391,14 @@ export function isLocalEndpointUrl(url: string): boolean {
   }
 }
 
+export function isTimeoutError(error: unknown): boolean {
+  if (!error) return false
+  if (error instanceof DOMException && error.name === 'TimeoutError') return true
+  if (error instanceof Error && error.name === 'TimeoutError') return true
+  if (error instanceof Error && error.message.toLowerCase().includes('timed out')) return true
+  return false
+}
+
 export function isAbortError(error: unknown): boolean {
   if (!error) return false
   if (error instanceof DOMException && error.name === 'AbortError') return true
@@ -221,16 +406,28 @@ export function isAbortError(error: unknown): boolean {
   return false
 }
 
+function buildCapabilityKey(baseUrl: string, model: string): string {
+  let normalizedBase = baseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  if (normalizedBase) {
+    try {
+      normalizedBase = resolveOpenAiApiBase(baseUrl).toLowerCase()
+    } catch {
+      // Keep trimmed lowercase fallback
+    }
+  }
+  return `${normalizedBase}|${model.trim().toLowerCase()}`
+}
+
 function parseRetryAfterMs(headerValue: string | null): number | null {
   if (!headerValue) return null
   const trimmed = headerValue.trim()
   const numericSec = Number(trimmed)
   if (Number.isFinite(numericSec) && numericSec >= 0) {
-    return Math.min(15_000, Math.round(numericSec * 1000))
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(numericSec * 1000))
   }
   const dateMs = Date.parse(trimmed)
   if (!Number.isNaN(dateMs)) {
-    return Math.min(15_000, Math.max(0, dateMs - Date.now()))
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, dateMs - Date.now()))
   }
   return null
 }
@@ -239,7 +436,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve()
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new DOMException('The operation was aborted.', 'AbortError'))
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
       return
     }
     const timer = setTimeout(() => {
@@ -248,7 +445,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms)
     const onAbort = (): void => {
       clearTimeout(timer)
-      reject(new DOMException('The operation was aborted.', 'AbortError'))
+      reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
   })
@@ -283,6 +480,40 @@ function createCombinedSignal(
       externalSignal?.removeEventListener('abort', onExternalAbort)
     }
   }
+}
+
+/**
+ * Reads `response.text()` while respecting `signal` even for slow/stalled streams or mock Responses.
+ */
+async function readResponseTextAbortable(response: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => undefined)
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+  }
+  return new Promise<string>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      void response.body?.cancel().catch(() => undefined)
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    response.text().then(
+      (text) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(text)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
 }
 
 function buildAuthHeaders(
@@ -357,20 +588,20 @@ function extractApiErrorMessage(rawBody: string, status: number): string {
   }
   try {
     const parsed = JSON.parse(trimmed) as {
-      error?: { message?: string } | string
+      error?: { message?: string; detail?: string } | string
       message?: string
       detail?: string
     }
     if (typeof parsed.error === 'string' && parsed.error.trim()) {
       return parsed.error.trim()
     }
-    if (
-      parsed.error &&
-      typeof parsed.error === 'object' &&
-      typeof parsed.error.message === 'string' &&
-      parsed.error.message.trim()
-    ) {
-      return parsed.error.message.trim()
+    if (parsed.error && typeof parsed.error === 'object') {
+      if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+        return parsed.error.message.trim()
+      }
+      if (typeof parsed.error.detail === 'string' && parsed.error.detail.trim()) {
+        return parsed.error.detail.trim()
+      }
     }
     if (typeof parsed.message === 'string' && parsed.message.trim()) {
       return parsed.message.trim()
@@ -384,26 +615,75 @@ function extractApiErrorMessage(rawBody: string, status: number): string {
   return trimmed.length > 300 ? `${trimmed.slice(0, 300)}…` : trimmed
 }
 
+function sanitizeDiagnosticDetail(detail: string, status: number): string {
+  const cleaned = detail.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned || cleaned.toLowerCase() === `http ${status}`) {
+    return ''
+  }
+  return cleaned.length > 280 ? `${cleaned.slice(0, 280)}…` : cleaned
+}
+
 function formatAsrHttpDiagnostic(
   status: number,
   detail: string,
-  protocol: AsrProtocolType = 'openai'
+  protocol: 'openai' | 'gemini' = 'openai'
 ): string {
+  const cleanDetail = sanitizeDiagnosticDetail(detail, status)
   if (status === 401 || status === 403) {
-    return `认证失败 (HTTP ${status})：请检查 ASR API Key 或请求头是否正确。/ Auth failed: check ASR API key.`
+    return cleanDetail
+      ? `认证失败 (HTTP ${status})：${cleanDetail}（请检查 ASR API Key 或请求头）/ Auth failed.`
+      : `认证失败 (HTTP ${status})：请检查 ASR API Key 或请求头是否正确。/ Auth failed: check ASR API key.`
   }
   if (status === 404) {
-    return protocol === 'gemini'
-      ? `接口或模型不存在 (HTTP 404)：请检查 Gemini Base URL（如 https://generativelanguage.googleapis.com/v1beta 或自定义代理地址）与模型名称（如 gemini-transcribe-1）。/ Gemini endpoint or model not found.`
+    if (protocol === 'gemini') {
+      return cleanDetail
+        ? `接口或模型不存在 (HTTP 404)：${cleanDetail}（请检查 Gemini Base URL 与模型名称）/ Gemini endpoint or model not found.`
+        : `接口或模型不存在 (HTTP 404)：请检查 Gemini Base URL（如 https://generativelanguage.googleapis.com/v1beta 或自定义代理地址）与模型名称（如 gemini-transcribe-1）。/ Gemini endpoint or model not found.`
+    }
+    return cleanDetail
+      ? `接口或模型不存在 (HTTP 404)：${cleanDetail}（请检查 Base URL 与 Model 名称）/ Endpoint or model not found.`
       : `接口或模型不存在 (HTTP 404)：请检查 Base URL（应兼容 /audio/transcriptions）与 Model 名称。/ Endpoint or model not found.`
   }
   if (status === 429) {
-    return `请求限流或配额不足 (HTTP 429)：请稍后重试或检查账户余额。/ Rate limited or quota exceeded.`
+    return cleanDetail
+      ? `请求限流或配额不足 (HTTP 429)：${cleanDetail} / Rate limited or quota exceeded.`
+      : `请求限流或配额不足 (HTTP 429)：请稍后重试或检查账户余额。/ Rate limited or quota exceeded.`
   }
   if (status >= 500) {
-    return `服务端异常 (HTTP ${status})：${detail}`
+    return `服务端异常 (HTTP ${status})：${cleanDetail || detail}`
   }
-  return `请求失败 (HTTP ${status})：${detail}`
+  return `请求失败 (HTTP ${status})：${cleanDetail || detail}`
+}
+
+function isPayloadOrDurationLimitError(status: number, detail: string): boolean {
+  if (status === 413) {
+    return true
+  }
+  if (status === 400 || status === 422) {
+    return /120[\s-]*sec|exceeds?.*(?:limit|max|duration|length|size|second)|too\s+(?:large|long)|maximum\s+(?:duration|length|size|file)|audio\s+(?:is\s+)?(?:too\s+long|exceeds|duration\s+exceeds)|duration\s+limit|payload\s+too\s+large|content\s+too\s+large/i.test(
+      detail
+    )
+  }
+  return false
+}
+
+function computeResplitTargetSec(detail: string, currentDurationSec: number): number {
+  const secMatch = /(\d{2,4})\s*[-]?\s*(?:seconds?|secs?|s\b)/i.exec(detail)
+  let target: number
+  if (secMatch) {
+    const serverLimit = Number(secMatch[1])
+    if (Number.isFinite(serverLimit) && serverLimit >= 20 && serverLimit <= 600) {
+      target = Math.floor(serverLimit * 0.75)
+      if (currentDurationSec > 0 && target >= currentDurationSec * 0.95) {
+        target = Math.floor(currentDurationSec * 0.5)
+      }
+    } else {
+      target = Math.floor((currentDurationSec > 0 ? currentDurationSec : 60) * 0.5)
+    }
+  } else {
+    target = Math.floor((currentDurationSec > 0 ? currentDurationSec : 60) * 0.5)
+  }
+  return Math.max(15, target)
 }
 
 function createTestWavBuffer(): Buffer {
@@ -444,20 +724,79 @@ function parseSecondsValue(val: unknown): number | null {
   return null
 }
 
-function formatDiarizedSpeaker(raw: unknown, locale: LocaleCode = 'zh-CN'): string | undefined {
+function isExplicitZeroBasedSpeakerLabel(raw: unknown): boolean {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.trunc(raw) === 0
+  }
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  if (/^(?:(?:spk|speaker|说话人|发言人)[\s:_-]*)?0+$/i.test(trimmed)) {
+    return true
+  }
+  if (/^spk[\s:_-]*\d+$/i.test(trimmed)) {
+    return true
+  }
+  if (/^speaker_\d+$/i.test(trimmed)) {
+    return true
+  }
+  if (/^(?:speaker[\s:_-]*)?0\d+$/i.test(trimmed)) {
+    return true
+  }
+  return false
+}
+
+function detectZeroBasedSpeakers(rawSpeakers: readonly unknown[]): boolean | undefined {
+  for (const s of rawSpeakers) {
+    if (isExplicitZeroBasedSpeakerLabel(s)) {
+      return true
+    }
+  }
+  return undefined
+}
+
+/**
+ * Normalizes diarized speaker labels without 0-based/1-based collisions:
+ * - 0-based labels (`SPEAKER_00`, `SPEAKER_01`, `spk_0`, `spk_1`, `0`) shift +1 (`说话人 1`, `说话人 2`)
+ * - 1-based labels (`Speaker 1`, `Speaker 2`, numeric `1`, `2`) stay 1-based unless `zeroBased === true`
+ */
+export function formatDiarizedSpeaker(
+  raw: unknown,
+  locale: LocaleCode = 'zh-CN',
+  zeroBased?: boolean
+): string | undefined {
   if (raw === undefined || raw === null) return undefined
   const isEn = locale === 'en-US'
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const num = raw <= 0 ? raw + 1 : raw
-    return isEn ? `Speaker ${num}` : `说话人 ${num}`
+    const intVal = Math.trunc(raw)
+    if (intVal < 0) return undefined
+    const displayNum = zeroBased === true || intVal === 0 ? intVal + 1 : intVal
+    return isEn ? `Speaker ${displayNum}` : `说话人 ${displayNum}`
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (!trimmed) return undefined
-    const spkMatch = /^(?:spk|speaker)[\s:_-]*(\d+)$/i.exec(trimmed)
+
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed)
+      const isZeroBased = zeroBased ?? (n === 0 || /^0\d+$/.test(trimmed))
+      const displayNum = isZeroBased ? n + 1 : Math.max(1, n)
+      return isEn ? `Speaker ${displayNum}` : `说话人 ${displayNum}`
+    }
+
+    const spkMatch = /^(spk|speaker|说话人|发言人)([\s:_-]*)(\d+)$/i.exec(trimmed)
     if (spkMatch) {
-      const n = Number(spkMatch[1])
-      const displayNum = trimmed.toLowerCase().startsWith('spk') ? n + 1 : Math.max(1, n)
+      const prefix = spkMatch[1].toLowerCase()
+      const sep = spkMatch[2]
+      const digits = spkMatch[3]
+      const n = Number(digits)
+      const isZeroBased =
+        zeroBased ??
+        (prefix === 'spk' ||
+          (prefix === 'speaker' && sep === '_') ||
+          n === 0 ||
+          /^0\d+$/.test(digits))
+      const displayNum = isZeroBased ? n + 1 : Math.max(1, n)
       return isEn ? `Speaker ${displayNum}` : `说话人 ${displayNum}`
     }
     return trimmed
@@ -476,7 +815,9 @@ function joinTranscriptTokens(tokens: string[]): string {
     }
     const prevChar = out[out.length - 1]
     const nextChar = tok[0]
-    const isPrevCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？、；：（）【】《》“”‘’]/.test(prevChar)
+    const isPrevCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？、；：（）【】《》“”‘’]/.test(
+      prevChar
+    )
     const isNextCjkOrPunct =
       /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af,.;:!?，。！？、；：)\]}'"）】》”’]/.test(nextChar)
     out += isPrevCjk || isNextCjkOrPunct ? tok : ` ${tok}`
@@ -484,10 +825,11 @@ function joinTranscriptTokens(tokens: string[]): string {
   return out.trim()
 }
 
-function groupGeminiWordAnnotations(
-  words: GeminiWordAnnotation[],
-  chunk: AudioChunk,
-  track: AudioTrackType
+function groupWordAnnotations(
+  words: WordAnnotation[],
+  offsetSec: number,
+  track: AudioTrackType,
+  rms?: number
 ): RawAsrSegment[] {
   if (words.length === 0) return []
   const segments: RawAsrSegment[] = []
@@ -500,12 +842,12 @@ function groupGeminiWordAnnotations(
     const text = joinTranscriptTokens(curTokens)
     if (!text) return
     segments.push({
-      startSec: Number((chunk.offsetSec + Math.max(0, curStart)).toFixed(3)),
-      endSec: Number((chunk.offsetSec + Math.max(curStart, curEnd)).toFixed(3)),
+      startSec: Number((offsetSec + Math.max(0, curStart)).toFixed(3)),
+      endSec: Number((offsetSec + Math.max(curStart, curEnd)).toFixed(3)),
       track,
       speaker: curSpeaker,
       text,
-      rms: chunk.rms
+      rms
     })
     curTokens = []
   }
@@ -543,7 +885,7 @@ function groupGeminiWordAnnotations(
 function extractGeminiWordAnnotations(
   parsed: Record<string, unknown>,
   locale: LocaleCode
-): GeminiWordAnnotation[] {
+): WordAnnotation[] {
   const rawArrays: unknown[][] = []
   if (Array.isArray(parsed.annotations)) {
     rawArrays.push(parsed.annotations)
@@ -573,8 +915,15 @@ function extractGeminiWordAnnotations(
     }
   }
 
-  const out: GeminiWordAnnotation[] = []
+  const out: WordAnnotation[] = []
   for (const arr of rawArrays) {
+    const rawSpeakers = arr.map((item) => {
+      if (!item || typeof item !== 'object') return undefined
+      const rec = item as Record<string, unknown>
+      return rec.speaker_tag ?? rec.speakerTag ?? rec.speaker_label ?? rec.speakerLabel ?? rec.speaker
+    })
+    const zeroBased = detectZeroBasedSpeakers(rawSpeakers)
+
     for (const item of arr) {
       if (!item || typeof item !== 'object') continue
       const rec = item as Record<string, unknown>
@@ -603,7 +952,8 @@ function extractGeminiWordAnnotations(
         ) ?? startSec
       const speaker = formatDiarizedSpeaker(
         rec.speaker_tag ?? rec.speakerTag ?? rec.speaker_label ?? rec.speakerLabel ?? rec.speaker,
-        locale
+        locale,
+        zeroBased
       )
       out.push({ startSec, endSec: Math.max(startSec, endSec), text, speaker })
     }
@@ -664,9 +1014,11 @@ function extractGeminiResponseText(parsed: Record<string, unknown>): string {
 
 function parseDiarizedOrPlainTextLines(
   rawText: string,
-  chunk: AudioChunk,
+  offsetSec: number,
+  durationSec: number,
   track: AudioTrackType,
-  locale: LocaleCode
+  locale: LocaleCode,
+  rms?: number
 ): RawAsrSegment[] {
   const cleaned = rawText.trim()
   if (!cleaned) return []
@@ -676,40 +1028,49 @@ function parseDiarizedOrPlainTextLines(
     .map((l) => l.trim())
     .filter(Boolean)
 
-  const parsedLines: Array<{ startSec?: number; speaker?: string; text: string }> = []
+  const rawMatches: Array<{ startSec?: number; rawSpeaker?: string; text: string }> = []
   let hasStructuredLine = false
 
   for (const line of lines) {
-    // Match optional leading [MM:SS] or [HH:MM:SS], optional speaker label (Speaker 1:, spk:0:, 说话人 1：)
+    // Match optional leading [MM:SS] or [HH:MM:SS], optional speaker label (Speaker 1:, SPEAKER_00:, spk:0:, 说话人 1：)
     const match =
       /^(?:\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*)?(?:((?:speaker|spk|说话人|发言人)[\s:_-]*\d+)\s*[:：]\s*)?(.+)$/i.exec(
         line
       )
     if (!match) continue
     const ts = match[1] ? parseSecondsValue(match[1]) : null
-    const spk = match[2] ? formatDiarizedSpeaker(match[2], locale) : undefined
+    const rawSpk = match[2] ? match[2].trim() : undefined
     const body = match[3].trim()
     if (!body) continue
-    if (ts !== null || spk !== undefined) {
+    if (ts !== null || rawSpk !== undefined) {
       hasStructuredLine = true
     }
-    parsedLines.push({
+    rawMatches.push({
       startSec: ts ?? undefined,
-      speaker: spk,
+      rawSpeaker: rawSpk,
       text: body
     })
   }
+
+  const zeroBased = detectZeroBasedSpeakers(rawMatches.map((m) => m.rawSpeaker))
+  const parsedLines = rawMatches.map((m) => ({
+    startSec: m.startSec,
+    speaker: m.rawSpeaker ? formatDiarizedSpeaker(m.rawSpeaker, locale, zeroBased) : undefined,
+    text: m.text
+  }))
+
+  const safeDuration = Math.max(0, durationSec)
 
   if (!hasStructuredLine || parsedLines.length <= 1) {
     const first = parsedLines[0]
     return [
       {
-        startSec: chunk.offsetSec,
-        endSec: Number((chunk.offsetSec + chunk.durationSec).toFixed(3)),
+        startSec: offsetSec,
+        endSec: Number((offsetSec + safeDuration).toFixed(3)),
         track,
         speaker: first?.speaker,
         text: first ? first.text : cleaned,
-        rms: chunk.rms
+        rms
       }
     ]
   }
@@ -718,9 +1079,9 @@ function parseDiarizedOrPlainTextLines(
   const totalChars = parsedLines.reduce((acc, l) => acc + Math.max(1, l.text.length), 0)
   let charCursor = 0
   return parsedLines.map((line, idx) => {
-    const fallbackStart = (charCursor / Math.max(1, totalChars)) * chunk.durationSec
+    const fallbackStart = (charCursor / Math.max(1, totalChars)) * safeDuration
     charCursor += Math.max(1, line.text.length)
-    const fallbackEnd = (charCursor / Math.max(1, totalChars)) * chunk.durationSec
+    const fallbackEnd = (charCursor / Math.max(1, totalChars)) * safeDuration
     const localStart = line.startSec !== undefined ? line.startSec : fallbackStart
     const nextLineStart = parsedLines[idx + 1]?.startSec
     const localEnd =
@@ -728,13 +1089,17 @@ function parseDiarizedOrPlainTextLines(
         ? nextLineStart
         : Math.max(localStart + 0.5, fallbackEnd)
 
+    const boundedStart = safeDuration > 0 ? Math.min(safeDuration, localStart) : localStart
+    const boundedEnd =
+      safeDuration > 0 ? Math.min(safeDuration, Math.max(boundedStart, localEnd)) : Math.max(boundedStart, localEnd)
+
     return {
-      startSec: Number((chunk.offsetSec + Math.min(chunk.durationSec, localStart)).toFixed(3)),
-      endSec: Number((chunk.offsetSec + Math.min(chunk.durationSec, Math.max(localStart, localEnd))).toFixed(3)),
+      startSec: Number((offsetSec + boundedStart).toFixed(3)),
+      endSec: Number((offsetSec + boundedEnd).toFixed(3)),
       track,
       speaker: line.speaker,
       text: line.text,
-      rms: chunk.rms
+      rms
     }
   })
 }
@@ -764,13 +1129,149 @@ function buildGeminiMultimodalTranscriptionPrompt(config: AsrRequestConfig): str
   return lines.join('\n')
 }
 
+function parseSegmentsArray(
+  rawSegments: WhisperVerboseSegment[],
+  offsetSec: number,
+  fallbackDurationSec: number,
+  track: AudioTrackType,
+  locale: LocaleCode,
+  rms?: number
+): RawAsrSegment[] {
+  const rawSpeakers = rawSegments.map(
+    (s) => s.speaker ?? s.speaker_id ?? s.speaker_label ?? s.speaker_tag
+  )
+  const zeroBased = detectZeroBasedSpeakers(rawSpeakers)
+
+  const results: RawAsrSegment[] = []
+  for (const seg of rawSegments) {
+    const text = typeof seg.text === 'string' ? seg.text.trim() : ''
+    if (!text) continue
+    if (typeof seg.no_speech_prob === 'number' && seg.no_speech_prob > 0.92 && text.length < 6) {
+      continue
+    }
+    const localStart =
+      parseSecondsValue(seg.start ?? seg.startSec ?? seg.start_sec ?? seg.start_time) ?? 0
+    const parsedEnd = parseSecondsValue(seg.end ?? seg.endSec ?? seg.end_sec ?? seg.end_time)
+    const localEnd =
+      parsedEnd !== null
+        ? Math.max(localStart, parsedEnd)
+        : Math.max(localStart, fallbackDurationSec)
+
+    const confidence =
+      typeof seg.avg_logprob === 'number' && Number.isFinite(seg.avg_logprob)
+        ? Math.max(0, Math.min(1, Math.exp(seg.avg_logprob)))
+        : undefined
+
+    const speaker = formatDiarizedSpeaker(
+      seg.speaker ?? seg.speaker_id ?? seg.speaker_label ?? seg.speaker_tag,
+      locale,
+      zeroBased
+    )
+
+    results.push({
+      startSec: Number((offsetSec + localStart).toFixed(3)),
+      endSec: Number((offsetSec + localEnd).toFixed(3)),
+      track,
+      speaker,
+      text,
+      confidence,
+      rms
+    })
+  }
+  return results
+}
+
+function parseWordsArray(
+  rawWords: WhisperWordItem[],
+  offsetSec: number,
+  track: AudioTrackType,
+  locale: LocaleCode,
+  rms?: number
+): RawAsrSegment[] {
+  const rawSpeakers = rawWords.map(
+    (w) => w.speaker ?? w.speaker_id ?? w.speaker_label ?? w.speaker_tag
+  )
+  const zeroBased = detectZeroBasedSpeakers(rawSpeakers)
+
+  const annotations: WordAnnotation[] = []
+  for (const item of rawWords) {
+    const text = typeof item.word === 'string'
+      ? item.word.trim()
+      : typeof item.text === 'string'
+        ? item.text.trim()
+        : ''
+    if (!text) continue
+    const startSec = parseSecondsValue(item.start) ?? 0
+    const endSec = Math.max(startSec, parseSecondsValue(item.end) ?? startSec)
+    const speaker = formatDiarizedSpeaker(
+      item.speaker ?? item.speaker_id ?? item.speaker_label ?? item.speaker_tag,
+      locale,
+      zeroBased
+    )
+    annotations.push({ startSec, endSec, text, speaker })
+  }
+  return groupWordAnnotations(annotations, offsetSec, track, rms)
+}
+
 export class AsrClient {
   private readonly fetchImpl: FetchLike
   private readonly baseRetryDelayMs: number
+  private readonly rateLimitBaseDelayMs: number
+  private readonly capabilityCache = new Map<string, EndpointCapabilities>()
 
   constructor(options?: AsrClientOptions) {
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch
     this.baseRetryDelayMs = options?.baseRetryDelayMs ?? 800
+    this.rateLimitBaseDelayMs =
+      options?.rateLimitBaseDelayMs ??
+      (options?.baseRetryDelayMs !== undefined ? options.baseRetryDelayMs : 2000)
+  }
+
+  getCachedCapabilities(baseUrl: string, model: string): EndpointCapabilities | undefined {
+    const key = buildCapabilityKey(baseUrl, model)
+    const caps = this.capabilityCache.get(key)
+    return caps ? { ...caps } : undefined
+  }
+
+  updateCachedCapabilities(
+    baseUrl: string,
+    model: string,
+    patch: Partial<EndpointCapabilities>
+  ): EndpointCapabilities {
+    const key = buildCapabilityKey(baseUrl, model)
+    const prev = this.capabilityCache.get(key) ?? {}
+    const next: EndpointCapabilities = { ...prev, ...patch }
+    this.capabilityCache.set(key, next)
+    return { ...next }
+  }
+
+  clearCapabilityCache(): void {
+    this.capabilityCache.clear()
+  }
+
+  resolveProtocol(
+    protocol: AsrProtocolType | undefined,
+    baseUrl: string,
+    model?: string
+  ): 'openai' | 'gemini' {
+    if (protocol === 'gemini') {
+      return 'gemini'
+    }
+    if (model) {
+      const cached = this.getCachedCapabilities(baseUrl, model)?.resolvedProtocol
+      if (
+        cached &&
+        (protocol === 'auto' ||
+          protocol === undefined ||
+          (protocol === 'openai' && isGeminiModelName(model)))
+      ) {
+        return cached
+      }
+    }
+    if (protocol === 'openai') {
+      return 'openai'
+    }
+    return inferAsrProtocol(protocol, baseUrl, model)
   }
 
   async transcribeChunk(
@@ -778,22 +1279,576 @@ export class AsrClient {
     track: AudioTrackType,
     config: AsrRequestConfig
   ): Promise<RawAsrSegment[]> {
-    const protocol: AsrProtocolType = config.protocol ?? 'openai'
-    if (protocol === 'gemini') {
+    return this.transcribeChunkInternal(chunk, track, config, 0)
+  }
+
+  private async transcribeChunkInternal(
+    chunk: AudioChunk,
+    track: AudioTrackType,
+    config: AsrRequestConfig,
+    resplitDepth: number
+  ): Promise<RawAsrSegment[]> {
+    const resolvedProtocol = this.resolveProtocol(config.protocol, config.baseUrl, config.model)
+    if (resolvedProtocol === 'gemini') {
       return this.transcribeGeminiChunk(chunk, track, config)
     }
 
     const endpoint = resolveAsrEndpoint(config.baseUrl)
-    const wantVerbose = config.requestVerboseJson !== false
+    const locale = config.locale ?? 'zh-CN'
+    const caps = this.getCachedCapabilities(config.baseUrl, config.model) ?? {}
 
-    const primaryFormat: 'verbose_json' | 'json' = wantVerbose ? 'verbose_json' : 'json'
-    const result = await this.sendTranscriptionWithFallback(endpoint, chunk, config, primaryFormat)
+    const params: OpenAiFormParams = {
+      format:
+        caps.supportsResponseFormatParam === false
+          ? 'none'
+          : config.requestVerboseJson !== false && caps.supportsVerboseJson !== false
+            ? 'verbose_json'
+            : 'json',
+      includeDiarize: Boolean(config.enableDiarization) && caps.supportsDiarizeParam !== false,
+      includePrompt: Boolean(config.prompt?.trim()) && caps.supportsPromptParam !== false,
+      includeTemperature: caps.supportsTemperatureParam !== false
+    }
 
-    return this.parseTranscriptionPayload(result.body, result.format, chunk, track)
+    while (true) {
+      const resp = await this.postMultipartWithRetry(endpoint, chunk, config, params)
+
+      if (resp.ok) {
+        this.updateCachedCapabilities(config.baseUrl, config.model, {
+          resolvedProtocol: 'openai'
+        })
+        return this.parseTranscriptionPayload(
+          resp.bodyText,
+          params.format === 'verbose_json' ? 'verbose_json' : 'json',
+          chunk,
+          track,
+          locale
+        )
+      }
+
+      const detail = extractApiErrorMessage(resp.bodyText, resp.status)
+
+      // 1. Custom proxy with `gemini-*` model returned 404 on OpenAI `/audio/transcriptions` -> auto-fallback to Gemini protocol
+      if (resp.status === 404 && isGeminiModelName(config.model)) {
+        this.updateCachedCapabilities(config.baseUrl, config.model, {
+          resolvedProtocol: 'gemini'
+        })
+        return this.transcribeGeminiChunk(chunk, track, { ...config, protocol: 'gemini' })
+      }
+
+      // 2. HTTP 413 or duration/size limit -> auto-resplit & cache maxSyncChunkSec
+      if (isPayloadOrDurationLimitError(resp.status, detail) && resplitDepth < MAX_RESPLIT_DEPTH) {
+        const targetSec = computeResplitTargetSec(detail, chunk.durationSec)
+        this.updateCachedCapabilities(config.baseUrl, config.model, {
+          maxSyncChunkSec: targetSec
+        })
+
+        const subChunks = await this.splitOversizedChunk(chunk, targetSec, config)
+        const didSplitOrShrink =
+          subChunks.length > 1 ||
+          (subChunks.length === 1 &&
+            subChunks[0].buffer.length < chunk.buffer.length &&
+            resplitDepth < 1)
+
+        if (didSplitOrShrink) {
+          const merged: RawAsrSegment[] = []
+          for (const sub of subChunks) {
+            if (config.signal?.aborted) {
+              throw config.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+            }
+            const segs = await this.transcribeChunkInternal(sub, track, config, resplitDepth + 1)
+            merged.push(...segs)
+          }
+          return merged
+        }
+      }
+
+      // 3. HTTP 400 / 422 -> progressive parameter downgrade & cache
+      if (resp.status === 400 || resp.status === 422) {
+        const mentionsFormatError =
+          /verbose_json|response_format|timestamp_granularit/i.test(detail)
+        if (params.format === 'verbose_json' && mentionsFormatError) {
+          params.format = 'json'
+          this.updateCachedCapabilities(config.baseUrl, config.model, {
+            supportsVerboseJson: false
+          })
+          continue
+        }
+        if (params.includeDiarize) {
+          params.includeDiarize = false
+          this.updateCachedCapabilities(config.baseUrl, config.model, {
+            supportsDiarizeParam: false
+          })
+          continue
+        }
+        if (params.format === 'verbose_json') {
+          params.format = 'json'
+          this.updateCachedCapabilities(config.baseUrl, config.model, {
+            supportsVerboseJson: false
+          })
+          continue
+        }
+        if (params.includePrompt || params.includeTemperature || params.format !== 'none') {
+          const patch: Partial<EndpointCapabilities> = {}
+          if (params.includePrompt) {
+            params.includePrompt = false
+            patch.supportsPromptParam = false
+          }
+          if (params.includeTemperature) {
+            params.includeTemperature = false
+            patch.supportsTemperatureParam = false
+          }
+          if (params.format !== 'none') {
+            params.format = 'none'
+            patch.supportsResponseFormatParam = false
+          }
+          if (Object.keys(patch).length > 0) {
+            this.updateCachedCapabilities(config.baseUrl, config.model, patch)
+          }
+          continue
+        }
+      }
+
+      throw new Error(formatAsrHttpDiagnostic(resp.status, detail, 'openai'))
+    }
+  }
+
+  private async splitOversizedChunk(
+    chunk: AudioChunk,
+    targetSec: number,
+    config: AsrRequestConfig
+  ): Promise<AudioChunk[]> {
+    if (chunk.mimeType === 'audio/wav') {
+      return resplitAudioChunk(chunk, targetSec)
+    }
+
+    let wavBuf: Buffer | null = null
+    if (config.sourceFilePath) {
+      wavBuf = await decodeAudioFileToWavBuffer(config.sourceFilePath, {
+        decodeFallback: config.decodeFallback,
+        signal: config.signal
+      })
+    } else {
+      let tempDir: string | null = null
+      try {
+        tempDir = mkdtempSync(join(tmpdir(), 'meeting-relay-resplit-'))
+        const ext = extname(chunk.fileName) || '.audio'
+        const tempFile = join(tempDir, `input${ext}`)
+        writeFileSync(tempFile, chunk.buffer)
+        wavBuf = await decodeAudioFileToWavBuffer(tempFile, {
+          decodeFallback: config.decodeFallback,
+          signal: config.signal
+        })
+      } catch {
+        wavBuf = null
+      } finally {
+        if (tempDir) {
+          try {
+            rmSync(tempDir, { recursive: true, force: true })
+          } catch {
+            // Ignore temp cleanup failure
+          }
+        }
+      }
+    }
+
+    if (!wavBuf) {
+      return [chunk]
+    }
+
+    const prefix = chunk.fileName.replace(/\.[^.]+$/, '') || 'audio'
+    const subChunks = chunkWavBuffer(wavBuf, {
+      targetChunkSec: Math.max(15, Math.floor(targetSec)),
+      fileNamePrefix: prefix
+    })
+    if (subChunks.length === 0) {
+      return [chunk]
+    }
+    return subChunks.map((sub, idx) => ({
+      ...sub,
+      index: idx,
+      offsetSec: Number((chunk.offsetSec + sub.offsetSec).toFixed(3))
+    }))
+  }
+
+  /**
+   * Native async long-audio transcription via `POST /v1/meetings/transcribe`
+   * and polling `GET /v1/meetings/{job_id}?include_text=true`.
+   *
+   * Returns `{ supported: false }` on 404/405/501 (caching `supportsAsyncMeetings = false`)
+   * so callers can transparently fall back to local VAD-chunked sync `/v1/audio/transcriptions`.
+   */
+  async transcribeMeetingAsync(
+    req: AsyncMeetingTranscribeRequest
+  ): Promise<AsyncMeetingTranscribeResult> {
+    const caps = this.getCachedCapabilities(req.baseUrl, req.model)
+    if (caps?.supportsAsyncMeetings === false) {
+      return { supported: false, statusCode: 404, reason: 'Cached async meetings unsupported' }
+    }
+    if (isWhisperCppInferenceUrl(req.baseUrl)) {
+      this.updateCachedCapabilities(req.baseUrl, req.model, { supportsAsyncMeetings: false })
+      return { supported: false, statusCode: 404, reason: 'whisper.cpp /inference endpoint' }
+    }
+
+    const endpoint = resolveAsyncMeetingsTranscribeEndpoint(req.baseUrl)
+    const headers = buildAuthHeaders(req.apiKey, req.customHeaders)
+    const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const maxRetries = Math.max(1, req.maxRetries ?? DEFAULT_MAX_RETRIES)
+    const locale = req.locale ?? 'zh-CN'
+
+    const buildSubmitForm = (): FormData => {
+      const form = new FormData()
+      form.append(
+        'file',
+        new Blob([new Uint8Array(req.fileBuffer)], { type: req.mimeType }),
+        req.fileName
+      )
+      form.append('model', req.model.trim())
+
+      const lang = req.language?.trim()
+      if (lang && lang.toLowerCase() !== 'auto') {
+        form.append('language', lang)
+      }
+
+      const promptText = req.prompt?.trim()
+      const contextText = (req.context ?? req.prompt)?.trim()
+      if (promptText) {
+        form.append('prompt', promptText)
+      }
+      if (contextText) {
+        form.append('context', contextText)
+      }
+
+      form.append('diarize', req.enableDiarization ? 'true' : 'false')
+      form.append('summarize', 'false')
+      return form
+    }
+
+    const submitResp = await this.postFormDataWithRetry(
+      endpoint,
+      headers,
+      buildSubmitForm,
+      timeoutMs,
+      maxRetries,
+      req.signal,
+      req.onRateLimit
+    )
+
+    if (submitResp.status === 404 || submitResp.status === 405 || submitResp.status === 501) {
+      this.updateCachedCapabilities(req.baseUrl, req.model, { supportsAsyncMeetings: false })
+      const reason = extractApiErrorMessage(submitResp.bodyText, submitResp.status)
+      return { supported: false, statusCode: submitResp.status, reason }
+    }
+
+    if (!submitResp.ok) {
+      const detail = extractApiErrorMessage(submitResp.bodyText, submitResp.status)
+      throw new Error(formatAsrHttpDiagnostic(submitResp.status, detail, 'openai'))
+    }
+
+    let submitJson: Record<string, unknown> | null = null
+    try {
+      const parsed: unknown = JSON.parse(submitResp.bodyText.trim())
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        submitJson = parsed as Record<string, unknown>
+      }
+    } catch {
+      submitJson = null
+    }
+
+    if (!submitJson) {
+      this.updateCachedCapabilities(req.baseUrl, req.model, { supportsAsyncMeetings: false })
+      return {
+        supported: false,
+        statusCode: submitResp.status,
+        reason: 'Non-JSON response from /meetings/transcribe'
+      }
+    }
+
+    const dataObj =
+      submitJson.data && typeof submitJson.data === 'object' && !Array.isArray(submitJson.data)
+        ? (submitJson.data as Record<string, unknown>)
+        : undefined
+    const jobIdRaw = submitJson.job_id ?? submitJson.jobId ?? submitJson.id ?? dataObj?.job_id ?? dataObj?.id
+    const jobId = typeof jobIdRaw === 'string' && jobIdRaw.trim() ? jobIdRaw.trim() : ''
+
+    const submitStatus = String(submitJson.status ?? submitJson.state ?? '').toLowerCase()
+
+    // Some servers return immediate completed result without needing polling
+    if (
+      submitStatus === 'completed' ||
+      submitStatus === 'done' ||
+      submitStatus === 'succeeded' ||
+      (!jobId && (submitJson.result || submitJson.segments || submitJson.text))
+    ) {
+      this.updateCachedCapabilities(req.baseUrl, req.model, {
+        resolvedProtocol: 'openai',
+        supportsAsyncMeetings: true
+      })
+      const segments = this.parseAsyncMeetingPayload(submitJson, req.track, locale)
+      return { supported: true, jobId: jobId || 'immediate', segments }
+    }
+
+    if (!jobId) {
+      this.updateCachedCapabilities(req.baseUrl, req.model, { supportsAsyncMeetings: false })
+      return {
+        supported: false,
+        statusCode: submitResp.status,
+        reason: 'Missing job_id in async transcription response'
+      }
+    }
+
+    this.updateCachedCapabilities(req.baseUrl, req.model, {
+      resolvedProtocol: 'openai',
+      supportsAsyncMeetings: true
+    })
+
+    const statusUrl = resolveAsyncMeetingStatusEndpoint(req.baseUrl, jobId)
+    const pollInitialMs = Math.max(1, req.pollInitialDelayMs ?? DEFAULT_ASYNC_POLL_INITIAL_MS)
+    const pollMaxMs = Math.max(pollInitialMs, req.pollMaxDelayMs ?? DEFAULT_ASYNC_POLL_MAX_MS)
+    const maxTotalWaitMs = Math.max(1_000, req.maxTotalWaitMs ?? DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS)
+    const maxStallWaitMs = Math.max(1_000, req.maxStallWaitMs ?? DEFAULT_ASYNC_MAX_STALL_WAIT_MS)
+
+    const startedAt = Date.now()
+    let lastChangeAt = startedAt
+    let lastFingerprint = ''
+    let pollCount = 0
+    let consecutivePollErrors = 0
+
+    const initialStage =
+      typeof submitJson.stage === 'string' && submitJson.stage.trim()
+        ? submitJson.stage.trim().toLowerCase()
+        : submitStatus || 'queued'
+    const initialProgress = normalizeUpstreamProgress(submitJson.progress)
+    req.onProgress?.({
+      jobId,
+      status: submitStatus || 'queued',
+      stage: initialStage,
+      progress: initialProgress ?? 0
+    })
+
+    while (true) {
+      if (req.signal?.aborted) {
+        throw req.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+
+      if (Date.now() - startedAt > maxTotalWaitMs) {
+        throw new Error(
+          `异步转写任务超时（超过 ${Math.max(1, Math.round(maxTotalWaitMs / 60_000))} 分钟，Job: ${jobId}）。/ Async transcription timed out.`
+        )
+      }
+
+      const delayMs = Math.min(
+        pollMaxMs,
+        pollCount === 0
+          ? pollInitialMs
+          : pollInitialMs + Math.round(((pollMaxMs - pollInitialMs) * Math.min(pollCount, 4)) / 4)
+      )
+      await sleepAbortable(delayMs, req.signal)
+      pollCount++
+
+      let pollResp: HttpTextResponse
+      try {
+        pollResp = await this.getTextWithRetry(
+          statusUrl,
+          headers,
+          Math.min(timeoutMs, DEFAULT_POLL_TIMEOUT_MS),
+          2,
+          req.signal,
+          req.onRateLimit
+        )
+      } catch (err) {
+        if (req.signal?.aborted || isAbortError(err)) {
+          throw err
+        }
+        consecutivePollErrors++
+        if (consecutivePollErrors >= 5) {
+          throw err
+        }
+        continue
+      }
+
+      if (!pollResp.ok) {
+        const detail = extractApiErrorMessage(pollResp.bodyText, pollResp.status)
+        if (RETRYABLE_HTTP_STATUSES.has(pollResp.status)) {
+          consecutivePollErrors++
+          if (consecutivePollErrors >= 5) {
+            throw new Error(formatAsrHttpDiagnostic(pollResp.status, detail, 'openai'))
+          }
+          continue
+        }
+        throw new Error(formatAsrHttpDiagnostic(pollResp.status, detail, 'openai'))
+      }
+
+      consecutivePollErrors = 0
+
+      let pollBody: Record<string, unknown>
+      try {
+        const parsed: unknown = JSON.parse(pollResp.bodyText.trim())
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Unexpected non-object poll payload')
+        }
+        pollBody = parsed as Record<string, unknown>
+      } catch (err) {
+        consecutivePollErrors++
+        if (consecutivePollErrors >= 5) {
+          throw new Error(
+            `解析异步转写状态响应失败 (${jobId})：${err instanceof Error ? err.message : String(err)}`
+          )
+        }
+        continue
+      }
+
+      const status = String(pollBody.status ?? pollBody.state ?? '').toLowerCase()
+      const stage =
+        typeof pollBody.stage === 'string' && pollBody.stage.trim()
+          ? pollBody.stage.trim().toLowerCase()
+          : status || undefined
+      const progress01 = normalizeUpstreamProgress(pollBody.progress)
+      const message =
+        typeof pollBody.message === 'string' && pollBody.message.trim()
+          ? pollBody.message.trim()
+          : typeof pollBody.detail === 'string' && pollBody.detail.trim()
+            ? pollBody.detail.trim()
+            : undefined
+
+      const fingerprint = `${status}|${stage ?? ''}|${progress01 ?? ''}`
+      if (fingerprint !== lastFingerprint) {
+        lastFingerprint = fingerprint
+        lastChangeAt = Date.now()
+      } else if (Date.now() - lastChangeAt > maxStallWaitMs) {
+        throw new Error(
+          `异步转写任务长时间无进度更新（状态停滞在 ${stage || status || 'unknown'}，Job: ${jobId}）。/ Async transcription stalled.`
+        )
+      }
+
+      req.onProgress?.({
+        jobId,
+        status,
+        stage,
+        progress: progress01,
+        message
+      })
+
+      if (
+        status === 'failed' ||
+        status === 'error' ||
+        status === 'canceled' ||
+        status === 'cancelled'
+      ) {
+        const upstreamErr = extractAsyncJobError(pollBody)
+        throw new Error(`服务端异步转写失败 (${jobId})：${upstreamErr}`)
+      }
+
+      const isActiveInProgressStatus =
+        status === 'queued' ||
+        status === 'pending' ||
+        status === 'processing' ||
+        status === 'running' ||
+        status === 'in_progress'
+      const pollDataObj =
+        pollBody.data && typeof pollBody.data === 'object' && !Array.isArray(pollBody.data)
+          ? (pollBody.data as Record<string, unknown>)
+          : undefined
+      const hasResultPayload = Boolean(
+        pollBody.result !== undefined ||
+          pollBody.segments !== undefined ||
+          pollBody.utterances !== undefined ||
+          pollBody.words !== undefined ||
+          pollBody.text !== undefined ||
+          pollBody.markdown !== undefined ||
+          pollDataObj?.segments !== undefined ||
+          pollDataObj?.utterances !== undefined ||
+          pollDataObj?.words !== undefined ||
+          pollDataObj?.text !== undefined ||
+          pollDataObj?.markdown !== undefined
+      )
+      const isCompleted =
+        status === 'completed' ||
+        status === 'done' ||
+        status === 'succeeded' ||
+        (stage === 'done' && !isActiveInProgressStatus && (!status || hasResultPayload))
+
+      if (isCompleted) {
+        const segments = this.parseAsyncMeetingPayload(pollBody, req.track, locale)
+        return { supported: true, jobId, segments }
+      }
+    }
+  }
+
+  private parseAsyncMeetingPayload(
+    body: Record<string, unknown>,
+    track: AudioTrackType,
+    locale: LocaleCode
+  ): RawAsrSegment[] {
+    const resultObj =
+      body.result && typeof body.result === 'object' && !Array.isArray(body.result)
+        ? (body.result as Record<string, unknown>)
+        : undefined
+    const dataObj =
+      body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+        ? (body.data as Record<string, unknown>)
+        : undefined
+
+    const durationSec =
+      parseSecondsValue(
+        resultObj?.duration ??
+          resultObj?.duration_sec ??
+          body.duration ??
+          body.duration_sec ??
+          dataObj?.duration
+      ) ?? 0
+
+    const segCandidates = [
+      resultObj?.segments,
+      resultObj?.utterances,
+      body.segments,
+      body.utterances,
+      dataObj?.segments,
+      dataObj?.utterances
+    ]
+    for (const cand of segCandidates) {
+      if (Array.isArray(cand) && cand.length > 0) {
+        const parsed = parseSegmentsArray(
+          cand as WhisperVerboseSegment[],
+          0,
+          durationSec,
+          track,
+          locale
+        )
+        if (parsed.length > 0) {
+          return parsed
+        }
+      }
+    }
+
+    const wordCandidates = [resultObj?.words, body.words, dataObj?.words]
+    for (const cand of wordCandidates) {
+      if (Array.isArray(cand) && cand.length > 0) {
+        const parsed = parseWordsArray(cand as WhisperWordItem[], 0, track, locale)
+        if (parsed.length > 0) {
+          return parsed
+        }
+      }
+    }
+
+    const textCandidates = [
+      resultObj?.text,
+      body.text,
+      dataObj?.text,
+      resultObj?.markdown,
+      body.markdown,
+      dataObj?.markdown
+    ]
+    for (const cand of textCandidates) {
+      if (typeof cand === 'string' && cand.trim()) {
+        return parseDiarizedOrPlainTextLines(cand, 0, durationSec, track, locale)
+      }
+    }
+
+    return []
   }
 
   async listModels(options: AsrModelListClientOptions): Promise<ModelListResult> {
-    const protocol: AsrProtocolType = options.protocol ?? 'openai'
+    const protocol = this.resolveProtocol(options.protocol, options.baseUrl)
     let endpoint: string
     try {
       endpoint =
@@ -824,7 +1879,7 @@ export class AsrClient {
         headers,
         signal
       })
-      const bodyText = await response.text()
+      const bodyText = await readResponseTextAbortable(response, signal)
       if (!response.ok) {
         const detail = extractApiErrorMessage(bodyText, response.status)
         return {
@@ -855,7 +1910,6 @@ export class AsrClient {
 
   async testAsrConnection(options: AsrTestClientOptions): Promise<ConnectionTestResult> {
     const start = Date.now()
-    const protocol: AsrProtocolType = options.protocol ?? 'openai'
     const model = options.model.trim()
     if (!model) {
       return {
@@ -865,7 +1919,8 @@ export class AsrClient {
       }
     }
 
-    if (protocol === 'gemini') {
+    const resolvedProtocol = this.resolveProtocol(options.protocol, options.baseUrl, model)
+    if (resolvedProtocol === 'gemini') {
       return this.testGeminiAsrConnection(options, start)
     }
 
@@ -901,16 +1956,48 @@ export class AsrClient {
         signal
       })
 
+      const bodyText = await readResponseTextAbortable(response, signal)
       const latencyMs = Date.now() - start
-      const bodyText = await response.text()
 
       if (response.ok) {
+        this.updateCachedCapabilities(options.baseUrl, model, {
+          resolvedProtocol: 'openai'
+        })
+
+        // Lightweight non-destructive probe for `/v1/meetings` async support
+        const asyncSupported = await this.probeAsyncMeetingsEndpoint(
+          options.baseUrl,
+          model,
+          headers,
+          options.signal,
+          Math.min(4_000, options.timeoutMs ?? 4_000)
+        )
+        const cached = this.getCachedCapabilities(options.baseUrl, model)
+        const capabilities: AsrCapabilities = {
+          protocol: 'openai',
+          supportsAsyncMeetings: asyncSupported ?? cached?.supportsAsyncMeetings,
+          supportsVerboseJson: cached?.supportsVerboseJson ?? true,
+          supportsDiarization:
+            cached?.supportsDiarizeParam ?? (asyncSupported ? true : undefined),
+          maxSyncChunkSec: cached?.maxSyncChunkSec
+        }
+
         return {
           ok: true,
           latencyMs,
           statusCode: response.status,
-          message: `连接成功 (${latencyMs} ms) · 模型 ${model} 可正常响应。/ Connected (${latencyMs} ms).`
+          message: `连接成功 (${latencyMs} ms) · 模型 ${model} 可正常响应。/ Connected (${latencyMs} ms).`,
+          capabilities
         }
+      }
+
+      // Auto-fallback to Gemini if custom proxy returned 404 on OpenAI endpoint for a gemini-* model
+      if (response.status === 404 && isGeminiModelName(model)) {
+        cleanup()
+        this.updateCachedCapabilities(options.baseUrl, model, {
+          resolvedProtocol: 'gemini'
+        })
+        return this.testGeminiAsrConnection({ ...options, protocol: 'gemini' }, start)
       }
 
       const detail = extractApiErrorMessage(bodyText, response.status)
@@ -931,9 +2018,7 @@ export class AsrClient {
         }
       }
       const errMsg = error instanceof Error ? error.message : String(error)
-      const isTimeout =
-        (error instanceof DOMException && error.name === 'TimeoutError') ||
-        errMsg.toLowerCase().includes('timeout')
+      const isTimeout = isTimeoutError(error)
       return {
         ok: false,
         latencyMs,
@@ -942,6 +2027,60 @@ export class AsrClient {
           : `网络请求失败：无法连接到 ${endpoint}。/ Network error: ${errMsg}`,
         detail: errMsg
       }
+    } finally {
+      cleanup()
+    }
+  }
+
+  private async probeAsyncMeetingsEndpoint(
+    baseUrl: string,
+    model: string,
+    headers: Record<string, string>,
+    externalSignal?: AbortSignal,
+    timeoutMs = 4_000
+  ): Promise<boolean | undefined> {
+    if (isWhisperCppInferenceUrl(baseUrl) || externalSignal?.aborted) {
+      return false
+    }
+    let probeUrl: string
+    try {
+      probeUrl = resolveAsyncMeetingsListEndpoint(baseUrl)
+    } catch {
+      return undefined
+    }
+
+    const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
+    try {
+      const resp = await this.fetchImpl(probeUrl, {
+        method: 'GET',
+        headers,
+        signal
+      })
+      const bodyText = await readResponseTextAbortable(resp, signal).catch(() => '')
+      if (resp.ok) {
+        const contentType = (resp.headers.get('content-type') ?? '').toLowerCase()
+        const trimmed = bodyText.trim()
+        let isValidJsonContainer = false
+        if (!contentType.includes('text/html') && trimmed.length > 0) {
+          try {
+            const parsed: unknown = JSON.parse(trimmed)
+            isValidJsonContainer = parsed !== null && typeof parsed === 'object'
+          } catch {
+            isValidJsonContainer = false
+          }
+        }
+        this.updateCachedCapabilities(baseUrl, model, {
+          supportsAsyncMeetings: isValidJsonContainer
+        })
+        return isValidJsonContainer
+      }
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        this.updateCachedCapabilities(baseUrl, model, { supportsAsyncMeetings: false })
+        return false
+      }
+      return undefined
+    } catch {
+      return undefined
     } finally {
       cleanup()
     }
@@ -977,12 +2116,23 @@ export class AsrClient {
         signal: options.signal
       })
 
+      this.updateCachedCapabilities(options.baseUrl, options.model, {
+        resolvedProtocol: 'gemini',
+        supportsAsyncMeetings: false
+      })
+
       const latencyMs = Date.now() - start
       return {
         ok: true,
         latencyMs,
         statusCode: 200,
-        message: `连接成功 (${latencyMs} ms) · Gemini 模型 ${cleanModel} 可正常响应。/ Connected (${latencyMs} ms).`
+        message: `连接成功 (${latencyMs} ms) · Gemini 模型 ${cleanModel} 可正常响应。/ Connected (${latencyMs} ms).`,
+        capabilities: {
+          protocol: 'gemini',
+          supportsAsyncMeetings: false,
+          supportsVerboseJson: true,
+          supportsDiarization: true
+        }
       }
     } catch (error) {
       const latencyMs = Date.now() - start
@@ -1077,8 +2227,6 @@ export class AsrClient {
         return JSON.stringify(payload)
       }
 
-      // Build progressive attempts so official API constraints (e.g. custom_vocabulary vs timestamps/diarization)
-      // or custom proxy quirks degrade smoothly without ever crashing with HTTP 400.
       const attempts: string[] = []
       const hasExtras = wantWordTimestamps || wantDiarization
       attempts.push(buildInteractionsPayload(true, vocab.length > 0, hasExtras))
@@ -1101,22 +2249,23 @@ export class AsrClient {
           attempts[i],
           timeoutMs,
           maxRetries,
-          config.signal
+          config.signal,
+          config.onRateLimit
         )
-        const bodyText = await resp.text()
         if (resp.ok) {
-          return this.parseGeminiTranscriptionPayload(bodyText, chunk, track, locale)
+          this.updateCachedCapabilities(config.baseUrl, config.model, {
+            resolvedProtocol: 'gemini'
+          })
+          return this.parseGeminiTranscriptionPayload(resp.bodyText, chunk, track, locale)
         }
 
         lastStatus = resp.status
-        lastErrText = bodyText
+        lastErrText = resp.bodyText
 
-        // Custom Gemini proxy might only support `:generateContent`, not `/interactions`
         if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
           fallbackToGenerateContent = true
           break
         }
-        // Only retry simplified payload on HTTP 400 / 422 argument rejection
         if (resp.status !== 400 && resp.status !== 422) {
           break
         }
@@ -1128,8 +2277,6 @@ export class AsrClient {
       }
     }
 
-    // Standard multimodal Gemini `:generateContent` path (gemini-3.8-flash, gemini-2.5-flash, gemini-2.5-pro,
-    // or fallback for proxies without `/interactions`)
     const generateEndpoint = resolveGeminiGenerateContentEndpoint(config.baseUrl, cleanModel)
     const prompt = buildGeminiMultimodalTranscriptionPrompt(config)
 
@@ -1161,16 +2308,17 @@ export class AsrClient {
       primaryBody,
       timeoutMs,
       maxRetries,
-      config.signal
+      config.signal,
+      config.onRateLimit
     )
 
     if (response.ok) {
-      const bodyText = await response.text()
-      return this.parseGeminiTranscriptionPayload(bodyText, chunk, track, locale)
+      this.updateCachedCapabilities(config.baseUrl, config.model, {
+        resolvedProtocol: 'gemini'
+      })
+      return this.parseGeminiTranscriptionPayload(response.bodyText, chunk, track, locale)
     }
 
-    const errText = await response.text()
-    // Fallback without responseMimeType if a model/proxy rejects JSON mode
     if (response.status === 400 || response.status === 422) {
       const fallbackBody = JSON.stringify({
         contents: [
@@ -1196,17 +2344,20 @@ export class AsrClient {
         fallbackBody,
         timeoutMs,
         maxRetries,
-        config.signal
+        config.signal,
+        config.onRateLimit
       )
-      const fallbackText = await fallbackResp.text()
       if (fallbackResp.ok) {
-        return this.parseGeminiTranscriptionPayload(fallbackText, chunk, track, locale)
+        this.updateCachedCapabilities(config.baseUrl, config.model, {
+          resolvedProtocol: 'gemini'
+        })
+        return this.parseGeminiTranscriptionPayload(fallbackResp.bodyText, chunk, track, locale)
       }
-      const fbDetail = extractApiErrorMessage(fallbackText, fallbackResp.status)
+      const fbDetail = extractApiErrorMessage(fallbackResp.bodyText, fallbackResp.status)
       throw new Error(formatAsrHttpDiagnostic(fallbackResp.status, fbDetail, 'gemini'))
     }
 
-    const detail = extractApiErrorMessage(errText, response.status)
+    const detail = extractApiErrorMessage(response.bodyText, response.status)
     throw new Error(formatAsrHttpDiagnostic(response.status, detail, 'gemini'))
   }
 
@@ -1228,31 +2379,34 @@ export class AsrClient {
         parsed = rawParsed as Record<string, unknown>
       }
     } catch {
-      return parseDiarizedOrPlainTextLines(trimmed, chunk, track, locale)
+      return parseDiarizedOrPlainTextLines(
+        trimmed,
+        chunk.offsetSec,
+        chunk.durationSec,
+        track,
+        locale,
+        chunk.rms
+      )
     }
 
     if (!parsed) {
       return []
     }
 
-    // 1. Prefer word-level / segment-level annotations from gemini-transcribe-1
     const wordAnnotations = extractGeminiWordAnnotations(parsed, locale)
     if (wordAnnotations.length > 0) {
-      return groupGeminiWordAnnotations(wordAnnotations, chunk, track)
+      return groupWordAnnotations(wordAnnotations, chunk.offsetSec, track, chunk.rms)
     }
 
-    // 2. Direct segments array if returned by proxy
     if (Array.isArray(parsed.segments) && parsed.segments.length > 0) {
-      return this.parseTranscriptionPayload(trimmed, 'verbose_json', chunk, track)
+      return this.parseTranscriptionPayload(trimmed, 'verbose_json', chunk, track, locale)
     }
 
-    // 3. Extract text from Interactions API (`output_text` / `outputs`) or `generateContent` (`candidates`)
     const text = extractGeminiResponseText(parsed)
     if (!text) {
       return []
     }
 
-    // Check if the extracted text is structured JSON (from multimodal Gemini prompt)
     const strippedFences = text
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -1263,32 +2417,21 @@ export class AsrClient {
         const inner: unknown = JSON.parse(strippedFences)
         const arr = Array.isArray(inner)
           ? inner
-          : inner && typeof inner === 'object' && Array.isArray((inner as { segments?: unknown[] }).segments)
+          : inner &&
+              typeof inner === 'object' &&
+              Array.isArray((inner as { segments?: unknown[] }).segments)
             ? (inner as { segments: unknown[] }).segments
             : null
 
         if (arr) {
-          const structured: RawAsrSegment[] = []
-          for (const item of arr) {
-            if (!item || typeof item !== 'object') continue
-            const rec = item as Record<string, unknown>
-            const segText = typeof rec.text === 'string' ? rec.text.trim() : ''
-            if (!segText) continue
-            const localStart = parseSecondsValue(rec.start ?? rec.startSec ?? rec.start_time) ?? 0
-            const localEnd =
-              parseSecondsValue(rec.end ?? rec.endSec ?? rec.end_time) ??
-              Math.max(localStart, chunk.durationSec)
-            const speaker = formatDiarizedSpeaker(rec.speaker ?? rec.speaker_tag, locale)
-            structured.push({
-              startSec: Number((chunk.offsetSec + localStart).toFixed(3)),
-              endSec: Number((chunk.offsetSec + Math.max(localStart, localEnd)).toFixed(3)),
-              track,
-              speaker,
-              text: segText,
-              rms: chunk.rms
-            })
-          }
-          return structured
+          return parseSegmentsArray(
+            arr as WhisperVerboseSegment[],
+            chunk.offsetSec,
+            chunk.durationSec,
+            track,
+            locale,
+            chunk.rms
+          )
         }
 
         if (
@@ -1298,9 +2441,11 @@ export class AsrClient {
         ) {
           return parseDiarizedOrPlainTextLines(
             (inner as { text: string }).text,
-            chunk,
+            chunk.offsetSec,
+            chunk.durationSec,
             track,
-            locale
+            locale,
+            chunk.rms
           )
         }
       } catch {
@@ -1308,44 +2453,20 @@ export class AsrClient {
       }
     }
 
-    return parseDiarizedOrPlainTextLines(text, chunk, track, locale)
-  }
-
-  private async sendTranscriptionWithFallback(
-    endpoint: string,
-    chunk: AudioChunk,
-    config: AsrRequestConfig,
-    format: 'verbose_json' | 'json'
-  ): Promise<{ body: string; format: 'verbose_json' | 'json' }> {
-    const response = await this.postMultipartWithRetry(endpoint, chunk, config, format)
-
-    if (response.ok) {
-      const body = await response.text()
-      return { body, format }
-    }
-
-    const errText = await response.text()
-
-    // Automatic fallback from `verbose_json` to `json` on HTTP 400/422
-    if (format === 'verbose_json' && (response.status === 400 || response.status === 422)) {
-      const fallbackResp = await this.postMultipartWithRetry(endpoint, chunk, config, 'json')
-      if (fallbackResp.ok) {
-        const fallbackBody = await fallbackResp.text()
-        return { body: fallbackBody, format: 'json' }
-      }
-      const fallbackErrText = await fallbackResp.text()
-      const detail = extractApiErrorMessage(fallbackErrText, fallbackResp.status)
-      throw new Error(formatAsrHttpDiagnostic(fallbackResp.status, detail, 'openai'))
-    }
-
-    const detail = extractApiErrorMessage(errText, response.status)
-    throw new Error(formatAsrHttpDiagnostic(response.status, detail, 'openai'))
+    return parseDiarizedOrPlainTextLines(
+      text,
+      chunk.offsetSec,
+      chunk.durationSec,
+      track,
+      locale,
+      chunk.rms
+    )
   }
 
   private buildFormData(
     chunk: AudioChunk,
     config: AsrRequestConfig,
-    format: 'verbose_json' | 'json'
+    params: OpenAiFormParams
   ): FormData {
     const form = new FormData()
     form.append(
@@ -1354,11 +2475,20 @@ export class AsrClient {
       chunk.fileName
     )
     form.append('model', config.model.trim())
-    form.append('temperature', '0')
-    form.append('response_format', format)
 
-    if (format === 'verbose_json') {
-      form.append('timestamp_granularities[]', 'segment')
+    if (params.includeTemperature) {
+      form.append('temperature', '0')
+    }
+
+    if (params.format === 'verbose_json' || params.format === 'json') {
+      form.append('response_format', params.format)
+      if (params.format === 'verbose_json') {
+        form.append('timestamp_granularities[]', 'segment')
+      }
+    }
+
+    if (params.includeDiarize) {
+      form.append('diarize', 'true')
     }
 
     const lang = config.language?.trim()
@@ -1366,12 +2496,160 @@ export class AsrClient {
       form.append('language', lang)
     }
 
-    const prompt = config.prompt?.trim()
-    if (prompt) {
-      form.append('prompt', prompt)
+    if (params.includePrompt) {
+      const prompt = config.prompt?.trim()
+      if (prompt) {
+        form.append('prompt', prompt)
+      }
     }
 
     return form
+  }
+
+  private computeRetryWaitMs(status: number, attempt: number, retryAfterHeader: string | null): number {
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader)
+    if (retryAfterMs !== null) {
+      return retryAfterMs
+    }
+    const base = status === 429 ? this.rateLimitBaseDelayMs : this.baseRetryDelayMs
+    const backoffMs = base * Math.pow(2, attempt - 1)
+    const jitterMs = Math.round(Math.random() * Math.min(250, backoffMs * 0.25))
+    return backoffMs + jitterMs
+  }
+
+  private async requestWithRetry(options: {
+    endpoint: string
+    method: 'GET' | 'POST'
+    headers: Record<string, string>
+    buildBody?: () => FormData | string
+    timeoutMs: number
+    maxRetries: number
+    externalSignal?: AbortSignal
+    onRateLimit?: (retryAfterMs: number) => void
+    errorLabel: string
+  }): Promise<HttpTextResponse> {
+    const {
+      endpoint,
+      method,
+      headers,
+      buildBody,
+      timeoutMs,
+      maxRetries,
+      externalSignal,
+      onRateLimit,
+      errorLabel
+    } = options
+
+    let lastError: unknown = null
+    let timeoutRetriesUsed = 0
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      if (externalSignal?.aborted) {
+        throw externalSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+
+      const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
+      let responseStatus = 0
+      let responseHeaders: Headers | null = null
+      let responseOk = false
+      let bodyText = ''
+
+      try {
+        const response = await this.fetchImpl(endpoint, {
+          method,
+          headers,
+          body: buildBody ? buildBody() : undefined,
+          signal
+        })
+
+        // CRITICAL: read body INSIDE the try block BEFORE cleanup() so slow/stalled body reads
+        // are fully protected by the timeout timer and abort signal!
+        bodyText = await readResponseTextAbortable(response, signal)
+        responseStatus = response.status
+        responseHeaders = response.headers
+        responseOk = response.ok
+      } catch (error) {
+        const timedOut = !externalSignal?.aborted && (isTimeoutError(error) || isTimeoutError(signal.reason))
+        if (externalSignal?.aborted || (isAbortError(error) && !timedOut)) {
+          throw error
+        }
+
+        const effectiveErr = timedOut && isTimeoutError(signal.reason) ? signal.reason : error
+        lastError = effectiveErr
+
+        if (timedOut) {
+          if (timeoutRetriesUsed >= MAX_TIMEOUT_RETRIES || attempt === maxRetries) {
+            throw effectiveErr
+          }
+          timeoutRetriesUsed++
+        } else if (attempt === maxRetries) {
+          throw effectiveErr
+        }
+
+        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
+        await sleepAbortable(backoffMs, externalSignal)
+        continue
+      } finally {
+        cleanup()
+      }
+
+      if (responseStatus === 429) {
+        const waitMs = this.computeRetryWaitMs(
+          429,
+          attempt,
+          responseHeaders?.get('retry-after') ?? null
+        )
+        onRateLimit?.(waitMs)
+        if (attempt === maxRetries) {
+          return {
+            ok: responseOk,
+            status: responseStatus,
+            headers: responseHeaders ?? new Headers(),
+            bodyText
+          }
+        }
+        await sleepAbortable(waitMs, externalSignal)
+        continue
+      }
+
+      if (!RETRYABLE_HTTP_STATUSES.has(responseStatus) || attempt === maxRetries) {
+        return {
+          ok: responseOk,
+          status: responseStatus,
+          headers: responseHeaders ?? new Headers(),
+          bodyText
+        }
+      }
+
+      const waitMs = this.computeRetryWaitMs(
+        responseStatus,
+        attempt,
+        responseHeaders?.get('retry-after') ?? null
+      )
+      await sleepAbortable(waitMs, externalSignal)
+    }
+
+    throw lastError instanceof Error ? lastError : new Error(`${errorLabel} failed after retries`)
+  }
+
+  private async getTextWithRetry(
+    endpoint: string,
+    headers: Record<string, string>,
+    timeoutMs: number,
+    maxRetries: number,
+    externalSignal?: AbortSignal,
+    onRateLimit?: (retryAfterMs: number) => void
+  ): Promise<HttpTextResponse> {
+    return this.requestWithRetry({
+      endpoint,
+      method: 'GET',
+      headers,
+      timeoutMs,
+      maxRetries,
+      externalSignal,
+      onRateLimit,
+      errorLabel: 'ASR GET request'
+    })
   }
 
   private async postJsonWithRetry(
@@ -1380,114 +2658,71 @@ export class AsrClient {
     body: string,
     timeoutMs: number,
     maxRetries: number,
-    externalSignal?: AbortSignal
-  ): Promise<Response> {
-    let lastError: unknown = null
+    externalSignal?: AbortSignal,
+    onRateLimit?: (retryAfterMs: number) => void
+  ): Promise<HttpTextResponse> {
+    return this.requestWithRetry({
+      endpoint,
+      method: 'POST',
+      headers,
+      buildBody: () => body,
+      timeoutMs,
+      maxRetries,
+      externalSignal,
+      onRateLimit,
+      errorLabel: 'Gemini ASR request'
+    })
+  }
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (externalSignal?.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError')
-      }
-
-      const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
-      try {
-        const response = await this.fetchImpl(endpoint, {
-          method: 'POST',
-          headers,
-          body,
-          signal
-        })
-
-        cleanup()
-
-        if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt === maxRetries) {
-          return response
-        }
-
-        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
-        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
-        const jitterMs = Math.round(Math.random() * Math.min(250, backoffMs * 0.25))
-        await response.text().catch(() => undefined)
-        await sleepAbortable(retryAfterMs ?? backoffMs + jitterMs, externalSignal)
-      } catch (error) {
-        cleanup()
-        if (externalSignal?.aborted || isAbortError(error)) {
-          throw error
-        }
-        lastError = error
-        if (attempt === maxRetries) {
-          throw error
-        }
-        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
-        await sleepAbortable(backoffMs, externalSignal)
-      }
-    }
-
-    throw lastError instanceof Error ? lastError : new Error('Gemini ASR request failed after retries')
+  private async postFormDataWithRetry(
+    endpoint: string,
+    headers: Record<string, string>,
+    buildForm: () => FormData,
+    timeoutMs: number,
+    maxRetries: number,
+    externalSignal?: AbortSignal,
+    onRateLimit?: (retryAfterMs: number) => void
+  ): Promise<HttpTextResponse> {
+    return this.requestWithRetry({
+      endpoint,
+      method: 'POST',
+      headers,
+      buildBody: buildForm,
+      timeoutMs,
+      maxRetries,
+      externalSignal,
+      onRateLimit,
+      errorLabel: 'ASR multipart request'
+    })
   }
 
   private async postMultipartWithRetry(
     endpoint: string,
     chunk: AudioChunk,
     config: AsrRequestConfig,
-    format: 'verbose_json' | 'json'
-  ): Promise<Response> {
+    params: OpenAiFormParams
+  ): Promise<HttpTextResponse> {
     const maxRetries = Math.max(1, config.maxRetries ?? DEFAULT_MAX_RETRIES)
     const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const headers = buildAuthHeaders(config.apiKey, config.customHeaders)
 
-    let lastError: unknown = null
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (config.signal?.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError')
-      }
-
-      const form = this.buildFormData(chunk, config, format)
-      const { signal, cleanup } = createCombinedSignal(config.signal, timeoutMs)
-
-      try {
-        const response = await this.fetchImpl(endpoint, {
-          method: 'POST',
-          headers,
-          body: form,
-          signal
-        })
-
-        cleanup()
-
-        if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt === maxRetries) {
-          return response
-        }
-
-        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
-        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
-        const jitterMs = Math.round(Math.random() * Math.min(250, backoffMs * 0.25))
-        // Drain body so underlying socket can be reused
-        await response.text().catch(() => undefined)
-        await sleepAbortable(retryAfterMs ?? backoffMs + jitterMs, config.signal)
-      } catch (error) {
-        cleanup()
-        if (config.signal?.aborted || isAbortError(error)) {
-          throw error
-        }
-        lastError = error
-        if (attempt === maxRetries) {
-          throw error
-        }
-        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
-        await sleepAbortable(backoffMs, config.signal)
-      }
-    }
-
-    throw lastError instanceof Error ? lastError : new Error('ASR request failed after retries')
+    return this.postFormDataWithRetry(
+      endpoint,
+      headers,
+      () => this.buildFormData(chunk, config, params),
+      timeoutMs,
+      maxRetries,
+      config.signal,
+      config.onRateLimit
+    )
   }
 
   private parseTranscriptionPayload(
     rawBody: string,
-    format: 'verbose_json' | 'json',
+    _format: 'verbose_json' | 'json',
     chunk: AudioChunk,
-    track: AudioTrackType
+    track: AudioTrackType,
+    locale: LocaleCode = 'zh-CN'
   ): RawAsrSegment[] {
     const trimmed = rawBody.trim()
     if (!trimmed) {
@@ -1496,7 +2731,10 @@ export class AsrClient {
 
     let parsed: WhisperResponseJson | null = null
     try {
-      parsed = JSON.parse(trimmed) as WhisperResponseJson
+      const rawParsed: unknown = JSON.parse(trimmed)
+      if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+        parsed = rawParsed as WhisperResponseJson
+      }
     } catch {
       // Some non-standard local whisper endpoints may return plain text
       return [
@@ -1510,48 +2748,33 @@ export class AsrClient {
       ]
     }
 
-    if (
-      format === 'verbose_json' &&
-      parsed &&
-      Array.isArray(parsed.segments) &&
-      parsed.segments.length > 0
-    ) {
-      const results: RawAsrSegment[] = []
-      for (const seg of parsed.segments) {
-        const text = typeof seg.text === 'string' ? seg.text.trim() : ''
-        if (!text) continue
-        // Filter very high no_speech_prob tiny noise fragments
-        if (typeof seg.no_speech_prob === 'number' && seg.no_speech_prob > 0.92 && text.length < 6) {
-          continue
-        }
-        const localStart = typeof seg.start === 'number' && Number.isFinite(seg.start) ? Math.max(0, seg.start) : 0
-        const localEnd =
-          typeof seg.end === 'number' && Number.isFinite(seg.end)
-            ? Math.max(localStart, seg.end)
-            : Math.max(localStart, chunk.durationSec)
-
-        const confidence =
-          typeof seg.avg_logprob === 'number' && Number.isFinite(seg.avg_logprob)
-            ? Math.max(0, Math.min(1, Math.exp(seg.avg_logprob)))
-            : undefined
-
-        results.push({
-          startSec: Number((chunk.offsetSec + localStart).toFixed(3)),
-          endSec: Number((chunk.offsetSec + localEnd).toFixed(3)),
-          track,
-          speaker: typeof seg.speaker === 'string' && seg.speaker.trim() ? seg.speaker.trim() : undefined,
-          text,
-          confidence,
-          rms: chunk.rms
-        })
-      }
-
+    if (parsed && Array.isArray(parsed.segments) && parsed.segments.length > 0) {
+      const results = parseSegmentsArray(
+        parsed.segments,
+        chunk.offsetSec,
+        chunk.durationSec,
+        track,
+        locale,
+        chunk.rms
+      )
       if (results.length > 0) {
         return results
       }
     }
 
-    const fullText = typeof parsed?.text === 'string' ? parsed.text.trim() : ''
+    if (parsed && Array.isArray(parsed.words) && parsed.words.length > 0) {
+      const grouped = parseWordsArray(parsed.words, chunk.offsetSec, track, locale, chunk.rms)
+      if (grouped.length > 0) {
+        return grouped
+      }
+    }
+
+    const fullText =
+      typeof parsed?.text === 'string' && parsed.text.trim()
+        ? parsed.text.trim()
+        : typeof parsed?.markdown === 'string' && parsed.markdown.trim()
+          ? parsed.markdown.trim()
+          : ''
     if (!fullText) {
       return []
     }
@@ -1568,17 +2791,52 @@ export class AsrClient {
   }
 }
 
+function normalizeUpstreamProgress(val: unknown): number | undefined {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    return undefined
+  }
+  if (val < 0) return 0
+  if (val > 1) {
+    return Math.min(1, val / 100)
+  }
+  return val
+}
+
+function extractAsyncJobError(body: Record<string, unknown>): string {
+  const errField = body.error
+  if (typeof errField === 'string' && errField.trim()) {
+    return errField.trim()
+  }
+  if (errField && typeof errField === 'object') {
+    const obj = errField as { message?: unknown; detail?: unknown }
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim()
+  }
+  if (typeof body.message === 'string' && body.message.trim()) return body.message.trim()
+  if (typeof body.detail === 'string' && body.detail.trim()) return body.detail.trim()
+  return 'Unknown upstream error'
+}
+
 function scoreAsrModelOrder(id: string, protocol: AsrProtocolType): number {
   const lower = id.toLowerCase()
   if (lower === 'gemini-transcribe-1') return 0
+  if (lower.includes('qwen3-asr') || lower.includes('qwen-asr')) return 1
   if (lower.includes('transcribe')) return 1
+  if (
+    lower.includes('paraformer') ||
+    lower.includes('funasr') ||
+    lower.includes('sensevoice') ||
+    lower.includes('whisper')
+  ) {
+    return 2
+  }
   if (protocol === 'gemini') {
     if (lower.includes('flash') && !lower.includes('image') && !lower.includes('tts')) return 2
     if (lower.includes('pro') && !lower.includes('image')) return 3
     return 4
   }
-  if (lower.includes('whisper') || lower.includes('sensevoice') || lower.includes('asr') || lower.includes('speech')) {
-    return 2
+  if (lower.includes('asr') || lower.includes('speech') || lower.includes('stt')) {
+    return 3
   }
   return 5
 }

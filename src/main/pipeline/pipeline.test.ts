@@ -23,6 +23,7 @@ import {
   looksAbruptlyTruncated,
   mergeAndPostProcessTranscript,
   mergeContinuationText,
+  parseAsrModelListResponse,
   parseSelectedTemplateId,
   resolveAnthropicMessagesEndpoint,
   resolveAsrEndpoint,
@@ -34,6 +35,15 @@ import {
   suppressCrossTrackBleed,
   type FetchLike
 } from './index'
+import {
+  formatDiarizedSpeaker,
+  inferAsrProtocol,
+  resolveAsyncMeetingStatusEndpoint,
+  resolveAsyncMeetingsTranscribeEndpoint,
+  resolveOpenAiApiBase
+} from './asr-client'
+import { createAdaptiveConcurrencyController } from './pipeline-manager'
+import type { PipelineProgressEvent } from '@shared/types'
 
 const tempDirs: string[] = []
 
@@ -1082,5 +1092,1060 @@ describe('PipelineManager end-to-end orchestration', () => {
     expect(completed.summaryMarkdown).not.toContain('- [ ]- [ ]')
 
     db.close()
+  })
+})
+
+describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
+  it('immediately aborts sibling workers on first failure and prevents zombie progress or DB stage overwrite', async () => {
+    const root = makeTempDir('meeting-relay-zombie-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        chunkSeconds: 20,
+        asyncMode: 'off',
+        concurrency: 3,
+        autoTranscribe: false
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-test')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: 'Zombie Worker Abort Test',
+      appId: 'manual',
+      appName: '手动录制',
+      status: 'recorded'
+    })
+
+    // 55s continuous WAV at chunkSeconds=20 -> 3 chunks running concurrently
+    const sr = 16000
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(55, sr, 0.25), sr, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let siblingWasAborted = false
+    let resolveSiblingStarted!: () => void
+    const siblingStarted = new Promise<void>((resolve) => {
+      resolveSiblingStarted = resolve
+    })
+
+    const zombieCheckFetch: FetchLike = async (_url, init) => {
+      const form = init?.body as FormData
+      const file = form.get('file') as { name?: string } | null
+      const fileName = file?.name ?? ''
+
+      if (fileName.includes('001')) {
+        // Wait until sibling chunk #002 is definitely in-flight before failing permanently with 429
+        await siblingStarted
+        return new Response(
+          JSON.stringify({ error: { message: 'Quota exceeded on upstream node' } }),
+          { status: 429, headers: { 'Retry-After': '0' } }
+        )
+      }
+      if (fileName.includes('002')) {
+        resolveSiblingStarted()
+      }
+      // Sibling worker stays in-flight until aborted; if NOT aborted, it would resolve later as a zombie!
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 5_000)
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            siblingWasAborted = true
+            clearTimeout(timer)
+            reject(new DOMException('Sibling aborted', 'AbortError'))
+          },
+          { once: true }
+        )
+      })
+      return new Response(JSON.stringify({ text: 'zombie response should never arrive' }), {
+        status: 200
+      })
+    }
+
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({ fetchImpl: zombieCheckFetch, baseRetryDelayMs: 1 })
+    })
+
+    const progressEvents: PipelineProgressEvent[] = []
+    mgr.onProgress((evt) => {
+      progressEvents.push(evt)
+    })
+
+    await expect(mgr.transcribe({ meetingId: meeting.id })).rejects.toThrow(
+      /HTTP 429.*Quota exceeded on upstream node/
+    )
+
+    // Allow any stray timers/microtasks to flush
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(siblingWasAborted).toBe(true)
+    expect(mgr.isRunning(meeting.id)).toBe(false)
+    expect(repo.get(meeting.id)?.status).toBe('error')
+
+    // Every emitted progress event must carry a jobId, and ZERO non-terminal events may occur after 'error'
+    expect(progressEvents.length).toBeGreaterThan(0)
+    expect(progressEvents.every((e) => typeof e.jobId === 'string' && e.jobId.length > 0)).toBe(true)
+    const errorIdx = progressEvents.findIndex((e) => e.stage === 'error')
+    expect(errorIdx).toBeGreaterThanOrEqual(0)
+    expect(progressEvents.slice(errorIdx + 1)).toHaveLength(0)
+
+    // Verify DB pipeline job stayed in failed/error state (never overwritten back to transcribing)
+    const jobRow = db.connection
+      .prepare('SELECT status, stage FROM pipeline_jobs WHERE meeting_id = ? ORDER BY rowid DESC LIMIT 1')
+      .get(meeting.id) as { status: string; stage: string } | undefined
+    expect(jobRow?.status).toBe('failed')
+    expect(jobRow?.stage).toBe('error')
+
+    // Verify summarize() Map-Reduce also immediately aborts sibling worker on first failure
+    const longSegments = Array.from({ length: 80 }, (_, i) => ({
+      id: `seg-${i}`,
+      startSec: i * 10,
+      endSec: i * 10 + 8,
+      track: 'system' as const,
+      speaker: '说话人 1',
+      text: `第 ${i + 1} 段关于系统架构升级、预算核对与研发排期里程碑的完整记录内容。`,
+      rawText: `第 ${i + 1} 段关于系统架构升级、预算核对与研发排期里程碑的完整记录内容。`
+    }))
+    repo.saveTranscript(meeting.id, longSegments)
+    secretStore.set('aiApiKey', 'sk-ai-test')
+    configStore.update({ ai: { defaultTemplateId: 'general-meeting' } })
+
+    let mapReqCount = 0
+    let mapSiblingAborted = false
+    let resolveMapSiblingStarted!: () => void
+    const mapSiblingStarted = new Promise<void>((resolve) => {
+      resolveMapSiblingStarted = resolve
+    })
+    const zombieMapFetch: FetchLike = async (_url, init) => {
+      const idx = ++mapReqCount
+      if (idx === 1) {
+        await mapSiblingStarted
+        return new Response(JSON.stringify({ error: { message: 'Map AI failed' } }), { status: 400 })
+      }
+      if (idx === 2) {
+        resolveMapSiblingStarted()
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 5_000)
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            mapSiblingAborted = true
+            clearTimeout(timer)
+            reject(new DOMException('Map sibling aborted', 'AbortError'))
+          },
+          { once: true }
+        )
+      })
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'zombie' } }] }), {
+        status: 200
+      })
+    }
+    const mapMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      aiClient: new AiClient({ fetchImpl: zombieMapFetch, baseRetryDelayMs: 1 }),
+      mapConcurrency: 2,
+      singlePassCharBudget: 4000,
+      mapChunkCharSize: 2000
+    })
+    const sumEvents: PipelineProgressEvent[] = []
+    mapMgr.onProgress((evt) => sumEvents.push(evt))
+    await expect(mapMgr.summarize({ meetingId: meeting.id })).rejects.toThrow(/Map AI failed/)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mapSiblingAborted).toBe(true)
+    const sumErrIdx = sumEvents.findIndex((e) => e.stage === 'error')
+    expect(sumErrIdx).toBeGreaterThanOrEqual(0)
+    expect(sumEvents.slice(sumErrIdx + 1)).toHaveLength(0)
+
+    // Also test cancel() when NO active job exists (e.g., renderer stuck on stale 'transcribing' status)
+    repo.updateState(meeting.id, { status: 'transcribing', errorMessage: null })
+    const cleanupEvents: PipelineProgressEvent[] = []
+    const offCleanup = mgr.onProgress((evt) => cleanupEvents.push(evt))
+    mgr.cancel(meeting.id)
+    offCleanup()
+    expect(repo.get(meeting.id)?.status).toBe('transcribed')
+    expect(cleanupEvents.some((e) => e.meetingId === meeting.id && e.stage === 'done')).toBe(true)
+
+    db.close()
+  })
+
+  it('protects slow response.text() body reads under timeoutMs and caps TimeoutError retries at 1', async () => {
+    let attempts = 0
+    const slowBodyFetch: FetchLike = async () => {
+      attempts++
+      // Headers arrive immediately (HTTP 200), but body stream stalls forever
+      const neverEndingStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally never enqueue or close
+        }
+      })
+      return new Response(neverEndingStream, { status: 200 })
+    }
+
+    const client = new AsrClient({ fetchImpl: slowBodyFetch, baseRetryDelayMs: 5 })
+    const startedAt = Date.now()
+    await expect(
+      client.transcribeChunk(
+        {
+          index: 0,
+          buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+          fileName: 'slow.wav',
+          mimeType: 'audio/wav',
+          offsetSec: 0,
+          durationSec: 1,
+          rms: 0.2
+        },
+        'system',
+        {
+          protocol: 'openai',
+          baseUrl: 'https://api.io-ai.tech/v1',
+          model: 'Qwen3-ASR-1.7B',
+          apiKey: 'sk-test',
+          timeoutMs: 60,
+          maxRetries: 3
+        }
+      )
+    ).rejects.toThrow(/timed out/i)
+
+    const elapsedMs = Date.now() - startedAt
+    // TimeoutError retries at most 1 time (2 total attempts, NOT 3)
+    expect(attempts).toBe(2)
+    expect(elapsedMs).toBeLessThan(2000)
+  })
+
+  it('preserves upstream detail on HTTP 401/403/404/429 and drops AIMD concurrency to 1 immediately on 429', async () => {
+    // 1. Unit-test AIMD controller rules
+    const customAuto = createAdaptiveConcurrencyController({
+      configuredConcurrency: 0,
+      provider: 'custom',
+      baseUrl: 'https://api.io-ai.tech/v1'
+    })
+    expect(customAuto.getLimit()).toBe(1)
+    customAuto.onSuccess()
+    customAuto.onSuccess()
+    customAuto.onSuccess()
+    expect(customAuto.getLimit()).toBe(1) // stays 1 when initial === 1
+
+    const cloudAuto = createAdaptiveConcurrencyController({
+      configuredConcurrency: 0,
+      provider: 'openai-whisper',
+      baseUrl: 'https://api.openai.com/v1'
+    })
+    expect(cloudAuto.getLimit()).toBe(2)
+    cloudAuto.onRateLimit(10)
+    expect(cloudAuto.getLimit()).toBe(1) // immediately drops to 1 on 429
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess()
+    expect(cloudAuto.getLimit()).toBe(1)
+    cloudAuto.onSuccess() // 3rd consecutive clean success -> ramps up 1 -> 2
+    expect(cloudAuto.getLimit()).toBe(2)
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess() // 3 more -> ramps up 2 -> 3 (cap)
+    expect(cloudAuto.getLimit()).toBe(3)
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess()
+    expect(cloudAuto.getLimit()).toBe(3) // capped at 3
+
+    // 2. Verify HTTP 401/403/404/429 diagnostics preserve real upstream detail
+    for (const [status, detail] of [
+      [401, 'Invalid token sk-xxx'],
+      [403, 'Account suspended for billing'],
+      [404, 'Model Qwen3-ASR-99B not deployed'],
+      [429, 'RPM limit 5/min exceeded for tier free']
+    ] as const) {
+      const diagClient = new AsrClient({
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { message: detail } }), {
+            status,
+            headers: status === 429 ? { 'Retry-After': '0' } : undefined
+          }),
+        baseRetryDelayMs: 1
+      })
+      await expect(
+        diagClient.transcribeChunk(
+          {
+            index: 0,
+            buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+            fileName: 'c.wav',
+            mimeType: 'audio/wav',
+            offsetSec: 0,
+            durationSec: 1,
+            rms: 0.2
+          },
+          'mic',
+          {
+            protocol: 'openai',
+            baseUrl: 'https://api.io-ai.tech/v1',
+            model: 'Qwen3-ASR-1.7B',
+            apiKey: 'sk-test',
+            maxRetries: 1
+          }
+        )
+      ).rejects.toThrow(detail)
+    }
+
+    // 3. End-to-end AIMD throttle in PipelineManager: starts at concurrency 3, drops to 1 after first 429
+    const root = makeTempDir('meeting-relay-aimd-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'openai-whisper',
+        protocol: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'whisper-1',
+        chunkSeconds: 20,
+        asyncMode: 'off',
+        concurrency: 3,
+        enableDiarization: false
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-test')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: 'AIMD Rate Limit Test',
+      appId: 'manual',
+      appName: '手动录制',
+      status: 'recorded'
+    })
+    // 110s continuous WAV at 20s chunks -> 6 chunks
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(110, 16000, 0.25), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let activeCount = 0
+    let maxConcurrentAfter429 = 0
+    let triggered429 = false
+    let finishedAfter429 = 0
+    let callSeq = 0
+
+    const aimdFetch: FetchLike = async () => {
+      const seq = ++callSeq
+      activeCount++
+      const observeAfter429 = triggered429 && finishedAfter429 >= 2
+      if (observeAfter429 && activeCount > maxConcurrentAfter429) {
+        maxConcurrentAfter429 = activeCount
+      }
+
+      if (seq === 1) {
+        triggered429 = true
+        activeCount--
+        return new Response(JSON.stringify({ error: { message: 'Slow down' } }), {
+          status: 429,
+          headers: { 'Retry-After': '0' }
+        })
+      }
+
+      await new Promise((r) => setTimeout(r, 12))
+      activeCount--
+      if (triggered429) {
+        finishedAfter429++
+      }
+      return new Response(JSON.stringify({ text: `chunk-${seq}` }), { status: 200 })
+    }
+
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({ fetchImpl: aimdFetch, baseRetryDelayMs: 1 })
+    })
+
+    const detail = await mgr.transcribe({ meetingId: meeting.id })
+    expect(detail.status).toBe('transcribed')
+    expect(detail.segments.length).toBeGreaterThanOrEqual(5)
+    // After initial in-flight workers drained following 429, subsequent waves stayed at concurrency 1
+    expect(maxConcurrentAfter429).toBe(1)
+
+    db.close()
+  })
+
+  it('auto-resplits oversized WAV chunks on HTTP 413, caches maxSyncChunkSec, and preserves timeline offsets', async () => {
+    const sr = 16000
+    const longWav = encodeWavPcm16(makeToneSamples(60, sr, 0.25), sr, 1)
+    const uploadedByteSizes: number[] = []
+
+    const resplitFetch: FetchLike = async (_url, init) => {
+      const form = init?.body as FormData
+      const blob = form.get('file') as Blob
+      const byteSize = blob.size
+      uploadedByteSizes.push(byteSize)
+      // Reject any WAV longer than ~35s (~1.12 MB at 16kHz mono PCM16) with HTTP 413
+      if (byteSize > 35 * sr * 2 + 100) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Audio exceeds 40-second maximum duration limit' } }),
+          { status: 413 }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          segments: [{ start: 1.0, end: 5.0, text: `片段(${Math.round((byteSize - 44) / (sr * 2))}s)` }]
+        }),
+        { status: 200 }
+      )
+    }
+
+    const client = new AsrClient({ fetchImpl: resplitFetch, baseRetryDelayMs: 1 })
+    const segs = await client.transcribeChunk(
+      {
+        index: 0,
+        buffer: longWav,
+        fileName: 'system-chunk-001.wav',
+        mimeType: 'audio/wav',
+        offsetSec: 100,
+        durationSec: 60,
+        rms: 0.25
+      },
+      'system',
+      {
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-test'
+      }
+    )
+
+    // 1st attempt got 413, then resplit into >= 2 sub-chunks <= 30s (floor(40 * 0.75) = 30) and succeeded
+    expect(uploadedByteSizes.length).toBeGreaterThanOrEqual(3)
+    expect(segs.length).toBeGreaterThanOrEqual(2)
+    expect(segs[0].startSec).toBeCloseTo(101.0, 1)
+    expect(segs[1].startSec).toBeGreaterThan(120)
+
+    const caps = client.getCachedCapabilities('https://api.io-ai.tech/v1', 'Qwen3-ASR-1.7B')
+    expect(caps?.maxSyncChunkSec).toBe(30)
+  })
+
+  it('supports native async POST /v1/meetings/transcribe polling and maps SPEAKER_00/SPEAKER_01 without collision', async () => {
+    // 1. Direct speaker normalization unit checks (no SPEAKER_00 == SPEAKER_01 collision!)
+    expect(formatDiarizedSpeaker('SPEAKER_00', 'zh-CN')).toBe('说话人 1')
+    expect(formatDiarizedSpeaker('SPEAKER_01', 'zh-CN')).toBe('说话人 2')
+    expect(formatDiarizedSpeaker('SPEAKER_02', 'en-US')).toBe('Speaker 3')
+    expect(formatDiarizedSpeaker('spk_0', 'zh-CN')).toBe('说话人 1')
+    expect(formatDiarizedSpeaker('spk_1', 'zh-CN')).toBe('说话人 2')
+    expect(formatDiarizedSpeaker('0', 'zh-CN')).toBe('说话人 1')
+    expect(formatDiarizedSpeaker('Speaker 1', 'zh-CN')).toBe('说话人 1')
+    expect(formatDiarizedSpeaker('Speaker 2', 'zh-CN')).toBe('说话人 2')
+    expect(formatDiarizedSpeaker(1, 'zh-CN')).toBe('说话人 1')
+    expect(formatDiarizedSpeaker(2, 'zh-CN')).toBe('说话人 2')
+
+    // 2. End-to-end PipelineManager async meeting transcription with polling & progress mapping
+    const root = makeTempDir('meeting-relay-async-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'auto',
+        baseUrl: 'https://api.io-ai.tech', // Bare host URL!
+        model: 'Qwen3-ASR-1.7B',
+        language: 'zh',
+        asyncMode: 'auto',
+        enableDiarization: true,
+        enableCorpusPrompt: true
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-newapi')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    corpus.create({
+      term: 'Qwen3-ASR',
+      aliases: ['千问语音'],
+      description: 'ASR model',
+      category: '产品',
+      enabled: true
+    })
+
+    const meeting = repo.createMeeting({
+      title: 'Long Single Track Meeting',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    // 45s single-track WAV (> 30s with enableDiarization: true -> triggers async automatically)
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(45, 16000, 0.2), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let pollStep = 0
+    let capturedSubmitUrl = ''
+    let capturedPollUrl = ''
+    let capturedSummarizeFlag = ''
+    let capturedDiarizeFlag = ''
+    let capturedContext = ''
+
+    const asyncFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+        capturedSubmitUrl = urlStr
+        const form = init.body as FormData
+        capturedSummarizeFlag = String(form.get('summarize'))
+        capturedDiarizeFlag = String(form.get('diarize'))
+        capturedContext = String(form.get('context') ?? '')
+        return new Response(
+          JSON.stringify({ job_id: 'job_qwen_123', status: 'queued', stage: 'queued', progress: 0 }),
+          { status: 202 }
+        )
+      }
+      if (init?.method === 'GET' && urlStr.includes('/v1/meetings/job_qwen_123')) {
+        capturedPollUrl = urlStr
+        pollStep++
+        if (pollStep === 1) {
+          return new Response(
+            JSON.stringify({
+              job_id: 'job_qwen_123',
+              status: 'processing',
+              stage: 'diarizing',
+              progress: 0.35
+            }),
+            { status: 200 }
+          )
+        }
+        if (pollStep === 2) {
+          return new Response(
+            JSON.stringify({
+              job_id: 'job_qwen_123',
+              status: 'processing',
+              stage: 'transcribing',
+              progress: 0.72
+            }),
+            { status: 200 }
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: 'job_qwen_123',
+            status: 'completed',
+            stage: 'done',
+            progress: 1.0,
+            result: {
+              segments: [
+                { start: 0.5, end: 4.0, speaker: 'SPEAKER_00', text: '欢迎使用千问语音长音频转写。' },
+                { start: 4.4, end: 8.2, speaker: 'SPEAKER_01', text: '收到，说话人分离很准确。' }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('Unexpected endpoint', { status: 404 })
+    }
+
+    const asrClient = new AsrClient({ fetchImpl: asyncFetch, baseRetryDelayMs: 1 })
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient,
+      asyncPollInitialDelayMs: 2,
+      asyncPollMaxDelayMs: 5
+    })
+
+    const progressStages: string[] = []
+    mgr.onProgress((e) => {
+      if (e.detail) progressStages.push(e.detail)
+    })
+
+    const detail = await mgr.transcribe({ meetingId: meeting.id })
+    expect(capturedSubmitUrl).toBe('https://api.io-ai.tech/v1/meetings/transcribe')
+    expect(capturedPollUrl).toBe('https://api.io-ai.tech/v1/meetings/job_qwen_123?include_text=true')
+    expect(capturedSummarizeFlag).toBe('false')
+    expect(capturedDiarizeFlag).toBe('true')
+    expect(capturedContext).toContain('Qwen3-ASR')
+    expect(pollStep).toBe(3)
+    expect(progressStages).toContain('diarizing')
+    expect(progressStages).toContain('transcribing')
+
+    expect(detail.status).toBe('transcribed')
+    expect(detail.segments).toHaveLength(2)
+    expect(detail.segments[0].speaker).toBe('说话人 1')
+    expect(detail.segments[0].text).toContain('Qwen3-ASR')
+    expect(detail.segments[1].speaker).toBe('说话人 2')
+    expect(detail.segments[1].text).toContain('说话人分离很准确')
+
+    expect(
+      asrClient.getCachedCapabilities('https://api.io-ai.tech', 'Qwen3-ASR-1.7B')
+        ?.supportsAsyncMeetings
+    ).toBe(true)
+
+    db.close()
+  })
+
+  it('silently falls back from async 404 to local VAD-chunked sync /audio/transcriptions and caches capability', async () => {
+    const root = makeTempDir('meeting-relay-async-fb-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'openai-whisper',
+        protocol: 'auto',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'whisper-1',
+        chunkSeconds: 85,
+        asyncMode: 'auto',
+        enableDiarization: true
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-openai')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const createMeeting40s = (title: string) => {
+      const m = repo.createMeeting({
+        title,
+        appId: 'manual',
+        appName: '手动录制',
+        status: 'recorded'
+      })
+      writeFileSync(
+        join(m.dirPath, 'system.wav'),
+        encodeWavPcm16(makeToneSamples(40, 16000, 0.2), 16000, 1)
+      )
+      repo.refreshAudioMetadata(m.id)
+      return m
+    }
+
+    const m1 = createMeeting40s('First Meeting 40s')
+    const m2 = createMeeting40s('Second Meeting 40s')
+
+    let asyncRequests = 0
+    let syncRequests = 0
+
+    const fallbackFetch: FetchLike = async (url) => {
+      const urlStr = String(url)
+      if (urlStr.endsWith('/meetings/transcribe')) {
+        asyncRequests++
+        return new Response(JSON.stringify({ error: { message: 'Not Found' } }), { status: 404 })
+      }
+      if (urlStr.endsWith('/audio/transcriptions')) {
+        syncRequests++
+        return new Response(
+          JSON.stringify({
+            segments: [{ start: 0.2, end: 2.0, speaker: 'SPEAKER_00', text: '同步降级转写成功' }]
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('Unexpected', { status: 500 })
+    }
+
+    const asrClient = new AsrClient({ fetchImpl: fallbackFetch, baseRetryDelayMs: 1 })
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient
+    })
+
+    // First meeting probes /v1/meetings/transcribe -> 404 -> caches false -> falls back to sync
+    const res1 = await mgr.transcribe({ meetingId: m1.id })
+    expect(res1.status).toBe('transcribed')
+    expect(res1.segments[0].text).toBe('同步降级转写成功')
+    expect(res1.segments[0].speaker).toBe('说话人 1')
+    expect(asyncRequests).toBe(1)
+    expect(syncRequests).toBe(1)
+    expect(
+      asrClient.getCachedCapabilities('https://api.openai.com/v1', 'whisper-1')
+        ?.supportsAsyncMeetings
+    ).toBe(false)
+
+    // Second meeting skips /v1/meetings/transcribe completely thanks to capability cache!
+    const res2 = await mgr.transcribe({ meetingId: m2.id })
+    expect(res2.status).toBe('transcribed')
+    expect(asyncRequests).toBe(1)
+    expect(syncRequests).toBe(2)
+
+    db.close()
+  })
+
+  it('progressively downgrades HTTP 400/422 parameters (diarize -> verbose_json -> json -> bare) and caches learned params', async () => {
+    const seenForms: Array<{
+      hasDiarize: boolean
+      format: string | null
+      hasPrompt: boolean
+      hasTemp: boolean
+    }> = []
+
+    const strictFetch: FetchLike = async (_url, init) => {
+      const form = init?.body as FormData
+      const snapshot = {
+        hasDiarize: form.has('diarize'),
+        format: form.get('response_format') as string | null,
+        hasPrompt: form.has('prompt'),
+        hasTemp: form.has('temperature')
+      }
+      seenForms.push(snapshot)
+
+      if (snapshot.hasDiarize) {
+        return new Response(JSON.stringify({ error: 'diarize param unsupported' }), { status: 422 })
+      }
+      if (snapshot.format === 'verbose_json') {
+        return new Response(JSON.stringify({ error: 'verbose_json unsupported' }), { status: 400 })
+      }
+      if (snapshot.hasPrompt || snapshot.hasTemp || snapshot.format !== null) {
+        return new Response(JSON.stringify({ error: 'extra params unsupported' }), { status: 400 })
+      }
+      return new Response(
+        JSON.stringify({
+          words: [
+            { start: 0.1, end: 0.5, speaker: 'SPEAKER_00', word: '你好' },
+            { start: 0.5, end: 0.9, speaker: 'SPEAKER_00', word: '世界。' },
+            { start: 2.5, end: 3.0, speaker: 'SPEAKER_01', word: '收到。' }
+          ]
+        }),
+        { status: 200 }
+      )
+    }
+
+    const client = new AsrClient({ fetchImpl: strictFetch, baseRetryDelayMs: 1 })
+    const chunk = {
+      index: 0,
+      buffer: encodeWavPcm16(makeToneSamples(3, 16000, 0.2), 16000, 1),
+      fileName: 'c.wav',
+      mimeType: 'audio/wav',
+      offsetSec: 10,
+      durationSec: 3,
+      rms: 0.2
+    }
+    const reqCfg = {
+      protocol: 'openai' as const,
+      baseUrl: 'https://strict-asr.example.com/v1',
+      model: 'strict-model',
+      apiKey: 'sk-test',
+      language: 'zh',
+      prompt: '术语列表',
+      requestVerboseJson: true,
+      enableDiarization: true,
+      locale: 'zh-CN' as const
+    }
+
+    // Chunk 1 walks through 4 progressive attempts: full -> no diarize -> json -> bare
+    const segs1 = await client.transcribeChunk(chunk, 'system', reqCfg)
+    expect(seenForms).toEqual([
+      { hasDiarize: true, format: 'verbose_json', hasPrompt: true, hasTemp: true },
+      { hasDiarize: false, format: 'verbose_json', hasPrompt: true, hasTemp: true },
+      { hasDiarize: false, format: 'json', hasPrompt: true, hasTemp: true },
+      { hasDiarize: false, format: null, hasPrompt: false, hasTemp: false }
+    ])
+    expect(segs1).toHaveLength(2)
+    expect(segs1[0].speaker).toBe('说话人 1')
+    expect(segs1[0].text).toBe('你好世界。')
+    expect(segs1[1].speaker).toBe('说话人 2')
+    expect(segs1[1].text).toBe('收到。')
+
+    // Chunk 2 immediately sends bare in 1 single request using cached capabilities
+    const segs2 = await client.transcribeChunk(chunk, 'system', reqCfg)
+    expect(seenForms).toHaveLength(5)
+    expect(seenForms[4]).toEqual({
+      hasDiarize: false,
+      format: null,
+      hasPrompt: false,
+      hasTemp: false
+    })
+    expect(segs2).toHaveLength(2)
+  })
+
+  it('infers protocol: auto (Gemini vs OpenAI), normalizes URLs, probes /v1/meetings in testAsrConnection, and prioritizes ASR models', async () => {
+    // 1. Auto protocol inference
+    expect(inferAsrProtocol('auto', 'https://generativelanguage.googleapis.com/v1beta', 'anything')).toBe(
+      'gemini'
+    )
+    expect(inferAsrProtocol('auto', 'https://my-proxy.test/v1beta/interactions', 'foo')).toBe('gemini')
+    expect(inferAsrProtocol('auto', 'https://my-proxy.test/v1', 'gemini-transcribe-1')).toBe('gemini')
+    expect(inferAsrProtocol('auto', 'https://api.io-ai.tech', 'Qwen3-ASR-1.7B')).toBe('openai')
+    expect(inferAsrProtocol('openai', 'https://generativelanguage.googleapis.com', 'whisper-1')).toBe(
+      'openai'
+    )
+
+    // 2. Robust URL normalization
+    expect(resolveOpenAiApiBase('https://api.io-ai.tech')).toBe('https://api.io-ai.tech/v1')
+    expect(resolveOpenAiApiBase('https://api.io-ai.tech/v1/')).toBe('https://api.io-ai.tech/v1')
+    expect(resolveAsrEndpoint('https://api.io-ai.tech')).toBe(
+      'https://api.io-ai.tech/v1/audio/transcriptions'
+    )
+    expect(resolveAsrEndpoint('https://api.io-ai.tech/v1/meetings/transcribe')).toBe(
+      'https://api.io-ai.tech/v1/audio/transcriptions'
+    )
+    expect(resolveAsyncMeetingsTranscribeEndpoint('https://api.io-ai.tech')).toBe(
+      'https://api.io-ai.tech/v1/meetings/transcribe'
+    )
+    expect(resolveAsyncMeetingsTranscribeEndpoint('https://api.io-ai.tech/v1/audio/transcriptions')).toBe(
+      'https://api.io-ai.tech/v1/meetings/transcribe'
+    )
+    expect(resolveAsyncMeetingStatusEndpoint('https://api.io-ai.tech', 'job/1')).toBe(
+      'https://api.io-ai.tech/v1/meetings/job%2F1?include_text=true'
+    )
+
+    // 3. testAsrConnection resolves 'auto' and probes GET /v1/meetings for capabilities
+    const probeUrls: string[] = []
+    const probeFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      probeUrls.push(`${init?.method ?? 'GET'} ${urlStr}`)
+      if (urlStr.endsWith('/v1/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: '' }), { status: 200 })
+      }
+      if (urlStr.endsWith('/v1/meetings')) {
+        return new Response(JSON.stringify({ jobs: [] }), { status: 200 })
+      }
+      return new Response('Not found', { status: 404 })
+    }
+
+    const client = new AsrClient({ fetchImpl: probeFetch, baseRetryDelayMs: 1 })
+    const testRes = await client.testAsrConnection({
+      protocol: 'auto',
+      baseUrl: 'https://api.io-ai.tech',
+      model: 'Qwen3-ASR-1.7B',
+      apiKey: 'sk-test'
+    })
+    expect(testRes.ok).toBe(true)
+    expect(testRes.capabilities?.protocol).toBe('openai')
+    expect(testRes.capabilities?.supportsAsyncMeetings).toBe(true)
+    expect(probeUrls).toEqual([
+      'POST https://api.io-ai.tech/v1/audio/transcriptions',
+      'GET https://api.io-ai.tech/v1/meetings'
+    ])
+
+    // 4. Custom proxy with gemini-* model auto-falls back from OpenAI 404 to Gemini protocol & caches it
+    let proxyCalls = 0
+    const geminiFallbackFetch: FetchLike = async (url) => {
+      proxyCalls++
+      const urlStr = String(url)
+      if (urlStr.includes('/audio/transcriptions')) {
+        return new Response(JSON.stringify({ error: 'Not Found' }), { status: 404 })
+      }
+      if (urlStr.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '[{"start":0,"end":1,"speaker":"Speaker 1","text":"Gemini自动回退成功"}]' }]
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('Not found', { status: 404 })
+    }
+
+    const fbClient = new AsrClient({ fetchImpl: geminiFallbackFetch, baseRetryDelayMs: 1 })
+    const fbSegs = await fbClient.transcribeChunk(
+      {
+        index: 0,
+        buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+        fileName: 'c.wav',
+        mimeType: 'audio/wav',
+        offsetSec: 0,
+        durationSec: 1,
+        rms: 0.2
+      },
+      'mic',
+      {
+        protocol: 'openai',
+        baseUrl: 'https://custom-gateway.test/v1',
+        model: 'gemini-2.5-flash',
+        apiKey: 'sk-test'
+      }
+    )
+    expect(proxyCalls).toBe(2)
+    expect(fbSegs[0].text).toBe('Gemini自动回退成功')
+    expect(
+      fbClient.getCachedCapabilities('https://custom-gateway.test/v1', 'gemini-2.5-flash')
+        ?.resolvedProtocol
+    ).toBe('gemini')
+
+    // 5. ASR model ordering prioritizes Qwen3-ASR / transcribe / Paraformer / FunASR / SenseVoice / Whisper
+    const ordered = parseAsrModelListResponse(
+      JSON.stringify({
+        data: [
+          { id: 'gpt-4o-mini' },
+          { id: 'whisper-1' },
+          { id: 'paraformer-v2' },
+          { id: 'Qwen3-ASR-1.7B' },
+          { id: 'FunAudioLLM/SenseVoiceSmall' },
+          { id: 'funasr-nano' }
+        ]
+      }),
+      'openai'
+    )
+    expect(ordered[0].id).toBe('Qwen3-ASR-1.7B')
+    expect(ordered[ordered.length - 1].id).toBe('gpt-4o-mini')
+
+    // 6. Regression: GET /v1/meetings returning HTTP 200 HTML SPA page must NOT false-positive supportsAsyncMeetings
+    const htmlProbeFetch: FetchLike = async (url) => {
+      const urlStr = String(url)
+      if (urlStr.endsWith('/v1/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: '' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      if (urlStr.endsWith('/v1/meetings')) {
+        return new Response('<!DOCTYPE html><html><body>SPA Fallback</body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const htmlProbeClient = new AsrClient({ fetchImpl: htmlProbeFetch, baseRetryDelayMs: 1 })
+    const htmlProbeRes = await htmlProbeClient.testAsrConnection({
+      protocol: 'auto',
+      baseUrl: 'https://spa-proxy.example.com/v1',
+      model: 'whisper-1',
+      apiKey: 'sk-test'
+    })
+    expect(htmlProbeRes.ok).toBe(true)
+    expect(htmlProbeRes.capabilities?.supportsAsyncMeetings).toBe(false)
+    expect(
+      htmlProbeClient.getCachedCapabilities('https://spa-proxy.example.com/v1', 'whisper-1')
+        ?.supportsAsyncMeetings
+    ).toBe(false)
+
+    // 7. Regression: async polling checks failed BEFORE stage==='done' and does not return early on processing + stage==='done'
+    const sampleWav = encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1)
+    const failedDoneClient = new AsrClient({
+      fetchImpl: async (url, init) => {
+        const urlStr = String(url)
+        if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+          return new Response(JSON.stringify({ job_id: 'job_fail_done', status: 'queued' }), {
+            status: 202
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: 'job_fail_done',
+            status: 'failed',
+            stage: 'done',
+            error: 'Upstream worker OOM'
+          }),
+          { status: 200 }
+        )
+      },
+      baseRetryDelayMs: 1
+    })
+    await expect(
+      failedDoneClient.transcribeMeetingAsync({
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-test',
+        fileBuffer: sampleWav,
+        fileName: 'test.wav',
+        mimeType: 'audio/wav',
+        track: 'system',
+        pollInitialDelayMs: 2,
+        pollMaxDelayMs: 5
+      })
+    ).rejects.toThrow(/Upstream worker OOM/)
+
+    let processingStagePolls = 0
+    const processingStageDoneClient = new AsrClient({
+      fetchImpl: async (url, init) => {
+        const urlStr = String(url)
+        if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+          return new Response(JSON.stringify({ job_id: 'job_proc_done', status: 'queued' }), {
+            status: 202
+          })
+        }
+        processingStagePolls++
+        if (processingStagePolls === 1) {
+          return new Response(
+            JSON.stringify({
+              job_id: 'job_proc_done',
+              status: 'processing',
+              stage: 'done',
+              progress: 0.99
+            }),
+            { status: 200 }
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: 'job_proc_done',
+            status: 'completed',
+            stage: 'done',
+            progress: 1.0,
+            result: {
+              segments: [{ start: 0, end: 1.2, speaker: 'SPEAKER_00', text: '完整结果已落盘' }]
+            }
+          }),
+          { status: 200 }
+        )
+      },
+      baseRetryDelayMs: 1
+    })
+    const procDoneRes = await processingStageDoneClient.transcribeMeetingAsync({
+      baseUrl: 'https://api.io-ai.tech/v1',
+      model: 'Qwen3-ASR-1.7B',
+      apiKey: 'sk-test',
+      fileBuffer: sampleWav,
+      fileName: 'test.wav',
+      mimeType: 'audio/wav',
+      track: 'system',
+      pollInitialDelayMs: 2,
+      pollMaxDelayMs: 5
+    })
+    expect(processingStagePolls).toBe(2)
+    expect(procDoneRes.supported).toBe(true)
+    if (procDoneRes.supported) {
+      expect(procDoneRes.segments).toHaveLength(1)
+      expect(procDoneRes.segments[0].text).toBe('完整结果已落盘')
+      expect(procDoneRes.segments[0].speaker).toBe('说话人 1')
+    }
   })
 })

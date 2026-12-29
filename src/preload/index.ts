@@ -6,6 +6,8 @@ import type {
   AppConfig,
   AsrModelListOptions,
   AsrTestOptions,
+  AudioDecodeRequest,
+  AudioDecodeResult,
   AudioTrackType,
   CorpusBulkImportRequest,
   CorpusEntryInput,
@@ -50,7 +52,9 @@ const api: ElectronAPI = {
     getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_GET_STATUS),
     set: (key: SecretKeyName, value: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.SECRETS_SET, key, value),
-    delete: (key: SecretKeyName) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_DELETE, key)
+    delete: (key: SecretKeyName) => ipcRenderer.invoke(IPC_CHANNELS.SECRETS_DELETE, key),
+    copy: (from: SecretKeyName, to: SecretKeyName) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SECRETS_COPY, from, to)
   },
   app: {
     getInfo: () => ipcRenderer.invoke(IPC_CHANNELS.APP_GET_INFO),
@@ -107,7 +111,10 @@ const api: ElectronAPI = {
     listAsrModels: (options?: AsrModelListOptions) =>
       ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_LIST_ASR_MODELS, options),
     listAiModels: (options?: AiModelListOptions) =>
-      ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_LIST_AI_MODELS, options)
+      ipcRenderer.invoke(IPC_CHANNELS.PIPELINE_LIST_AI_MODELS, options),
+    respondAudioDecode: (result: AudioDecodeResult) => {
+      ipcRenderer.send(IPC_CHANNELS.AUDIO_DECODE_RESPONSE, result)
+    }
   },
   corpus: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.CORPUS_LIST),
@@ -151,7 +158,9 @@ const api: ElectronAPI = {
     onSummaryStream: (listener: (chunk: SummaryStreamChunk) => void) =>
       subscribe(IPC_CHANNELS.EVENT_SUMMARY_STREAM, listener),
     onNavigate: (listener: (payload: NavigateEventPayload) => void) =>
-      subscribe(IPC_CHANNELS.EVENT_NAVIGATE, listener)
+      subscribe(IPC_CHANNELS.EVENT_NAVIGATE, listener),
+    onDecodeAudioRequest: (listener: (request: AudioDecodeRequest) => void) =>
+      subscribe(IPC_CHANNELS.EVENT_DECODE_AUDIO_REQUEST, listener)
   }
 }
 

@@ -1,4 +1,7 @@
 export {
+  DEFAULT_TARGET_CHUNK_SEC,
+  MAX_TARGET_CHUNK_SEC,
+  MIN_TARGET_CHUNK_SEC,
   chunkWavBuffer,
   computeRms,
   detectSpeechSpans,
@@ -6,13 +9,25 @@ export {
   getAudioMimeType,
   parseWavBuffer,
   prepareAudioChunks,
+  prepareAudioChunksAsync,
   resampleMonoLinear,
+  resplitAudioChunk,
   type AudioChunk,
   type ParsedWavAudio,
+  type PrepareAudioChunksAsyncOptions,
   type SpeechSpan,
   type VadOptions,
   type WavChunkOptions
 } from './wav-chunker'
+
+export {
+  decodeAudioFileToWavBuffer,
+  decodeWithFfmpeg,
+  findFfmpegBinary,
+  resetFfmpegBinaryCache,
+  type AudioDecodeFallback,
+  type DecodeAudioOptions
+} from './audio-decoder'
 
 export {
   applyCorpusCorrections,

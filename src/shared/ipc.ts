@@ -9,6 +9,8 @@ import type {
   AppInfo,
   AsrModelListOptions,
   AsrTestOptions,
+  AudioDecodeRequest,
+  AudioDecodeResult,
   AudioDeviceList,
   AudioTrackType,
   ConnectionTestResult,
@@ -56,6 +58,7 @@ export const IPC_CHANNELS = {
   SECRETS_GET_STATUS: 'secrets:getStatus',
   SECRETS_SET: 'secrets:set',
   SECRETS_DELETE: 'secrets:delete',
+  SECRETS_COPY: 'secrets:copy',
 
   // App, Storage & OS Utilities
   APP_GET_INFO: 'app:getInfo',
@@ -93,6 +96,7 @@ export const IPC_CHANNELS = {
   PIPELINE_TEST_AI: 'pipeline:testAi',
   PIPELINE_LIST_ASR_MODELS: 'pipeline:listAsrModels',
   PIPELINE_LIST_AI_MODELS: 'pipeline:listAiModels',
+  AUDIO_DECODE_RESPONSE: 'audio:decodeResponse',
 
   // Domain Corpus / Vocabulary
   CORPUS_LIST: 'corpus:list',
@@ -122,12 +126,20 @@ export const IPC_CHANNELS = {
   EVENT_MEETING_DELETED: 'event:meeting-deleted',
   EVENT_PIPELINE_PROGRESS: 'event:pipeline-progress',
   EVENT_SUMMARY_STREAM: 'event:summary-stream',
-  EVENT_NAVIGATE: 'event:navigate'
+  EVENT_NAVIGATE: 'event:navigate',
+  EVENT_DECODE_AUDIO_REQUEST: 'event:decode-audio-request'
 } as const
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS]
 
 export type Unsubscribe = () => void
+
+export interface SecretsApi {
+  getStatus(): Promise<SecretStatus>
+  set(key: SecretKeyName, value: string): Promise<SecretStatus>
+  delete(key: SecretKeyName): Promise<SecretStatus>
+  copy(from: SecretKeyName, to: SecretKeyName): Promise<SecretStatus>
+}
 
 export interface ElectronAPI {
   config: {
@@ -135,11 +147,7 @@ export interface ElectronAPI {
     update(patch: DeepPartial<AppConfig>): Promise<AppConfig>
     reset(): Promise<AppConfig>
   }
-  secrets: {
-    getStatus(): Promise<SecretStatus>
-    set(key: SecretKeyName, value: string): Promise<SecretStatus>
-    delete(key: SecretKeyName): Promise<SecretStatus>
-  }
+  secrets: SecretsApi
   app: {
     getInfo(): Promise<AppInfo>
     openExternal(url: string): Promise<void>
@@ -180,6 +188,7 @@ export interface ElectronAPI {
     testAi(options?: AiTestOptions): Promise<ConnectionTestResult>
     listAsrModels(options?: AsrModelListOptions): Promise<ModelListResult>
     listAiModels(options?: AiModelListOptions): Promise<ModelListResult>
+    respondAudioDecode(result: AudioDecodeResult): void
   }
   corpus: {
     list(): Promise<CorpusEntry[]>
@@ -212,8 +221,11 @@ export interface ElectronAPI {
     onPipelineProgress(listener: (event: PipelineProgressEvent) => void): Unsubscribe
     onSummaryStream(listener: (chunk: SummaryStreamChunk) => void): Unsubscribe
     onNavigate(listener: (payload: NavigateEventPayload) => void): Unsubscribe
+    onDecodeAudioRequest(listener: (request: AudioDecodeRequest) => void): Unsubscribe
   }
 }
+
+export type MeetingRelayApi = ElectronAPI
 
 declare global {
   interface Window {
