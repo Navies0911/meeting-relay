@@ -25,7 +25,7 @@ import {
   shell
 } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { t } from '@shared/i18n'
 import { IPC_CHANNELS } from '@shared/ipc'
@@ -91,6 +91,7 @@ const startHidden = process.argv.includes('--hidden')
 
 let mainWindow: BrowserWindow | null = null
 let isQuitting = false
+let isRelaunchingForUpgrade = false
 let shutdownPromise: Promise<void> | null = null
 let shutdownCompleted = false
 
@@ -320,6 +321,111 @@ function showOsNotification(options: {
   } catch {
     // Never crash on desktop notification daemon issues.
   }
+}
+
+/**
+ * On Linux, detects whether the running binary/package was replaced on disk while the old
+ * process stayed alive in the system tray (e.g. after `apt install` / `dpkg -i`).
+ * Strictly Linux-only so Windows is completely unaffected.
+ */
+function isRunningBinaryUpgraded(): boolean {
+  if (process.platform !== 'linux') {
+    return false
+  }
+  try {
+    const exeTarget = readlinkSync('/proc/self/exe')
+    if (exeTarget.endsWith(' (deleted)')) {
+      return true
+    }
+  } catch {
+    // Ignore /proc/self/exe read failures
+  }
+  try {
+    const pkgPath = join(app.getAppPath(), 'package.json')
+    if (existsSync(pkgPath)) {
+      const raw = readFileSync(pkgPath, 'utf8')
+      const parsed = JSON.parse(raw) as { version?: unknown }
+      const diskVersion = typeof parsed.version === 'string' ? parsed.version.trim() : ''
+      const runningVersion = app.getVersion().trim()
+      if (diskVersion && runningVersion && diskVersion !== runningVersion) {
+        return true
+      }
+    }
+  } catch {
+    // Ignore package.json read/parse failures
+  }
+  return false
+}
+
+/**
+ * Handles a stale Linux tray process after an on-disk upgrade:
+ * - If idle (no recording and no active pipeline job), cleanly relaunches the new binary.
+ * - If busy, focuses the window and notifies the user to quit from tray after current work finishes.
+ * Returns `true` if handled (either relaunching or already focused with notice).
+ */
+function handleUpgradedBinaryIfNeeded(trigger: 'second-instance' | 'tray-open'): boolean {
+  if (isRelaunchingForUpgrade) {
+    return true
+  }
+  if (!isRunningBinaryUpgraded()) {
+    return false
+  }
+
+  const isBusy =
+    Boolean(recorderManager?.isRecording()) ||
+    recordingStartInFlight ||
+    stopFinalizePromise !== null ||
+    Boolean(pipelineManager?.hasAnyActiveJob())
+
+  if (isBusy) {
+    console.info(
+      '[meeting-relay:upgrade]',
+      `Detected upgraded binary on ${trigger}, but recording/pipeline is active; deferring restart.`
+    )
+    showAndFocusMainWindow()
+    showOsNotification({
+      title: 'Meeting Relay',
+      body: '新版本已安装，当前任务结束后请彻底退出托盘并重启以生效 / New version installed; quit from tray and relaunch after current task finishes.',
+      onClick: () => showAndFocusMainWindow()
+    })
+    return true
+  }
+
+  const appImagePath = process.env.APPIMAGE?.trim()
+  const cleanExecPath =
+    appImagePath && existsSync(appImagePath)
+      ? appImagePath
+      : process.execPath.replace(/ \(deleted\)$/, '')
+  if (!cleanExecPath || !existsSync(cleanExecPath)) {
+    console.warn(
+      '[meeting-relay:upgrade]',
+      `Detected upgraded binary on ${trigger}, but target executable does not exist: ${cleanExecPath}`
+    )
+    return false
+  }
+
+  isRelaunchingForUpgrade = true
+  isQuitting = true
+  console.info(
+    '[meeting-relay:upgrade]',
+    `Detected upgraded binary on ${trigger} while idle (running v${app.getVersion()}); relaunching ${cleanExecPath}.`
+  )
+
+  const relaunchArgs = process.argv.slice(1).filter((arg) => arg !== '--hidden')
+  void shutdownGracefully().finally(() => {
+    shutdownCompleted = true
+    try {
+      app.releaseSingleInstanceLock()
+    } catch {
+      // Ignore single-instance lock release failure
+    }
+    app.relaunch({
+      execPath: cleanExecPath,
+      args: relaunchArgs
+    })
+    app.exit(0)
+  })
+  return true
 }
 
 function formatDefaultMeetingTitle(
@@ -854,7 +960,12 @@ function initializeApp(): void {
         locale: initialConfig.locale
       },
       {
-        onOpenWindow: () => showAndFocusMainWindow(),
+        onOpenWindow: () => {
+          if (handleUpgradedBinaryIfNeeded('tray-open')) {
+            return
+          }
+          showAndFocusMainWindow()
+        },
         onStartRecording: () => {
           void startMeetingRecording(undefined, false).catch(() => {
             showAndFocusMainWindow({ view: 'meetings' })
@@ -950,6 +1061,9 @@ if (!hasInstanceLock) {
 } else {
   if (!disableSingleInstance) {
     app.on('second-instance', () => {
+      if (handleUpgradedBinaryIfNeeded('second-instance')) {
+        return
+      }
       showAndFocusMainWindow()
     })
   }

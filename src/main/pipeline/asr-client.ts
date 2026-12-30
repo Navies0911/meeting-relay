@@ -81,12 +81,18 @@ export interface AsyncMeetingTranscribeRequest extends AsrRequestConfig {
   maxTotalWaitMs?: number
   /** Max stall time without status/stage/progress change in ms (default 8 minutes). */
   maxStallWaitMs?: number
+  /**
+   * When true (e.g. `asyncMode === 'auto'`), submit-stage 413/400/422/5xx/network failures
+   * return `{ supported: false, transientFallback: true }` so callers can transparently fall back
+   * to local VAD-chunked sync without poisoning `capabilityCache.supportsAsyncMeetings`.
+   */
+  allowSyncFallback?: boolean
   onProgress?: (info: AsyncMeetingProgress) => void
 }
 
 export type AsyncMeetingTranscribeResult =
   | { supported: true; jobId: string; segments: RawAsrSegment[] }
-  | { supported: false; statusCode: number; reason: string }
+  | { supported: false; statusCode: number; reason: string; transientFallback?: boolean }
 
 export interface AsrClientOptions {
   fetchImpl?: FetchLike
@@ -1346,8 +1352,9 @@ export class AsrClient {
         const didSplitOrShrink =
           subChunks.length > 1 ||
           (subChunks.length === 1 &&
-            subChunks[0].buffer.length < chunk.buffer.length &&
-            resplitDepth < 1)
+            (subChunks[0].buffer.length < chunk.buffer.length ||
+              subChunks[0].mimeType !== chunk.mimeType ||
+              (chunk.durationSec > 0 && subChunks[0].durationSec < chunk.durationSec * 0.95)))
 
         if (didSplitOrShrink) {
           const merged: RawAsrSegment[] = []
@@ -1495,7 +1502,7 @@ export class AsrClient {
     const maxRetries = Math.max(1, req.maxRetries ?? DEFAULT_MAX_RETRIES)
     const locale = req.locale ?? 'zh-CN'
 
-    const buildSubmitForm = (): FormData => {
+    const buildSubmitForm = (minimal = false): FormData => {
       const form = new FormData()
       form.append(
         'file',
@@ -1509,29 +1516,56 @@ export class AsrClient {
         form.append('language', lang)
       }
 
-      const promptText = req.prompt?.trim()
-      const contextText = (req.context ?? req.prompt)?.trim()
-      if (promptText) {
-        form.append('prompt', promptText)
-      }
-      if (contextText) {
-        form.append('context', contextText)
-      }
+      if (!minimal) {
+        const promptText = req.prompt?.trim()
+        const contextText = (req.context ?? req.prompt)?.trim()
+        if (promptText) {
+          form.append('prompt', promptText)
+        }
+        if (contextText) {
+          form.append('context', contextText)
+        }
 
-      form.append('diarize', req.enableDiarization ? 'true' : 'false')
-      form.append('summarize', 'false')
+        form.append('diarize', req.enableDiarization ? 'true' : 'false')
+        form.append('summarize', 'false')
+      }
       return form
     }
 
-    const submitResp = await this.postFormDataWithRetry(
-      endpoint,
-      headers,
-      buildSubmitForm,
-      timeoutMs,
-      maxRetries,
-      req.signal,
-      req.onRateLimit
-    )
+    const submitAttempt = async (minimal: boolean): Promise<HttpTextResponse> =>
+      this.postFormDataWithRetry(
+        endpoint,
+        headers,
+        () => buildSubmitForm(minimal),
+        timeoutMs,
+        maxRetries,
+        req.signal,
+        req.onRateLimit
+      )
+
+    let submitResp: HttpTextResponse
+    try {
+      submitResp = await submitAttempt(false)
+      // When optional params (prompt/context/diarize/summarize) are rejected with 400/422,
+      // retry once with a minimal FormData (`file` + `model` + optional `language`) before giving up.
+      if (submitResp.status === 400 || submitResp.status === 422) {
+        submitResp = await submitAttempt(true)
+      }
+    } catch (err) {
+      if (req.signal?.aborted || isAbortError(err)) {
+        throw err
+      }
+      if (req.allowSyncFallback) {
+        const reason = err instanceof Error ? err.message : String(err)
+        return {
+          supported: false,
+          statusCode: 0,
+          reason,
+          transientFallback: true
+        }
+      }
+      throw err
+    }
 
     if (submitResp.status === 404 || submitResp.status === 405 || submitResp.status === 501) {
       this.updateCachedCapabilities(req.baseUrl, req.model, { supportsAsyncMeetings: false })
@@ -1541,6 +1575,24 @@ export class AsrClient {
 
     if (!submitResp.ok) {
       const detail = extractApiErrorMessage(submitResp.bodyText, submitResp.status)
+      const isAutoFallbackStatus =
+        submitResp.status === 413 ||
+        submitResp.status === 400 ||
+        submitResp.status === 422 ||
+        submitResp.status === 408 ||
+        submitResp.status === 500 ||
+        submitResp.status === 502 ||
+        submitResp.status === 503 ||
+        submitResp.status === 504
+      if (req.allowSyncFallback && isAutoFallbackStatus) {
+        // Do NOT poison capabilityCache.supportsAsyncMeetings on transient/payload/param failures.
+        return {
+          supported: false,
+          statusCode: submitResp.status,
+          reason: detail,
+          transientFallback: true
+        }
+      }
       throw new Error(formatAsrHttpDiagnostic(submitResp.status, detail, 'openai'))
     }
 
@@ -2039,19 +2091,24 @@ export class AsrClient {
     externalSignal?: AbortSignal,
     timeoutMs = 4_000
   ): Promise<boolean | undefined> {
-    if (isWhisperCppInferenceUrl(baseUrl) || externalSignal?.aborted) {
+    if (isWhisperCppInferenceUrl(baseUrl)) {
       return false
     }
-    let probeUrl: string
+    if (externalSignal?.aborted) {
+      return undefined
+    }
+    let listUrl: string
+    let transcribeUrl: string
     try {
-      probeUrl = resolveAsyncMeetingsListEndpoint(baseUrl)
+      listUrl = resolveAsyncMeetingsListEndpoint(baseUrl)
+      transcribeUrl = resolveAsyncMeetingsTranscribeEndpoint(baseUrl)
     } catch {
       return undefined
     }
 
     const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
     try {
-      const resp = await this.fetchImpl(probeUrl, {
+      const resp = await this.fetchImpl(listUrl, {
         method: 'GET',
         headers,
         signal
@@ -2074,12 +2131,45 @@ export class AsrClient {
         })
         return isValidJsonContainer
       }
+
+      // Gateways such as NewAPI register `POST /v1/meetings/transcribe` and `GET /v1/meetings/{id}`
+      // without `GET /v1/meetings` (returning 404). Probe `OPTIONS /v1/meetings/transcribe` before
+      // concluding async meetings are unsupported so we never poison `capabilityCache`.
       if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-        this.updateCachedCapabilities(baseUrl, model, { supportsAsyncMeetings: false })
-        return false
+        if (signal.aborted) {
+          return undefined
+        }
+        const optResp = await this.fetchImpl(transcribeUrl, {
+          method: 'OPTIONS',
+          headers,
+          signal
+        })
+        await readResponseTextAbortable(optResp, signal).catch(() => '')
+
+        if (optResp.status === 404 || optResp.status === 501) {
+          this.updateCachedCapabilities(baseUrl, model, { supportsAsyncMeetings: false })
+          return false
+        }
+        if (
+          optResp.status === 200 ||
+          optResp.status === 204 ||
+          optResp.status === 405 ||
+          optResp.status === 401 ||
+          optResp.status === 403
+        ) {
+          const optContentType = (optResp.headers.get('content-type') ?? '').toLowerCase()
+          if (optResp.status === 200 && optContentType.includes('text/html')) {
+            return undefined
+          }
+          this.updateCachedCapabilities(baseUrl, model, { supportsAsyncMeetings: true })
+          return true
+        }
+        return undefined
       }
+
       return undefined
     } catch {
+      // Inconclusive (network error / timeout / abort): leave capability undefined so real POST decides
       return undefined
     } finally {
       cleanup()

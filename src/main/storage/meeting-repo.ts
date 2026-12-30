@@ -281,13 +281,19 @@ function estimateMp3DurationSec(filePath: string, fileSize: number): number {
   const BITRATES_V2_L3 = [
     0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
   ]
+  const SAMPLE_RATES: Record<number, readonly number[]> = {
+    3: [44100, 48000, 32000], // MPEG 1
+    2: [22050, 24000, 16000], // MPEG 2
+    0: [11025, 12000, 8000] // MPEG 2.5
+  }
 
   let fd: number | null = null
   try {
     fd = openSync(filePath, 'r')
-    const probeSize = Math.min(fileSize, 32768)
-    const buf = Buffer.alloc(probeSize)
-    const n = readSync(fd, buf, 0, probeSize, 0)
+    let baseOffset = 0
+    let probeSize = Math.min(fileSize, 32768)
+    let buf = Buffer.alloc(probeSize)
+    let n = readSync(fd, buf, 0, probeSize, 0)
 
     let pos = 0
     if (n >= 10 && buf.toString('ascii', 0, 3) === 'ID3') {
@@ -296,7 +302,19 @@ function estimateMp3DurationSec(filePath: string, fileSize: number): number {
         ((buf[7] & 0x7f) << 14) |
         ((buf[8] & 0x7f) << 7) |
         (buf[9] & 0x7f)
-      pos = Math.min(n, 10 + id3Size)
+      const hasFooter = (buf[5] & 0x10) !== 0
+      const id3End = 10 + id3Size + (hasFooter ? 10 : 0)
+      if (id3End < n) {
+        pos = id3End
+      } else if (id3End < fileSize) {
+        baseOffset = id3End
+        probeSize = Math.min(fileSize - baseOffset, 32768)
+        buf = Buffer.alloc(probeSize)
+        n = readSync(fd, buf, 0, probeSize, baseOffset)
+        pos = 0
+      } else {
+        pos = n
+      }
     }
 
     for (let i = pos; i + 4 <= n; i++) {
@@ -304,13 +322,59 @@ function estimateMp3DurationSec(filePath: string, fileSize: number): number {
         const versionBits = (buf[i + 1] >> 3) & 0x03
         const layerBits = (buf[i + 1] >> 1) & 0x03
         const bitrateIndex = (buf[i + 2] >> 4) & 0x0f
-        if (versionBits === 1 || layerBits !== 1 || bitrateIndex === 0 || bitrateIndex === 15) {
+        const sampleRateIndex = (buf[i + 2] >> 2) & 0x03
+        if (
+          versionBits === 1 ||
+          layerBits !== 1 ||
+          bitrateIndex === 0 ||
+          bitrateIndex === 15 ||
+          sampleRateIndex === 3
+        ) {
           continue
         }
+
+        const sampleRate = SAMPLE_RATES[versionBits]?.[sampleRateIndex] ?? 0
+        if (sampleRate > 0) {
+          const samplesPerFrame = versionBits === 3 ? 1152 : 576
+          const channelMode = (buf[i + 3] >> 6) & 0x03
+          const isMono = channelMode === 3
+          const sideInfoSize = versionBits === 3 ? (isMono ? 17 : 32) : isMono ? 9 : 17
+          const hasCrc = (buf[i + 1] & 0x01) === 0
+
+          // 1. Parse Xing / Info VBR header located right after side-info in first MPEG frame
+          const xingOffsets = hasCrc
+            ? [i + 4 + 2 + sideInfoSize, i + 4 + sideInfoSize]
+            : [i + 4 + sideInfoSize]
+          for (const xingOff of xingOffsets) {
+            if (xingOff + 12 <= n) {
+              const tag = buf.toString('ascii', xingOff, xingOff + 4)
+              if (tag === 'Xing' || tag === 'Info') {
+                const flags = buf.readUInt32BE(xingOff + 4)
+                if ((flags & 0x01) !== 0) {
+                  const totalFrames = buf.readUInt32BE(xingOff + 8)
+                  if (totalFrames > 0) {
+                    return (totalFrames * samplesPerFrame) / sampleRate
+                  }
+                }
+              }
+            }
+          }
+
+          // 2. Parse Fraunhofer VBRI header (always at fixed offset 36 from start of first frame)
+          const vbriOff = i + 36
+          if (vbriOff + 18 <= n && buf.toString('ascii', vbriOff, vbriOff + 4) === 'VBRI') {
+            const totalFrames = buf.readUInt32BE(vbriOff + 14)
+            if (totalFrames > 0) {
+              return (totalFrames * samplesPerFrame) / sampleRate
+            }
+          }
+        }
+
+        // 3. Fallback to CBR bitrate estimate when no VBR frame count header exists
         const kbps =
           versionBits === 3 ? BITRATES_V1_L3[bitrateIndex] : BITRATES_V2_L3[bitrateIndex]
         if (kbps > 0) {
-          const audioBytes = Math.max(0, fileSize - i)
+          const audioBytes = Math.max(0, fileSize - (baseOffset + i))
           return (audioBytes * 8) / (kbps * 1000)
         }
       }

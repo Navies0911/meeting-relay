@@ -321,15 +321,16 @@ jobs:
 
           ## 本次更新内容 / What's New
 
-          - **零卡死 ASR 转写与 AI 总结流水线（Zero-Hang ASR & Summary Pipeline）**：
-            - 并发分片出错时立即中止同批兄弟任务并等待排空，杜绝僵尸回调覆盖错误状态；为进度回调加入 `jobId` 隔离校验、为响应体读取加入超时与中止保护，并优化取消（Cancel）流程，彻底消除进度条假死与卡住现象。
-          - **自适应零配置 ASR 兼容引擎（Auto-Adapting ASR Compatibility Layer）**：
-            - 默认启用 `protocol: auto` 自动适配模式；原生支持长音频异步转写接口 `POST /v1/meetings/transcribe` 与轮询状态追踪，并在服务端不支持时透明降级为同步分片模式。
-            - 内置 AIMD 自适应并发控制（有效规避 `HTTP 429` 限流）、`HTTP 413` 超大音频自动重切分、`HTTP 400/422` 参数渐进降级，完整保留上游真实错误诊断信息，并修复说话人分离 `SPEAKER_00` / `SPEAKER_01` 角色映射问题。
-          - **Windows & Linux 跨平台通用音频解码与分片上限保护（Universal Audio Decoding & Strict WAV Cap）**：
-            - 跨平台自动调用本机 `ffmpeg` / `ffmpeg.exe` 解码多种音频格式，在未安装 FFmpeg 的 Windows / Linux 环境下自动切换为零依赖的 Electron Chromium Web Audio 兜底解码，并严格限制 WAV 分片大小上限。
-          - **平滑配置迁移（v4）与极简 ASR 设置界面（Simplified ASR Settings UI）**：
-            - 向前/向后兼容的 `v4` 配置自动迁移；ASR 设置精简为 3 个核心字段，支持一键复用 AI 接口地址与 API Key、服务端能力徽章实时展示，以及可折叠的高级参数面板。
+          - **修复 NewAPI 异步能力探测缓存污染（Fix NewAPI Async Capability Probe）**：
+            - 当网关未注册 `GET /v1/meetings`（如 NewAPI `v1.0.0-rc.51` 返回 `404`）时，自动补充探测 `OPTIONS /v1/meetings/transcribe`（`200`/`204`/`405`/`401`/`403` 均正确识别为支持长音频异步转写），杜绝测试连接误判并污染能力缓存；网络超时或异常时保持能力未知，由真实请求决定。
+          - **自动模式异步提交透明降级与精简表单重试（Graceful `asyncMode: auto` Fallback & Minimal Retry）**：
+            - `POST /v1/meetings/transcribe` 遇到 `HTTP 400/422`（拒绝可选参数）时先自动以精简表单（`file` + `model` + 可选 `language`）重试；在 `auto` 模式下若仍遇到 `413`/`400`/`422`/`5xx` 或网络异常，将自动无感降级为本地解码 + VAD 分片同步转写，且不污染异步能力缓存（认证/限流 `401`/`403`/`429` 与 `always` 模式仍保持明确报错）。
+          - **Linux 托盘驻留升级防旧进程陷阱（Prevent Stale-Binary Linux Tray Trap After Upgrade）**：
+            - 仅在 Linux 下安全检测运行中二进制是否已被 `apt`/`dpkg` 替换（`/proc/self/exe` 标记 `(deleted)` 或磁盘版本变化）；用户重新打开应用或点击托盘打开窗口时，空闲状态自动无缝重启至新版本，录音/转写进行中则弹出系统通知提示任务完成后重启生效（Windows 零影响）。
+          - **VBR MP3 精确时长解析（Accurate VBR MP3 Duration Parsing）**：
+            - 支持解析 MP3 首帧的 `Xing` / `Info` 与 Fraunhofer `VBRI` 变码率帧数头（兼容大尺寸 ID3v2 标签），准确计算 VBR 音频真实时长，无 VBR 头时自动回退至 CBR 码率估算。
+          - **修复 `HTTP 413` 单分段重切分守卫（Fix 413 Single-Chunk Resplit Guard）**：
+            - 当非 WAV 音频（如低码率 MP3）经解码与 VAD 裁剪为单个更短的 WAV 分段时，即使 WAV 字节体积大于原 MP3，也允许按 `mimeType` 变化或时长缩减（>5%）正确重试，避免误跳过重试。
 
           ---
 

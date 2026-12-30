@@ -903,6 +903,10 @@ export class PipelineManager extends EventEmitter {
     return this.activeJobs.has(meetingId)
   }
 
+  hasAnyActiveJob(): boolean {
+    return this.activeJobs.size > 0
+  }
+
   cancel(meetingId: string): void {
     const active = this.activeJobs.get(meetingId)
     if (active) {
@@ -1119,7 +1123,8 @@ export class PipelineManager extends EventEmitter {
       let currentProgress = 14
       let asyncTracksSucceeded = 0
 
-      // 2a. Attempt native async long-audio transcription for eligible tracks (auto-falls back to sync on 404/405/501)
+      // 2a. Attempt native async long-audio transcription for eligible tracks
+      // (auto-falls back to local chunked sync on 404/405/501, and in `auto` mode also on 413/400/422/5xx/network errors)
       if (asyncCandidateTracks.length > 0) {
         for (let i = 0; i < asyncCandidateTracks.length; i++) {
           const entry = asyncCandidateTracks[i]
@@ -1174,6 +1179,7 @@ export class PipelineManager extends EventEmitter {
             track: entry.track,
             pollInitialDelayMs: this.asyncPollInitialDelayMs,
             pollMaxDelayMs: this.asyncPollMaxDelayMs,
+            allowSyncFallback: config.asr.asyncMode === 'auto',
             onProgress: (info) => {
               const frac = info.progress ?? estimateAsyncStageFallbackProgress(info.stage)
               const pct = Math.max(
@@ -1196,6 +1202,12 @@ export class PipelineManager extends EventEmitter {
             asyncTracksSucceeded++
             allRawSegments.push(...asyncResult.segments)
           } else {
+            if (asyncResult.transientFallback) {
+              console.warn(
+                '[meeting-relay:pipeline]',
+                `Async meeting submit failed (status=${asyncResult.statusCode || 'network'}: ${asyncResult.reason}); falling back to local chunked sync.`
+              )
+            }
             // Silently fall back to local decode + VAD chunking + sync `/v1/audio/transcriptions`
             syncTracks.push(entry)
           }

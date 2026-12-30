@@ -23,6 +23,7 @@ import {
   formatMeetingTitleWithDateTime,
   formatTagFilePrefix,
   formatTaggedFileNameBase,
+  inspectAudioFile,
   resolveDefaultStorageRoot,
   resolveStorageRoot,
   sanitizeFileNameBase,
@@ -983,5 +984,67 @@ describe('MeetingDatabase, MeetingRepo, CorpusService & TemplateService', () => 
     expect(templates.get(custom.id)).toBeNull()
 
     db.close()
+  })
+
+  it('accurately parses VBR MP3 durations from Xing/Info/VBRI headers and falls back cleanly for CBR MP3', () => {
+    const root = makeTempDir('meeting-relay-mp3-')
+
+    // 1. VBR MP3 with Xing header: MPEG-1 Layer III, 48kHz stereo, first frame 64kbps, 37540 frames => exact 900.96s
+    const xingBuf = Buffer.alloc(4096, 0)
+    xingBuf[0] = 0xff
+    xingBuf[1] = 0xfb // MPEG 1, Layer III, no CRC
+    xingBuf[2] = 0x54 // 64 kbps (index 5), 48000 Hz (index 1)
+    xingBuf[3] = 0x00 // Stereo -> side info 32 bytes -> Xing at offset 36
+    xingBuf.write('Xing', 36, 'ascii')
+    xingBuf.writeUInt32BE(0x00000001, 40) // FRAMES_FLAG
+    xingBuf.writeUInt32BE(37540, 44)
+    const xingPath = join(root, 'vbr-xing.mp3')
+    writeFileSync(xingPath, xingBuf)
+    expect(inspectAudioFile(xingPath, 'system')?.durationSec).toBeCloseTo(900.96, 2)
+
+    // 2. VBR MP3 with ID3v2 prefix + Info header: MPEG-1 Layer III, 44.1kHz mono, 2000 frames => (2000 * 1152) / 44100 = 52.245s
+    const id3PayloadSize = 128
+    const frameStart = 10 + id3PayloadSize
+    const infoBuf = Buffer.alloc(frameStart + 512, 0)
+    infoBuf.write('ID3', 0, 'ascii')
+    infoBuf[3] = 3
+    infoBuf[4] = 0
+    infoBuf[5] = 0
+    infoBuf[6] = 0
+    infoBuf[7] = 0
+    infoBuf[8] = 1 // syncsafe 128
+    infoBuf[9] = 0
+    infoBuf[frameStart] = 0xff
+    infoBuf[frameStart + 1] = 0xfb // MPEG 1, Layer III, no CRC
+    infoBuf[frameStart + 2] = 0x90 // 128 kbps (index 9), 44100 Hz (index 0)
+    infoBuf[frameStart + 3] = 0xc0 // Mono -> side info 17 bytes -> Info at offset frameStart + 21
+    infoBuf.write('Info', frameStart + 21, 'ascii')
+    infoBuf.writeUInt32BE(0x00000003, frameStart + 25) // FRAMES_FLAG | BYTES_FLAG
+    infoBuf.writeUInt32BE(2000, frameStart + 29)
+    const infoPath = join(root, 'vbr-info-id3.mp3')
+    writeFileSync(infoPath, infoBuf)
+    expect(inspectAudioFile(infoPath, 'system')?.durationSec).toBeCloseTo((2000 * 1152) / 44100, 2)
+
+    // 3. VBR MP3 with Fraunhofer VBRI header (always at offset 36 from frame start): 44.1kHz stereo, 1000 frames => 26.122s
+    const vbriBuf = Buffer.alloc(2048, 0)
+    vbriBuf[0] = 0xff
+    vbriBuf[1] = 0xfb
+    vbriBuf[2] = 0x90 // 128 kbps, 44100 Hz
+    vbriBuf[3] = 0x00 // Stereo
+    vbriBuf.write('VBRI', 36, 'ascii')
+    vbriBuf.writeUInt32BE(1000, 36 + 14)
+    const vbriPath = join(root, 'vbr-vbri.mp3')
+    writeFileSync(vbriPath, vbriBuf)
+    expect(inspectAudioFile(vbriPath, 'system')?.durationSec).toBeCloseTo((1000 * 1152) / 44100, 2)
+
+    // 4. CBR MP3 without Xing/Info/VBRI header: 128 kbps, 160,000 audio bytes => exact 10.0s
+    const cbrBuf = Buffer.alloc(160_000, 0)
+    cbrBuf[0] = 0xff
+    cbrBuf[1] = 0xfb // MPEG 1, Layer III
+    cbrBuf[2] = 0x90 // 128 kbps, 44100 Hz
+    cbrBuf[3] = 0x00 // Stereo
+    const cbrPath = join(root, 'cbr-128k.mp3')
+    writeFileSync(cbrPath, cbrBuf)
+    expect(inspectAudioFile(cbrPath, 'system')?.durationSec).toBeCloseTo(10.0, 2)
   })
 })

@@ -2148,4 +2148,348 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       expect(procDoneRes.segments[0].speaker).toBe('说话人 1')
     }
   })
+
+  it('detects NewAPI async capability via OPTIONS /v1/meetings/transcribe without cache poisoning and distinguishes OpenAI 404', async () => {
+    // 1. NewAPI v1.0.0-rc.51: GET /v1/meetings -> 404, OPTIONS /v1/meetings/transcribe -> 405 => supportsAsyncMeetings: true
+    const newApiCalls: string[] = []
+    const newApiFetch: FetchLike = async (url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const urlStr = String(url)
+      newApiCalls.push(`${method} ${urlStr}`)
+      if (method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: '' }), { status: 200 })
+      }
+      if (method === 'GET' && urlStr.endsWith('/v1/meetings')) {
+        return new Response(JSON.stringify({ error: { message: 'Invalid URL (GET /v1/meetings)' } }), {
+          status: 404
+        })
+      }
+      if (method === 'OPTIONS' && urlStr.endsWith('/v1/meetings/transcribe')) {
+        return new Response('', { status: 405 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+
+    const newApiClient = new AsrClient({ fetchImpl: newApiFetch, baseRetryDelayMs: 1 })
+    const newApiRes = await newApiClient.testAsrConnection({
+      protocol: 'auto',
+      baseUrl: 'https://api.io-ai.tech',
+      model: 'Qwen3-ASR-1.7B',
+      apiKey: 'sk-newapi'
+    })
+    expect(newApiRes.ok).toBe(true)
+    expect(newApiRes.capabilities?.supportsAsyncMeetings).toBe(true)
+    expect(
+      newApiClient.getCachedCapabilities('https://api.io-ai.tech', 'Qwen3-ASR-1.7B')
+        ?.supportsAsyncMeetings
+    ).toBe(true)
+    expect(newApiCalls).toEqual([
+      'POST https://api.io-ai.tech/v1/audio/transcriptions',
+      'GET https://api.io-ai.tech/v1/meetings',
+      'OPTIONS https://api.io-ai.tech/v1/meetings/transcribe'
+    ])
+
+    // 2. Standard OpenAI: GET /v1/meetings -> 404, OPTIONS /v1/meetings/transcribe -> 404 => supportsAsyncMeetings: false
+    const openAiFetch: FetchLike = async (url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const urlStr = String(url)
+      if (method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: '' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ error: { message: 'Not Found' } }), { status: 404 })
+    }
+
+    const openAiClient = new AsrClient({ fetchImpl: openAiFetch, baseRetryDelayMs: 1 })
+    const openAiRes = await openAiClient.testAsrConnection({
+      protocol: 'auto',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'whisper-1',
+      apiKey: 'sk-openai'
+    })
+    expect(openAiRes.ok).toBe(true)
+    expect(openAiRes.capabilities?.supportsAsyncMeetings).toBe(false)
+    expect(
+      openAiClient.getCachedCapabilities('https://api.openai.com/v1', 'whisper-1')
+        ?.supportsAsyncMeetings
+    ).toBe(false)
+
+    // 3. Inconclusive OPTIONS (network failure after GET /v1/meetings 404) must NOT poison cache to false
+    const flakyProbeFetch: FetchLike = async (url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const urlStr = String(url)
+      if (method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: '' }), { status: 200 })
+      }
+      if (method === 'GET' && urlStr.endsWith('/v1/meetings')) {
+        return new Response('Not Found', { status: 404 })
+      }
+      throw new TypeError('fetch failed')
+    }
+    const flakyClient = new AsrClient({ fetchImpl: flakyProbeFetch, baseRetryDelayMs: 1 })
+    const flakyRes = await flakyClient.testAsrConnection({
+      protocol: 'auto',
+      baseUrl: 'https://hk.api.io-ai.tech/v1',
+      model: 'Qwen3-ASR-1.7B',
+      apiKey: 'sk-newapi'
+    })
+    expect(flakyRes.ok).toBe(true)
+    expect(flakyRes.capabilities?.supportsAsyncMeetings).toBeUndefined()
+    expect(
+      flakyClient.getCachedCapabilities('https://hk.api.io-ai.tech/v1', 'Qwen3-ASR-1.7B')
+        ?.supportsAsyncMeetings
+    ).toBeUndefined()
+  })
+
+  it('retries minimal FormData on async 400/422, transparently falls back to sync in auto mode on 413/502/400/network without poisoning cache, and still hard-fails on 401/429 or always mode', async () => {
+    // 1. Minimal FormData retry on HTTP 400/422 succeeds via async without falling back to sync
+    const seenAsyncForms: Array<{ hasPrompt: boolean; hasContext: boolean; hasDiarize: boolean; hasModel: boolean; lang: string | null }> = []
+    const minimalRetryFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+        const form = init.body as FormData
+        const snapshot = {
+          hasPrompt: form.has('prompt'),
+          hasContext: form.has('context'),
+          hasDiarize: form.has('diarize'),
+          hasModel: form.has('model'),
+          lang: form.get('language') as string | null
+        }
+        seenAsyncForms.push(snapshot)
+        if (snapshot.hasPrompt || snapshot.hasDiarize || snapshot.hasContext) {
+          return new Response(JSON.stringify({ error: { message: 'Unsupported optional param' } }), {
+            status: 422
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            job_id: 'job_minimal_ok',
+            status: 'completed',
+            result: { segments: [{ start: 0, end: 2.0, text: '极简表单异步成功' }] }
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('Unexpected', { status: 404 })
+    }
+
+    const minimalClient = new AsrClient({ fetchImpl: minimalRetryFetch, baseRetryDelayMs: 1 })
+    const minimalRes = await minimalClient.transcribeMeetingAsync({
+      baseUrl: 'https://api.io-ai.tech/v1',
+      model: 'Qwen3-ASR-1.7B',
+      apiKey: 'sk-test',
+      language: 'zh',
+      prompt: '专有名词列表',
+      context: '专有名词列表',
+      enableDiarization: true,
+      fileBuffer: encodeWavPcm16(makeToneSamples(2, 16000, 0.2), 16000, 1),
+      fileName: 'meeting.wav',
+      mimeType: 'audio/wav',
+      track: 'system',
+      allowSyncFallback: true
+    })
+    expect(seenAsyncForms).toEqual([
+      { hasPrompt: true, hasContext: true, hasDiarize: true, hasModel: true, lang: 'zh' },
+      { hasPrompt: false, hasContext: false, hasDiarize: false, hasModel: true, lang: 'zh' }
+    ])
+    expect(minimalRes.supported).toBe(true)
+    if (minimalRes.supported) {
+      expect(minimalRes.segments[0].text).toBe('极简表单异步成功')
+    }
+
+    // 2. End-to-end PipelineManager auto-fallback on 413, 502, 400 (after minimal retry), and network error
+    const runFallbackScenario = async (
+      mode: 'auto' | 'always',
+      asyncHandler: () => Promise<Response>
+    ) => {
+      const root = makeTempDir('meeting-relay-autofb-')
+      const configStore = new ConfigStore({ dataRoot: root })
+      configStore.update({
+        asr: {
+          provider: 'custom',
+          protocol: 'openai',
+          baseUrl: 'https://api.io-ai.tech/v1',
+          model: 'Qwen3-ASR-1.7B',
+          chunkSeconds: 30,
+          asyncMode: mode,
+          enableDiarization: true
+        },
+        ai: { autoSummarize: false }
+      })
+      const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+      secretStore.set('asrApiKey', 'sk-newapi')
+
+      const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+      const repo = new MeetingRepo(db, root)
+      const corpus = new CorpusService(db)
+      const templates = new TemplateService(db)
+
+      const meeting = repo.createMeeting({
+        title: `Fallback Scenario ${mode}`,
+        appId: 'manual',
+        appName: '导入音频',
+        status: 'recorded'
+      })
+      // 45s WAV -> triggers async in auto mode (> 30s chunkSeconds)
+      writeFileSync(
+        join(meeting.dirPath, 'system.wav'),
+        encodeWavPcm16(makeToneSamples(45, 16000, 0.2), 16000, 1)
+      )
+      repo.refreshAudioMetadata(meeting.id)
+
+      let asyncCalls = 0
+      let syncCalls = 0
+      const scenarioFetch: FetchLike = async (url, init) => {
+        const urlStr = String(url)
+        if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+          asyncCalls++
+          return asyncHandler()
+        }
+        if (init?.method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
+          syncCalls++
+          return new Response(
+            JSON.stringify({
+              segments: [{ start: 0.2, end: 2.0, text: `本地分片同步成功-${syncCalls}` }]
+            }),
+            { status: 200 }
+          )
+        }
+        return new Response('Unexpected', { status: 404 })
+      }
+
+      const asrClient = new AsrClient({ fetchImpl: scenarioFetch, baseRetryDelayMs: 1 })
+      const mgr = new PipelineManager({
+        configStore,
+        secretStore,
+        meetingRepo: repo,
+        corpusService: corpus,
+        templateService: templates,
+        db,
+        asrClient
+      })
+
+      expect(mgr.hasAnyActiveJob()).toBe(false)
+      try {
+        const detail = await mgr.transcribe({ meetingId: meeting.id })
+        expect(mgr.hasAnyActiveJob()).toBe(false)
+        const cachedAsync = asrClient.getCachedCapabilities(
+          'https://api.io-ai.tech/v1',
+          'Qwen3-ASR-1.7B'
+        )?.supportsAsyncMeetings
+        return { detail, asyncCalls, syncCalls, cachedAsync }
+      } finally {
+        db.close()
+      }
+    }
+
+    // 413 in auto mode -> falls back to local chunked sync, does NOT poison cache
+    const res413 = await runFallbackScenario('auto', async () =>
+      new Response(JSON.stringify({ error: { message: 'Request Entity Too Large' } }), { status: 413 })
+    )
+    expect(res413.detail.status).toBe('transcribed')
+    expect(res413.detail.segments.length).toBeGreaterThanOrEqual(2)
+    expect(res413.asyncCalls).toBe(1)
+    expect(res413.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res413.cachedAsync).toBeUndefined()
+
+    // 502 in auto mode -> falls back to local chunked sync, does NOT poison cache
+    const res502 = await runFallbackScenario('auto', async () =>
+      new Response(JSON.stringify({ error: { message: 'Bad Gateway' } }), { status: 502 })
+    )
+    expect(res502.detail.status).toBe('transcribed')
+    expect(res502.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res502.cachedAsync).toBeUndefined()
+
+    // 400 on both full + minimal FormData in auto mode -> retries minimal (2 async calls), then falls back without poisoning cache
+    const res400 = await runFallbackScenario('auto', async () =>
+      new Response(JSON.stringify({ error: { message: 'Invalid async request' } }), { status: 400 })
+    )
+    expect(res400.detail.status).toBe('transcribed')
+    expect(res400.asyncCalls).toBe(2)
+    expect(res400.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res400.cachedAsync).toBeUndefined()
+
+    // Network error in auto mode -> falls back to local chunked sync, does NOT poison cache
+    const resNet = await runFallbackScenario('auto', async () => {
+      throw new TypeError('socket hang up')
+    })
+    expect(resNet.detail.status).toBe('transcribed')
+    expect(resNet.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(resNet.cachedAsync).toBeUndefined()
+
+    // 401 in auto mode -> MUST still hard-fail (auth error)
+    await expect(
+      runFallbackScenario('auto', async () =>
+        new Response(JSON.stringify({ error: { message: '无效的令牌' } }), { status: 401 })
+      )
+    ).rejects.toThrow(/HTTP 401/)
+
+    // 429 in auto mode -> MUST still hard-fail (rate limit / quota)
+    await expect(
+      runFallbackScenario('auto', async () =>
+        new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
+          status: 429,
+          headers: { 'Retry-After': '0' }
+        })
+      )
+    ).rejects.toThrow(/HTTP 429/)
+
+    // 413 in always mode -> MUST still hard-fail
+    await expect(
+      runFallbackScenario('always', async () =>
+        new Response(JSON.stringify({ error: { message: 'Body too large' } }), { status: 413 })
+      )
+    ).rejects.toThrow(/HTTP 413/)
+  })
+
+  it('413 resplit guard accepts single MP3->shorter-WAV retry even when WAV byte size exceeds original MP3 size', async () => {
+    const sr = 16000
+    // Tiny 2 KB fake MP3 claiming 150s duration; decoded WAV is 20s (~640 KB >> 2 KB MP3!)
+    const fakeMp3Buf = Buffer.alloc(2048, 0x55)
+    const decoded20sWav = encodeWavPcm16(makeToneSamples(20, sr, 0.25), sr, 1)
+    expect(decoded20sWav.length).toBeGreaterThan(fakeMp3Buf.length * 100)
+
+    const uploadedMimes: string[] = []
+    const mp3ToWavFetch: FetchLike = async (_url, init) => {
+      const form = init?.body as FormData
+      const file = form.get('file') as Blob
+      uploadedMimes.push(file.type)
+      if (file.type === 'audio/mpeg') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Audio exceeds the 120-second synchronous limit' } }),
+          { status: 413 }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          segments: [{ start: 0.5, end: 4.0, text: 'MP3 解码单分段 WAV 重试成功' }]
+        }),
+        { status: 200 }
+      )
+    }
+
+    const client = new AsrClient({ fetchImpl: mp3ToWavFetch, baseRetryDelayMs: 1 })
+    const segs = await client.transcribeChunk(
+      {
+        index: 0,
+        buffer: fakeMp3Buf,
+        fileName: 'long-low-bitrate.mp3',
+        mimeType: 'audio/mpeg',
+        offsetSec: 0,
+        durationSec: 150,
+        rms: 0.2
+      },
+      'system',
+      {
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-test',
+        decodeFallback: async () => decoded20sWav
+      }
+    )
+
+    expect(uploadedMimes).toEqual(['audio/mpeg', 'audio/wav'])
+    expect(segs).toHaveLength(1)
+    expect(segs[0].text).toBe('MP3 解码单分段 WAV 重试成功')
+  })
 })
