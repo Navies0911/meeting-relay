@@ -37,6 +37,11 @@ export interface AudioChunk {
   offsetSec: number
   durationSec: number
   rms: number
+  /**
+   * Optional original uncompressed WAV slice retained when `buffer` was WAN-compressed (e.g. MP3)
+   * so HTTP 413 resplitting can slice losslessly in memory without re-decoding the whole track.
+   */
+  originalWavBuffer?: Buffer
 }
 
 export interface WavChunkOptions extends VadOptions {
@@ -579,13 +584,15 @@ export function chunkWavBuffer(buffer: Buffer, options?: WavChunkOptions): Audio
  */
 export function resplitAudioChunk(chunk: AudioChunk, maxSec: number): AudioChunk[] {
   const normalizedMime = chunk.mimeType.toLowerCase()
-  if (normalizedMime !== 'audio/wav' && normalizedMime !== 'audio/x-wav') {
+  const isWavMime = normalizedMime === 'audio/wav' || normalizedMime === 'audio/x-wav'
+  const sourceWavBuffer = isWavMime ? chunk.buffer : chunk.originalWavBuffer
+  if (!sourceWavBuffer) {
     return [chunk]
   }
 
   let parsed: ParsedWavAudio
   try {
-    parsed = parseWavBuffer(chunk.buffer)
+    parsed = parseWavBuffer(sourceWavBuffer)
   } catch {
     return [chunk]
   }
@@ -596,10 +603,10 @@ export function resplitAudioChunk(chunk: AudioChunk, maxSec: number): AudioChunk
 
   const rawMax = Number.isFinite(maxSec) ? Math.floor(maxSec) : DEFAULT_TARGET_CHUNK_SEC
   const safeMaxSec = Math.min(MAX_TARGET_CHUNK_SEC, Math.max(MIN_TARGET_CHUNK_SEC, rawMax))
-  const baseName = chunk.fileName.replace(/\.wav$/i, '') || 'audio'
+  const baseName = chunk.fileName.replace(/\.[^.]+$/, '') || 'audio'
   const subPrefix = `${baseName}-part`
 
-  let subChunks = chunkWavBuffer(chunk.buffer, {
+  let subChunks = chunkWavBuffer(sourceWavBuffer, {
     targetChunkSec: safeMaxSec,
     fileNamePrefix: subPrefix
   })

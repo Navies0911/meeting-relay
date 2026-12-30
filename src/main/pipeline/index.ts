@@ -21,11 +21,13 @@ export {
 } from './wav-chunker'
 
 export {
+  compressWavChunkToMp3,
   decodeAudioFileToWavBuffer,
   decodeWithFfmpeg,
   findFfmpegBinary,
   resetFfmpegBinaryCache,
   type AudioDecodeFallback,
+  type CompressWavToMp3Options,
   type DecodeAudioOptions
 } from './audio-decoder'
 
@@ -44,9 +46,13 @@ export {
 
 export {
   AsrClient,
+  AsrHttpError,
+  computeAdaptiveSyncTimeoutMs,
   isAbortError,
+  isAsrPayloadOrDurationLimitError,
   isGeminiTranscribeModel,
   isLocalEndpointUrl,
+  isPrivateOrLanEndpointUrl,
   mapLanguageToBcp47,
   normalizeGeminiModelId,
   parseAsrModelListResponse,
@@ -59,6 +65,8 @@ export {
   type AsrClientOptions,
   type AsrModelListClientOptions,
   type AsrRequestConfig,
+  type AsrStatusPhase,
+  type AsrStatusUpdate,
   type AsrTestClientOptions,
   type FetchLike
 } from './asr-client'

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_TARGET_CHUNK_SEC,
   chunkWavBuffer,
+  compressWavChunkToMp3,
   decodeAudioFileToWavBuffer,
   decodeWithFfmpeg,
   encodeWavPcm16,
@@ -258,7 +259,7 @@ describe('resplitAudioChunk', () => {
     }
   })
 
-  it('returns non-WAV chunks unchanged without throwing', () => {
+  it('returns non-WAV chunks without originalWavBuffer unchanged without throwing', () => {
     const mp3Chunk: AudioChunk = {
       index: 0,
       buffer: Buffer.from('ID3-fake-mp3-data'),
@@ -271,6 +272,32 @@ describe('resplitAudioChunk', () => {
     const result = resplitAudioChunk(mp3Chunk, 45)
     expect(result).toHaveLength(1)
     expect(result[0]).toBe(mp3Chunk)
+  })
+
+  it('losslessly resplits WAN-compressed MP3 chunk using originalWavBuffer and preserves shifted offsetSec', () => {
+    const sr = 16000
+    const rawWav = encodeWavPcm16(makeToneSamples(65, sr, 0.25), sr, 1)
+    const compressedChunk: AudioChunk = {
+      index: 2,
+      buffer: Buffer.from('ID3-compact-mp3-payload'),
+      fileName: 'system-chunk-003.mp3',
+      mimeType: 'audio/mpeg',
+      offsetSec: 170.5,
+      durationSec: 65,
+      rms: 0.2,
+      originalWavBuffer: rawWav
+    }
+
+    const subChunks = resplitAudioChunk(compressedChunk, 30)
+    expect(subChunks.length).toBeGreaterThanOrEqual(3)
+    expect(subChunks[0].offsetSec).toBeCloseTo(170.5, 1)
+    expect(subChunks[0].fileName).toBe('system-chunk-003-part-chunk-001.wav')
+    expect(subChunks[0].fileName).not.toContain('.mp3')
+    for (const sub of subChunks) {
+      expect(sub.mimeType).toBe('audio/wav')
+      expect(sub.durationSec).toBeLessThanOrEqual(30)
+      expect(parseWavBuffer(sub.buffer).durationSec).toBeLessThanOrEqual(30)
+    }
   })
 })
 
@@ -550,5 +577,105 @@ describe('prepareAudioChunksAsync & backward-compatible prepareAudioChunks', () 
         ffmpegPath: ''
       })
     ).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})
+
+describe('compressWavChunkToMp3 (WAN upload compression)', () => {
+  it('returns null safely when ffmpeg is absent, input is invalid, or signal is aborted', async () => {
+    const wav = encodeWavPcm16(makeToneSamples(2, 16000, 0.2), 16000, 1)
+
+    // Missing ffmpeg binary
+    expect(await compressWavChunkToMp3(wav, { ffmpegPath: '' })).toBeNull()
+    expect(
+      await compressWavChunkToMp3(wav, { ffmpegPath: join(makeTempDir(), 'no-such-ffmpeg') })
+    ).toBeNull()
+
+    // Invalid non-WAV buffer
+    expect(await compressWavChunkToMp3(Buffer.from('not-wav'), { ffmpegPath: '' })).toBeNull()
+
+    // Aborted signal
+    const controller = new AbortController()
+    controller.abort()
+    expect(await compressWavChunkToMp3(wav, { signal: controller.signal })).toBeNull()
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'invokes ffmpeg with execFile libmp3lame 48k mono args, handles failure cleanly, and cleans temp files',
+    async () => {
+      const dir = makeTempDir()
+      const argsCapturePath = join(dir, 'mp3-args.json')
+      const wav = encodeWavPcm16(makeToneSamples(3, 16000, 0.2), 16000, 1)
+      const fakeMp3Hex = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00fake-mp3-frames').toString('hex')
+
+      const mockFfmpegOk = createMockNodeExecutable(
+        dir,
+        'mock-ffmpeg-mp3',
+        `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify(args), 'utf8');
+const outPath = args[args.length - 1];
+fs.writeFileSync(outPath, Buffer.from(${JSON.stringify(fakeMp3Hex)}, 'hex'));
+`
+      )
+
+      const mp3Buf = await compressWavChunkToMp3(wav, {
+        ffmpegPath: mockFfmpegOk,
+        bitrateKbps: 48
+      })
+      expect(mp3Buf).not.toBeNull()
+      expect(mp3Buf!.toString('ascii', 0, 3)).toBe('ID3')
+
+      const capturedArgs = JSON.parse(
+        await import('node:fs').then((m) => m.readFileSync(argsCapturePath, 'utf8'))
+      ) as string[]
+      expect(capturedArgs).toContain('-nostdin')
+      expect(capturedArgs).toContain('libmp3lame')
+      expect(capturedArgs).toContain('48k')
+      expect(capturedArgs).toContain('16000')
+      const tmpInPath = capturedArgs[capturedArgs.indexOf('-i') + 1]
+      const tmpOutPath = capturedArgs[capturedArgs.length - 1]
+      expect(existsSync(tmpInPath)).toBe(false)
+      expect(existsSync(tmpOutPath)).toBe(false)
+
+      // Failing ffmpeg (e.g. missing libmp3lame) returns null gracefully and cleans temp files
+      const mockFfmpegNoLame = createMockNodeExecutable(
+        dir,
+        'mock-ffmpeg-nolame',
+        `
+process.stderr.write("Unknown encoder 'libmp3lame'\\n");
+process.exit(1);
+`
+      )
+      expect(await compressWavChunkToMp3(wav, { ffmpegPath: mockFfmpegNoLame })).toBeNull()
+    }
+  )
+
+  it('compresses a real 20s WAV chunk to compact ~48kbps MP3 when system ffmpeg supports libmp3lame', async () => {
+    resetFfmpegBinaryCache()
+    const sysFfmpeg = findFfmpegBinary()
+    if (!sysFfmpeg) {
+      return
+    }
+
+    const wav20s = encodeWavPcm16(makeToneSamples(20, 16000, 0.25), 16000, 1)
+    expect(wav20s.length).toBeGreaterThan(600 * 1024)
+
+    const beforeTmpCount = readdirSync(tmpdir()).filter((f) =>
+      f.startsWith('meeting-relay-mp3-')
+    ).length
+
+    const mp3 = await compressWavChunkToMp3(wav20s, { bitrateKbps: 48 })
+    const afterTmpCount = readdirSync(tmpdir()).filter((f) =>
+      f.startsWith('meeting-relay-mp3-')
+    ).length
+    expect(afterTmpCount).toBe(beforeTmpCount)
+
+    if (!mp3) {
+      // System ffmpeg built without libmp3lame — fallback returns null safely
+      return
+    }
+    // 20s at 48kbps MP3 is ~120 KB vs ~640 KB PCM16 WAV (> 4x smaller)
+    expect(mp3.length).toBeLessThan(wav20s.length / 4)
   })
 })

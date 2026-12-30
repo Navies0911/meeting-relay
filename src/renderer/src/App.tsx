@@ -449,10 +449,23 @@ export default function App() {
           return
         }
 
-        setPipelineByMeeting((prev) => ({
-          ...prev,
-          [event.meetingId]: event
-        }))
+        setPipelineByMeeting((prev) => {
+          const existing = prev[event.meetingId]
+          if (
+            existing &&
+            existing.stage === event.stage &&
+            existing.progress === event.progress &&
+            existing.message === event.message &&
+            existing.detail === event.detail &&
+            existing.jobId === event.jobId
+          ) {
+            return prev
+          }
+          return {
+            ...prev,
+            [event.meetingId]: event
+          }
+        })
       }),
 
       events.onSummaryStream((chunk) => {
@@ -465,10 +478,13 @@ export default function App() {
           })
           setDetailRefreshNonce((n) => n + 1)
         } else {
-          setStreamingByMeeting((prev) => ({
-            ...prev,
-            [chunk.meetingId]: chunk.accumulated
-          }))
+          setStreamingByMeeting((prev) => {
+            if (prev[chunk.meetingId] === chunk.accumulated) return prev
+            return {
+              ...prev,
+              [chunk.meetingId]: chunk.accumulated
+            }
+          })
         }
       }),
 

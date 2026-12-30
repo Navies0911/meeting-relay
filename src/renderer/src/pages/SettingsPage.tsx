@@ -1777,26 +1777,27 @@ export function SettingsPage({
 
                 {/* Essential Toggles: Auto-Transcribe & Speaker Diarization */}
                 <div className="mt-4 divide-y divide-[#EBEEF5] rounded-xl border border-[#E6EAF2] bg-[#F8F9FC]/80 dark:divide-white/[0.06] dark:border-white/[0.07] dark:bg-[#0B0E15]">
-                  {[
-                    {
-                      label: ui(locale, 'settings.autoTranscribe'),
-                      checked: config.asr.autoTranscribe,
-                      onChange: (v: boolean) => void patchAsr({ autoTranscribe: v }, true)
-                    },
-                    {
-                      label: ui(locale, 'settings.enableDiarization'),
-                      checked: config.asr.enableDiarization,
-                      onChange: (v: boolean) => void patchAsr({ enableDiarization: v }, true)
-                    }
-                  ].map((row) => (
-                    <div
-                      key={row.label}
-                      className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300"
-                    >
-                      <span>{row.label}</span>
-                      <ToggleSwitch checked={row.checked} onChange={row.onChange} />
+                  <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
+                    <span>{ui(locale, 'settings.autoTranscribe')}</span>
+                    <ToggleSwitch
+                      checked={config.asr.autoTranscribe}
+                      onChange={(v) => void patchAsr({ autoTranscribe: v }, true)}
+                    />
+                  </div>
+                  <div className="flex items-start justify-between gap-4 px-4 py-3 text-xs text-[#374151] dark:text-slate-300">
+                    <div className="min-w-0">
+                      <div>{ui(locale, 'settings.enableDiarization')}</div>
+                      <div className="mt-0.5 text-[11px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
+                        {ui(locale, 'settings.enableDiarizationHint')}
+                      </div>
                     </div>
-                  ))}
+                    <div className="pt-0.5">
+                      <ToggleSwitch
+                        checked={config.asr.enableDiarization}
+                        onChange={(v) => void patchAsr({ enableDiarization: v }, true)}
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* Test Connection Row + Detected Capability Badges */}
@@ -1972,12 +1973,12 @@ export function SettingsPage({
                       </div>
                     </div>
 
-                    {/* Long-Audio Async Mode */}
+                    {/* Long-Audio Mode */}
                     <div>
                       <label className="mb-1.5 block text-xs font-medium text-[#374151] dark:text-slate-300">
                         {ui(locale, 'settings.asrAsyncMode')}
                       </label>
-                      <div className="inline-flex flex-wrap rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-0.5 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
+                      <div className="flex flex-col gap-1 rounded-xl border border-[#E6EAF2] bg-[#F5F7FB] p-1 text-xs dark:border-white/[0.08] dark:bg-[#0B0E15]">
                         {(
                           [
                             {
@@ -1993,21 +1994,25 @@ export function SettingsPage({
                               label: ui(locale, 'settings.asrAsyncOff')
                             }
                           ] as const
-                        ).map((mode) => (
-                          <button
-                            key={mode.id}
-                            type="button"
-                            data-testid={`asr-async-${mode.id}`}
-                            onClick={() => void patchAsr({ asyncMode: mode.id }, true)}
-                            className={`rounded-lg px-3 py-1.5 font-medium transition-all ${
-                              (config.asr.asyncMode ?? 'auto') === mode.id
-                                ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
-                                : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
-                            }`}
-                          >
-                            {mode.label}
-                          </button>
-                        ))}
+                        ).map((mode) => {
+                          const selected = (config.asr.asyncMode ?? 'auto') === mode.id
+                          return (
+                            <button
+                              key={mode.id}
+                              type="button"
+                              data-testid={`asr-async-${mode.id}`}
+                              onClick={() => void patchAsr({ asyncMode: mode.id }, true)}
+                              className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left font-medium transition-colors ${
+                                selected
+                                  ? 'bg-white text-[#4338CA] shadow-xs dark:bg-[#1A2032] dark:text-indigo-300'
+                                  : 'text-[#6B7280] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:text-slate-200'
+                              }`}
+                            >
+                              <span>{mode.label}</span>
+                              {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                            </button>
+                          )
+                        })}
                       </div>
                       <p className="mt-1.5 text-[11px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
                         {ui(locale, 'settings.asrAsyncHint')}
@@ -2015,7 +2020,7 @@ export function SettingsPage({
                     </div>
 
                     {/* Sync Chunk Duration & Max Concurrency */}
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                       <div>
                         <label className="mb-1 block text-xs font-medium text-[#374151] dark:text-slate-300">
                           {ui(locale, 'settings.syncChunkDuration')}
@@ -2989,7 +2994,7 @@ export function SettingsPage({
                       </p>
                       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                         <span className="font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                          Meeting Relay v{appInfo?.version ?? '0.5.1'}
+                          Meeting Relay v{appInfo?.version ?? '0.5.2'}
                         </span>
                         <span>·</span>
                         <span className="font-mono text-[11px]">

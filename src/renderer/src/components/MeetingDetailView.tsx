@@ -581,8 +581,8 @@ export function MeetingDetailView({
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col bg-[#F7F8FA] dark:bg-[#0B0E14]">
-      {/* Sticky Glass Header (explicit z-20 above scrollable body z-0) */}
-      <header className="relative z-20 shrink-0 border-b border-[#E6E9F0] bg-white/95 px-6 py-4 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#111520]/95">
+      {/* Sticky Solid Header (explicit z-20 above scrollable body z-0; avoids backdrop-blur software repaint overhead) */}
+      <header className="relative z-20 shrink-0 border-b border-[#E6E9F0] bg-white px-6 py-4 dark:border-white/[0.07] dark:bg-[#111520]">
         {/* Row 1: Spacious Clean Topic Title + Compact 3-Control Action Bar */}
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -633,13 +633,9 @@ export function MeetingDetailView({
                   isRecordingThisMeeting || !hasAnyAudio || isActivePipeline || pipelineActionBusy
                 }
                 onClick={() => void handleTranscribe()}
-                className="mr-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
+                className="mr-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition-colors active:scale-[0.98] disabled:opacity-45"
               >
-                {isTranscribing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="h-3.5 w-3.5" />
-                )}
+                <Sparkles className="h-3.5 w-3.5" />
                 <span>{t(locale, 'action.transcribe')}</span>
               </button>
             ) : (
@@ -653,13 +649,9 @@ export function MeetingDetailView({
                     pipelineActionBusy
                   }
                   onClick={() => void handleSummarize(selectedTemplateId)}
-                  className="mr-btn-primary inline-flex items-center gap-1.5 rounded-l-lg px-2.5 py-1.5 text-xs font-medium text-white transition-all active:scale-[0.98] disabled:opacity-45"
+                  className="mr-btn-primary inline-flex items-center gap-1.5 rounded-l-lg px-2.5 py-1.5 text-xs font-medium text-white transition-colors active:scale-[0.98] disabled:opacity-45"
                 >
-                  {isSummarizing ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  )}
+                  <Sparkles className="h-3.5 w-3.5" />
                   <span>
                     {meeting.hasSummary
                       ? t(locale, 'action.resummarize')
@@ -936,8 +928,10 @@ export function MeetingDetailView({
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#334155] transition-colors hover:bg-[#F5F7FB] disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/[0.06]"
                 >
                   <RefreshCw
-                    className={`h-3.5 w-3.5 text-[#64748B] dark:text-slate-400 ${
-                      isTranscribing ? 'animate-spin text-indigo-500' : ''
+                    className={`h-3.5 w-3.5 ${
+                      isTranscribing
+                        ? 'text-indigo-500 dark:text-indigo-400'
+                        : 'text-[#64748B] dark:text-slate-400'
                     }`}
                   />
                   <span>
@@ -1085,8 +1079,18 @@ export function MeetingDetailView({
               : pipelineProgress
                 ? getPipelineStageLabel(pipelineProgress.stage, locale)
                 : ui(locale, 'pipeline.stepTranscribe')
+            const statusMessage = pipelineProgress?.message?.trim() || ''
+            const statusDetail = pipelineProgress?.detail?.trim() || ''
+            const messageStartsWithHeadline =
+              statusMessage.length > 0 && statusMessage.startsWith(headline)
+            const normalizedMsg = statusMessage.replace(/\s+/g, '')
+            const normalizedDetail = statusDetail.replace(/\s+/g, '')
+            const showDetail =
+              statusDetail.length > 0 &&
+              statusDetail !== headline &&
+              (!normalizedMsg || !normalizedMsg.includes(normalizedDetail))
             return (
-              <div className="animate-mr-fade-in rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-sm shadow-indigo-950/[0.04] dark:border-indigo-500/30 dark:bg-[#121622]">
+              <div className="rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-sm shadow-indigo-950/[0.04] dark:border-indigo-500/30 dark:bg-[#121622]">
                 {/* Two-Stage Status Pills */}
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
@@ -1098,9 +1102,9 @@ export function MeetingDetailView({
                       }`}
                     >
                       {isTranscribing ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-[#4F46E5] dark:bg-indigo-400" />
                       ) : (
-                        <CheckCircle2 className="h-3 w-3" />
+                        <CheckCircle2 className="h-3 w-3 shrink-0" />
                       )}
                       <span>
                         {isTranscribing
@@ -1119,9 +1123,9 @@ export function MeetingDetailView({
                       }`}
                     >
                       {isSummarizing ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-[#4F46E5] dark:bg-indigo-400" />
                       ) : (
-                        <Sparkles className="h-3 w-3 opacity-60" />
+                        <Sparkles className="h-3 w-3 shrink-0 opacity-60" />
                       )}
                       <span>
                         {isSummarizing
@@ -1146,34 +1150,40 @@ export function MeetingDetailView({
                   </button>
                 </div>
 
-                {/* Progress Bar & Live Percentage */}
-                {(() => {
-                  const detailMessage = pipelineProgress?.message?.trim() || ''
-                  const messageStartsWithHeadline =
-                    detailMessage.length > 0 && detailMessage.startsWith(headline)
-                  return (
-                    <div className="flex items-center justify-between gap-3 text-xs">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                          {messageStartsWithHeadline ? detailMessage : headline}
+                {/* Progress Bar & Live Status */}
+                <div className="flex items-start justify-between gap-3 text-xs">
+                  <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 leading-snug">
+                      {!messageStartsWithHeadline && statusMessage && (
+                        <span className="shrink-0 font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                          {headline}
                         </span>
-                        {detailMessage && !messageStartsWithHeadline && (
-                          <span className="truncate text-[#64748B] dark:text-[#94A3B8]">
-                            {detailMessage}
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 font-mono text-[13px] font-bold text-[#4F46E5] tabular-nums dark:text-indigo-400">
-                        {activePct}%
+                      )}
+                      <span
+                        className={`break-words ${
+                          !statusMessage || messageStartsWithHeadline
+                            ? 'font-semibold text-[#0F172A] dark:text-[#F1F5F9]'
+                            : 'text-[#475569] dark:text-[#CBD5E1]'
+                        }`}
+                      >
+                        {statusMessage || headline}
                       </span>
                     </div>
-                  )
-                })()}
+                    {showDetail && (
+                      <div className="break-words text-[11px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
+                        {statusDetail}
+                      </div>
+                    )}
+                  </div>
+                  <span className="shrink-0 font-mono text-[13px] font-bold text-[#4F46E5] tabular-nums dark:text-indigo-400">
+                    {activePct}%
+                  </span>
+                </div>
 
                 <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/75">
                   <div
-                    style={{ width: `${activePct}%` }}
-                    className="mr-progress-bar h-full rounded-full transition-all duration-300"
+                    style={{ transform: `translateX(-${100 - activePct}%)` }}
+                    className="h-full w-full rounded-full bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#7C3AED] transition-transform duration-300 ease-out dark:from-[#6366F1] dark:via-[#818CF8] dark:to-[#A78BFA]"
                   />
                 </div>
               </div>

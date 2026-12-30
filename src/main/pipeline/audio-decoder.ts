@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 
@@ -21,12 +21,21 @@ export interface DecodeAudioOptions {
   timeoutMs?: number
 }
 
+export interface CompressWavToMp3Options {
+  bitrateKbps?: number
+  signal?: AbortSignal
+  ffmpegPath?: string
+  timeoutMs?: number
+}
+
 const DEFAULT_FFMPEG_TIMEOUT_MS = 120_000
+const DEFAULT_MP3_COMPRESS_TIMEOUT_MS = 30_000
 const FFMPEG_PROBE_TIMEOUT_MS = 5_000
 
 let cachedEnvKey: string | undefined
 let cachedEnvResolved: string | null = null
 let cachedSystemPath: string | null | undefined
+let cachedSystemHasLibmp3lame: boolean | undefined
 
 function createAbortError(message = 'Audio decode aborted'): Error {
   const err = new Error(message)
@@ -69,6 +78,7 @@ export function resetFfmpegBinaryCache(): void {
   cachedEnvKey = undefined
   cachedEnvResolved = null
   cachedSystemPath = undefined
+  cachedSystemHasLibmp3lame = undefined
 }
 
 /**
@@ -381,4 +391,208 @@ export async function decodeAudioFileToWavBuffer(
   }
 
   return null
+}
+
+/**
+ * Compresses an in-memory WAV chunk into a compact mono 16kHz MP3 Buffer (default 48 kbps)
+ * using `ffmpeg` / `ffmpeg.exe` (`libmp3lame`) to cut WAN upload size by ~5.5x.
+ *
+ * Uses `execFile` argument arrays (no shell interpolation) and `windowsHide: true`, cleaning
+ * all temporary files in `finally`. Never throws: returns `null` safely if `ffmpeg`,
+ * `libmp3lame`, or encoding is unavailable/aborted so callers seamlessly keep the WAV buffer.
+ */
+export async function compressWavChunkToMp3(
+  wavBuffer: Buffer,
+  options?: CompressWavToMp3Options
+): Promise<Buffer | null> {
+  if (options?.signal?.aborted) {
+    return null
+  }
+
+  const validWav = isValidWavBuffer(wavBuffer)
+  if (!validWav) {
+    return null
+  }
+
+  const usingExplicitPath = options?.ffmpegPath !== undefined
+  if (!usingExplicitPath && cachedSystemHasLibmp3lame === false) {
+    return null
+  }
+
+  const bin = usingExplicitPath ? options.ffmpegPath!.trim() || null : findFfmpegBinary()
+  if (!bin) {
+    return null
+  }
+
+  const bitrateKbps = Math.max(16, Math.min(192, Math.round(options?.bitrateKbps ?? 48)))
+  const safeTimeoutMs =
+    Number.isFinite(options?.timeoutMs) && (options?.timeoutMs ?? 0) > 0
+      ? Math.floor(options!.timeoutMs!)
+      : DEFAULT_MP3_COMPRESS_TIMEOUT_MS
+
+  const uid = `${process.pid}-${Date.now()}-${randomUUID()}`
+  const tmpIn = join(tmpdir(), `meeting-relay-mp3-in-${uid}.wav`)
+  const tmpOut = join(tmpdir(), `meeting-relay-mp3-out-${uid}.mp3`)
+
+  const args = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-i',
+    tmpIn,
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '16000',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    `${bitrateKbps}k`,
+    tmpOut
+  ]
+
+  try {
+    await writeFile(tmpIn, validWav)
+    if (options?.signal?.aborted) {
+      return null
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(createAbortError('MP3 compression aborted'))
+        return
+      }
+
+      let settled = false
+      let timedOut = false
+      let aborted = false
+      let forceKillTimer: NodeJS.Timeout | null = null
+
+      const finish = (err?: Error): void => {
+        if (settled) {
+          return
+        }
+        settled = true
+        clearTimeout(timer)
+        options?.signal?.removeEventListener('abort', onAbort)
+        if (err) {
+          reject(err)
+        } else {
+          resolve()
+        }
+      }
+
+      const killChild = (): void => {
+        try {
+          if (!child.killed && child.exitCode === null) {
+            child.kill()
+            if (process.platform !== 'win32') {
+              forceKillTimer = setTimeout(() => {
+                try {
+                  if (!child.killed && child.exitCode === null) {
+                    child.kill('SIGKILL')
+                  }
+                } catch {
+                  // Ignore follow-up kill error
+                }
+              }, 2_000)
+              forceKillTimer.unref?.()
+            }
+          }
+        } catch {
+          // Ignore kill error if process already exited
+        }
+      }
+
+      const onAbort = (): void => {
+        aborted = true
+        killChild()
+        finish(createAbortError('MP3 compression aborted'))
+      }
+
+      const child = execFile(
+        bin,
+        args,
+        {
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024
+        },
+        (error, _stdout, stderr) => {
+          if (forceKillTimer) {
+            clearTimeout(forceKillTimer)
+            forceKillTimer = null
+          }
+          if (aborted) {
+            finish(createAbortError('MP3 compression aborted'))
+            return
+          }
+          if (timedOut) {
+            finish(new Error(`ffmpeg MP3 compression timed out after ${safeTimeoutMs}ms`))
+            return
+          }
+          if (error) {
+            const detail = typeof stderr === 'string' ? stderr.trim() : ''
+            if (
+              !usingExplicitPath &&
+              /unknown encoder.*libmp3lame|encoder.*libmp3lame.*not found|libmp3lame.*not available/i.test(
+                detail
+              )
+            ) {
+              cachedSystemHasLibmp3lame = false
+            }
+            finish(new Error(detail || error.message))
+            return
+          }
+          finish()
+        }
+      )
+
+      child.once('close', () => {
+        if (forceKillTimer) {
+          clearTimeout(forceKillTimer)
+          forceKillTimer = null
+        }
+        if (aborted || timedOut) {
+          for (const p of [tmpIn, tmpOut]) {
+            try {
+              rmSync(p, { force: true })
+            } catch {
+              // Ignore cleanup failure
+            }
+          }
+        }
+      })
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        killChild()
+        finish(new Error(`ffmpeg MP3 compression timed out after ${safeTimeoutMs}ms`))
+      }, safeTimeoutMs)
+
+      options?.signal?.addEventListener('abort', onAbort, { once: true })
+    })
+
+    if (options?.signal?.aborted) {
+      return null
+    }
+
+    const mp3Buffer = await readFile(tmpOut)
+    if (mp3Buffer.length === 0) {
+      return null
+    }
+    if (!usingExplicitPath) {
+      cachedSystemHasLibmp3lame = true
+    }
+    return mp3Buffer
+  } catch {
+    return null
+  } finally {
+    await Promise.all([
+      rm(tmpIn, { force: true }).catch(() => undefined),
+      rm(tmpOut, { force: true }).catch(() => undefined)
+    ])
+  }
 }

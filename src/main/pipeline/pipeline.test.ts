@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ConfigStore,
   CorpusService,
@@ -36,11 +36,14 @@ import {
   type FetchLike
 } from './index'
 import {
+  computeAdaptiveSyncTimeoutMs,
   formatDiarizedSpeaker,
   inferAsrProtocol,
+  isPrivateOrLanEndpointUrl,
   resolveAsyncMeetingStatusEndpoint,
   resolveAsyncMeetingsTranscribeEndpoint,
-  resolveOpenAiApiBase
+  resolveOpenAiApiBase,
+  type AsrStatusUpdate
 } from './asr-client'
 import { createAdaptiveConcurrencyController } from './pipeline-manager'
 import type { PipelineProgressEvent } from '@shared/types'
@@ -1337,25 +1340,60 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     expect(elapsedMs).toBeLessThan(2000)
   })
 
-  it('preserves upstream detail on HTTP 401/403/404/429 and drops AIMD concurrency to 1 immediately on 429', async () => {
+  it('preserves upstream detail on HTTP 401/403/404/429 and applies true AIMD concurrency (LAN 3..4, cloud 3..4, public custom 2..3, 429 -> 1 -> recovery)', async () => {
     // 1. Unit-test AIMD controller rules
+    // Public custom gateway (e.g. api.io-ai.tech): initial=2, max=3, drops to 1 on 429, recovers cleanly
     const customAuto = createAdaptiveConcurrencyController({
       configuredConcurrency: 0,
       provider: 'custom',
       baseUrl: 'https://api.io-ai.tech/v1'
     })
+    expect(customAuto.getInitialLimit()).toBe(2)
+    expect(customAuto.getMaxLimit()).toBe(3)
+    expect(customAuto.getLimit()).toBe(2)
+    customAuto.onRateLimit(10)
+    expect(customAuto.getLimit()).toBe(1) // immediately drops to 1 on 429
+    customAuto.onSuccess()
+    customAuto.onSuccess()
     expect(customAuto.getLimit()).toBe(1)
+    customAuto.onSuccess() // 3rd consecutive clean success -> recovers 1 -> 2
+    expect(customAuto.getLimit()).toBe(2)
+    customAuto.onSuccess()
+    customAuto.onSuccess()
+    customAuto.onSuccess() // 3 more -> ramps up 2 -> 3 (cap)
+    expect(customAuto.getLimit()).toBe(3)
     customAuto.onSuccess()
     customAuto.onSuccess()
     customAuto.onSuccess()
-    expect(customAuto.getLimit()).toBe(1) // stays 1 when initial === 1
+    expect(customAuto.getLimit()).toBe(3) // capped at 3
 
+    // Local / LAN private IP (e.g. 192.168.1.18, localhost, 10.x.x.x, 172.16-31.x.x): initial=3, max=4
+    for (const lanUrl of [
+      'http://192.168.1.18:8001/v1',
+      'http://localhost:8080/v1',
+      'http://10.0.0.5:8001/v1',
+      'http://172.16.1.2:8001/v1',
+      'http://gpu-box.local:8001/v1'
+    ]) {
+      const lanAuto = createAdaptiveConcurrencyController({
+        configuredConcurrency: 0,
+        provider: 'custom',
+        baseUrl: lanUrl
+      })
+      expect(lanAuto.getInitialLimit()).toBe(3)
+      expect(lanAuto.getMaxLimit()).toBe(4)
+      expect(lanAuto.getLimit()).toBe(3)
+    }
+
+    // High-concurrency cloud presets: initial=3, max=4
     const cloudAuto = createAdaptiveConcurrencyController({
       configuredConcurrency: 0,
       provider: 'openai-whisper',
       baseUrl: 'https://api.openai.com/v1'
     })
-    expect(cloudAuto.getLimit()).toBe(2)
+    expect(cloudAuto.getInitialLimit()).toBe(3)
+    expect(cloudAuto.getMaxLimit()).toBe(4)
+    expect(cloudAuto.getLimit()).toBe(3)
     cloudAuto.onRateLimit(10)
     expect(cloudAuto.getLimit()).toBe(1) // immediately drops to 1 on 429
     cloudAuto.onSuccess()
@@ -1365,12 +1403,28 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     expect(cloudAuto.getLimit()).toBe(2)
     cloudAuto.onSuccess()
     cloudAuto.onSuccess()
-    cloudAuto.onSuccess() // 3 more -> ramps up 2 -> 3 (cap)
+    cloudAuto.onSuccess() // 3 more -> ramps up 2 -> 3
     expect(cloudAuto.getLimit()).toBe(3)
     cloudAuto.onSuccess()
     cloudAuto.onSuccess()
+    cloudAuto.onSuccess() // 3 more -> ramps up 3 -> 4 (cap)
+    expect(cloudAuto.getLimit()).toBe(4)
     cloudAuto.onSuccess()
-    expect(cloudAuto.getLimit()).toBe(3) // capped at 3
+    cloudAuto.onSuccess()
+    cloudAuto.onSuccess()
+    expect(cloudAuto.getLimit()).toBe(4) // capped at 4
+
+    // Explicit configured concurrency = 1 stays strictly at 1
+    const explicitOne = createAdaptiveConcurrencyController({
+      configuredConcurrency: 1,
+      provider: 'custom',
+      baseUrl: 'http://192.168.1.18:8001/v1'
+    })
+    expect(explicitOne.getLimit()).toBe(1)
+    explicitOne.onSuccess()
+    explicitOne.onSuccess()
+    explicitOne.onSuccess()
+    expect(explicitOne.getLimit()).toBe(1)
 
     // 2. Verify HTTP 401/403/404/429 diagnostics preserve real upstream detail
     for (const [status, detail] of [
@@ -1575,7 +1629,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
         baseUrl: 'https://api.io-ai.tech', // Bare host URL!
         model: 'Qwen3-ASR-1.7B',
         language: 'zh',
-        asyncMode: 'auto',
+        asyncMode: 'always',
         enableDiarization: true,
         enableCorpusPrompt: true
       },
@@ -1727,7 +1781,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
         baseUrl: 'https://api.openai.com/v1',
         model: 'whisper-1',
         chunkSeconds: 85,
-        asyncMode: 'auto',
+        asyncMode: 'always',
         enableDiarization: true
       },
       ai: { autoSummarize: false }
@@ -1811,7 +1865,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     db.close()
   })
 
-  it('progressively downgrades HTTP 400/422 parameters (diarize -> verbose_json -> json -> bare) and caches learned params', async () => {
+  it('omits diarize on OpenAI sync fast-lane, progressively downgrades HTTP 400/422 parameters (verbose_json -> json -> bare), and caches learned params', async () => {
     const seenForms: Array<{
       hasDiarize: boolean
       format: string | null
@@ -1872,10 +1926,9 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       locale: 'zh-CN' as const
     }
 
-    // Chunk 1 walks through 4 progressive attempts: full -> no diarize -> json -> bare
+    // Chunk 1 never sends diarize on OpenAI sync, and walks through 3 progressive attempts: verbose_json -> json -> bare
     const segs1 = await client.transcribeChunk(chunk, 'system', reqCfg)
     expect(seenForms).toEqual([
-      { hasDiarize: true, format: 'verbose_json', hasPrompt: true, hasTemp: true },
       { hasDiarize: false, format: 'verbose_json', hasPrompt: true, hasTemp: true },
       { hasDiarize: false, format: 'json', hasPrompt: true, hasTemp: true },
       { hasDiarize: false, format: null, hasPrompt: false, hasTemp: false }
@@ -1888,8 +1941,8 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
 
     // Chunk 2 immediately sends bare in 1 single request using cached capabilities
     const segs2 = await client.transcribeChunk(chunk, 'system', reqCfg)
-    expect(seenForms).toHaveLength(5)
-    expect(seenForms[4]).toEqual({
+    expect(seenForms).toHaveLength(4)
+    expect(seenForms[3]).toEqual({
       hasDiarize: false,
       format: null,
       hasPrompt: false,
@@ -2240,7 +2293,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     ).toBeUndefined()
   })
 
-  it('retries minimal FormData on async 400/422, transparently falls back to sync in auto mode on 413/502/400/network without poisoning cache, and still hard-fails on 401/429 or always mode', async () => {
+  it('retries minimal FormData on async 400/422, supports transient async fallback without poisoning cache, and hard-fails on 401/429 or always mode', async () => {
     // 1. Minimal FormData retry on HTTP 400/422 succeeds via async without falling back to sync
     const seenAsyncForms: Array<{ hasPrompt: boolean; hasContext: boolean; hasDiarize: boolean; hasModel: boolean; lang: string | null }> = []
     const minimalRetryFetch: FetchLike = async (url, init) => {
@@ -2296,136 +2349,75 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       expect(minimalRes.segments[0].text).toBe('极简表单异步成功')
     }
 
-    // 2. End-to-end PipelineManager auto-fallback on 413, 502, 400 (after minimal retry), and network error
-    const runFallbackScenario = async (
-      mode: 'auto' | 'always',
-      asyncHandler: () => Promise<Response>
+    // 2. Direct transcribeMeetingAsync transient fallback tests (413, 502, 400, network) + shortened 2-attempt default
+    const sampleWav = encodeWavPcm16(makeToneSamples(2, 16000, 0.2), 16000, 1)
+    const runDirectAsync = async (
+      allowSyncFallback: boolean,
+      handler: () => Promise<Response>
     ) => {
-      const root = makeTempDir('meeting-relay-autofb-')
-      const configStore = new ConfigStore({ dataRoot: root })
-      configStore.update({
-        asr: {
-          provider: 'custom',
-          protocol: 'openai',
-          baseUrl: 'https://api.io-ai.tech/v1',
-          model: 'Qwen3-ASR-1.7B',
-          chunkSeconds: 30,
-          asyncMode: mode,
-          enableDiarization: true
+      let calls = 0
+      const client = new AsrClient({
+        fetchImpl: async () => {
+          calls++
+          return handler()
         },
-        ai: { autoSummarize: false }
+        baseRetryDelayMs: 1
       })
-      const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
-      secretStore.set('asrApiKey', 'sk-newapi')
-
-      const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
-      const repo = new MeetingRepo(db, root)
-      const corpus = new CorpusService(db)
-      const templates = new TemplateService(db)
-
-      const meeting = repo.createMeeting({
-        title: `Fallback Scenario ${mode}`,
-        appId: 'manual',
-        appName: '导入音频',
-        status: 'recorded'
+      const result = await client.transcribeMeetingAsync({
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-newapi',
+        fileBuffer: sampleWav,
+        fileName: 'system.wav',
+        mimeType: 'audio/wav',
+        track: 'system',
+        allowSyncFallback
       })
-      // 45s WAV -> triggers async in auto mode (> 30s chunkSeconds)
-      writeFileSync(
-        join(meeting.dirPath, 'system.wav'),
-        encodeWavPcm16(makeToneSamples(45, 16000, 0.2), 16000, 1)
-      )
-      repo.refreshAudioMetadata(meeting.id)
-
-      let asyncCalls = 0
-      let syncCalls = 0
-      const scenarioFetch: FetchLike = async (url, init) => {
-        const urlStr = String(url)
-        if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
-          asyncCalls++
-          return asyncHandler()
-        }
-        if (init?.method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
-          syncCalls++
-          return new Response(
-            JSON.stringify({
-              segments: [{ start: 0.2, end: 2.0, text: `本地分片同步成功-${syncCalls}` }]
-            }),
-            { status: 200 }
-          )
-        }
-        return new Response('Unexpected', { status: 404 })
-      }
-
-      const asrClient = new AsrClient({ fetchImpl: scenarioFetch, baseRetryDelayMs: 1 })
-      const mgr = new PipelineManager({
-        configStore,
-        secretStore,
-        meetingRepo: repo,
-        corpusService: corpus,
-        templateService: templates,
-        db,
-        asrClient
-      })
-
-      expect(mgr.hasAnyActiveJob()).toBe(false)
-      try {
-        const detail = await mgr.transcribe({ meetingId: meeting.id })
-        expect(mgr.hasAnyActiveJob()).toBe(false)
-        const cachedAsync = asrClient.getCachedCapabilities(
-          'https://api.io-ai.tech/v1',
-          'Qwen3-ASR-1.7B'
-        )?.supportsAsyncMeetings
-        return { detail, asyncCalls, syncCalls, cachedAsync }
-      } finally {
-        db.close()
-      }
+      const cachedAsync = client.getCachedCapabilities(
+        'https://api.io-ai.tech/v1',
+        'Qwen3-ASR-1.7B'
+      )?.supportsAsyncMeetings
+      return { result, calls, cachedAsync }
     }
 
-    // 413 in auto mode -> falls back to local chunked sync, does NOT poison cache
-    const res413 = await runFallbackScenario('auto', async () =>
+    const res413 = await runDirectAsync(true, async () =>
       new Response(JSON.stringify({ error: { message: 'Request Entity Too Large' } }), { status: 413 })
     )
-    expect(res413.detail.status).toBe('transcribed')
-    expect(res413.detail.segments.length).toBeGreaterThanOrEqual(2)
-    expect(res413.asyncCalls).toBe(1)
-    expect(res413.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res413.result).toMatchObject({ supported: false, statusCode: 413, transientFallback: true })
+    expect(res413.calls).toBe(1)
     expect(res413.cachedAsync).toBeUndefined()
 
-    // 502 in auto mode -> falls back to local chunked sync, does NOT poison cache
-    const res502 = await runFallbackScenario('auto', async () =>
+    // 502 defaults to max 2 attempts (not 3) so dead async submit fails fast
+    const res502 = await runDirectAsync(true, async () =>
       new Response(JSON.stringify({ error: { message: 'Bad Gateway' } }), { status: 502 })
     )
-    expect(res502.detail.status).toBe('transcribed')
-    expect(res502.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res502.result).toMatchObject({ supported: false, statusCode: 502, transientFallback: true })
+    expect(res502.calls).toBe(2)
     expect(res502.cachedAsync).toBeUndefined()
 
-    // 400 on both full + minimal FormData in auto mode -> retries minimal (2 async calls), then falls back without poisoning cache
-    const res400 = await runFallbackScenario('auto', async () =>
+    const res400 = await runDirectAsync(true, async () =>
       new Response(JSON.stringify({ error: { message: 'Invalid async request' } }), { status: 400 })
     )
-    expect(res400.detail.status).toBe('transcribed')
-    expect(res400.asyncCalls).toBe(2)
-    expect(res400.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(res400.result).toMatchObject({ supported: false, statusCode: 400, transientFallback: true })
+    expect(res400.calls).toBe(2) // full + minimal retry
     expect(res400.cachedAsync).toBeUndefined()
 
-    // Network error in auto mode -> falls back to local chunked sync, does NOT poison cache
-    const resNet = await runFallbackScenario('auto', async () => {
+    const resNet = await runDirectAsync(true, async () => {
       throw new TypeError('socket hang up')
     })
-    expect(resNet.detail.status).toBe('transcribed')
-    expect(resNet.syncCalls).toBeGreaterThanOrEqual(2)
+    expect(resNet.result).toMatchObject({ supported: false, statusCode: 0, transientFallback: true })
+    expect(resNet.calls).toBe(2)
     expect(resNet.cachedAsync).toBeUndefined()
 
-    // 401 in auto mode -> MUST still hard-fail (auth error)
+    // 401 & 429 MUST still hard-fail even with allowSyncFallback: true
     await expect(
-      runFallbackScenario('auto', async () =>
+      runDirectAsync(true, async () =>
         new Response(JSON.stringify({ error: { message: '无效的令牌' } }), { status: 401 })
       )
     ).rejects.toThrow(/HTTP 401/)
 
-    // 429 in auto mode -> MUST still hard-fail (rate limit / quota)
     await expect(
-      runFallbackScenario('auto', async () =>
+      runDirectAsync(true, async () =>
         new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
           status: 429,
           headers: { 'Retry-After': '0' }
@@ -2433,12 +2425,54 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       )
     ).rejects.toThrow(/HTTP 429/)
 
-    // 413 in always mode -> MUST still hard-fail
-    await expect(
-      runFallbackScenario('always', async () =>
-        new Response(JSON.stringify({ error: { message: 'Body too large' } }), { status: 413 })
-      )
-    ).rejects.toThrow(/HTTP 413/)
+    // 3. PipelineManager in asyncMode: 'always' hitting HTTP 413 MUST still hard-fail
+    const root = makeTempDir('meeting-relay-always-413-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        chunkSeconds: 30,
+        asyncMode: 'always',
+        enableDiarization: true
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-newapi')
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+    const meeting = repo.createMeeting({
+      title: 'Always Mode 413',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(45, 16000, 0.2), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+    const alwaysMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { message: 'Body too large' } }), { status: 413 }),
+        baseRetryDelayMs: 1
+      })
+    })
+    await expect(alwaysMgr.transcribe({ meetingId: meeting.id })).rejects.toThrow(/HTTP 413/)
+    expect(alwaysMgr.hasAnyActiveJob()).toBe(false)
+    db.close()
   })
 
   it('413 resplit guard accepts single MP3->shorter-WAV retry even when WAV byte size exceeds original MP3 size', async () => {
@@ -2491,5 +2525,791 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     expect(uploadedMimes).toEqual(['audio/mpeg', 'audio/wav'])
     expect(segs).toHaveLength(1)
     expect(segs[0].text).toBe('MP3 解码单分段 WAV 重试成功')
+  })
+
+  it('detects private/LAN endpoints accurately and computes adaptive sync chunk timeouts with clear diagnostics', async () => {
+    // 1. isPrivateOrLanEndpointUrl
+    for (const lanUrl of [
+      'http://localhost:8001/v1',
+      'http://LOCALHOST:8080',
+      'http://127.0.0.1:8080/inference',
+      'http://127.0.1.1:8001/v1',
+      'http://[::1]:8001/v1',
+      'http://0.0.0.0:8001/v1',
+      'http://whisper-box.local:8001/v1',
+      'http://10.0.0.1:8001/v1',
+      'http://10.255.255.254/v1',
+      'http://192.168.1.18:8001/v1',
+      'http://192.168.0.100:9000',
+      'http://172.16.0.1:8001/v1',
+      'http://172.31.255.254:8001/v1'
+    ]) {
+      expect(isPrivateOrLanEndpointUrl(lanUrl), `expected LAN: ${lanUrl}`).toBe(true)
+    }
+
+    for (const wanUrl of [
+      'https://api.io-ai.tech/v1',
+      'https://hk.api.io-ai.tech/v1',
+      'https://api.openai.com/v1',
+      'http://172.15.255.254:8001/v1',
+      'http://172.32.0.1:8001/v1',
+      'http://192.169.1.1:8001/v1',
+      'http://11.0.0.1:8001/v1',
+      'https://local.example.com/v1',
+      '',
+      'not-a-valid-url'
+    ]) {
+      expect(isPrivateOrLanEndpointUrl(wanUrl), `expected WAN: ${wanUrl}`).toBe(false)
+    }
+
+    // 2. computeAdaptiveSyncTimeoutMs: floor 45s, proportional in between, cap 90s
+    expect(computeAdaptiveSyncTimeoutMs(0)).toBe(45_000)
+    expect(computeAdaptiveSyncTimeoutMs(10)).toBe(45_000)
+    expect(computeAdaptiveSyncTimeoutMs(45)).toBe(45_000)
+    expect(computeAdaptiveSyncTimeoutMs(60)).toBe(60_000)
+    expect(computeAdaptiveSyncTimeoutMs(85)).toBe(85_000)
+    expect(computeAdaptiveSyncTimeoutMs(90)).toBe(90_000)
+    expect(computeAdaptiveSyncTimeoutMs(180)).toBe(90_000)
+
+    // 3. Clear timeout diagnostic includes chunk filename & elapsed seconds
+    const timeoutClient = new AsrClient({
+      fetchImpl: async (_url, init) =>
+        await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          )
+        }),
+      baseRetryDelayMs: 1
+    })
+
+    await expect(
+      timeoutClient.transcribeChunk(
+        {
+          index: 0,
+          buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+          fileName: 'system-chunk-007.wav',
+          mimeType: 'audio/wav',
+          offsetSec: 0,
+          durationSec: 1,
+          rms: 0.2
+        },
+        'system',
+        {
+          protocol: 'openai',
+          baseUrl: 'https://api.io-ai.tech/v1',
+          model: 'Qwen3-ASR-1.7B',
+          apiKey: 'sk-test',
+          timeoutMs: 30,
+          maxRetries: 1
+        }
+      )
+    ).rejects.toThrow(/system-chunk-007\.wav.*timed out|\(system-chunk-007\.wav\).*\d+s/i)
+  })
+
+  it('prefers fast-lane sync chunking FIRST in asyncMode: auto and auto-falls back to /v1/meetings/transcribe ONLY when an unsplit non-WAV hits HTTP 413', async () => {
+    const root = makeTempDir('meeting-relay-fastlane-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        chunkSeconds: 30,
+        asyncMode: 'auto',
+        enableDiarization: true
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-newapi')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    // 1. Long 45s WAV in asyncMode: 'auto' MUST go straight to fast-lane sync (0 async calls, NO diarize=true)
+    const wavMeeting = repo.createMeeting({
+      title: 'Fast Lane WAV',
+      appId: 'manual',
+      appName: '手动录制',
+      status: 'recorded'
+    })
+    writeFileSync(
+      join(wavMeeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(45, 16000, 0.2), 16000, 1)
+    )
+    repo.refreshAudioMetadata(wavMeeting.id)
+
+    let asyncHits = 0
+    let syncHits = 0
+    let sawDiarizeOnSync = false
+    const fastLaneFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      if (urlStr.endsWith('/v1/meetings/transcribe')) {
+        asyncHits++
+        return new Response('Should not hit async for splittable WAV', { status: 500 })
+      }
+      if (urlStr.endsWith('/v1/audio/transcriptions')) {
+        syncHits++
+        const form = init?.body as FormData
+        if (form.has('diarize')) sawDiarizeOnSync = true
+        return new Response(
+          JSON.stringify({ segments: [{ start: 0.2, end: 2.0, text: `极速同步-${syncHits}` }] }),
+          { status: 200 }
+        )
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+
+    const wavMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({ fetchImpl: fastLaneFetch, baseRetryDelayMs: 1 }),
+      wanChunkCompressor: async () => null
+    })
+    const wavRes = await wavMgr.transcribe({ meetingId: wavMeeting.id })
+    expect(wavRes.status).toBe('transcribed')
+    expect(asyncHits).toBe(0)
+    expect(syncHits).toBeGreaterThanOrEqual(2)
+    expect(sawDiarizeOnSync).toBe(false)
+
+    // 2. Unsplit non-WAV MP3 (ffmpegPath='' and no decodeFallback) hitting sync HTTP 413 in asyncMode: 'auto'
+    //    MUST automatically fall back to /v1/meetings/transcribe and succeed!
+    const mp3Src = join(root, 'huge-unsplit.mp3')
+    writeFileSync(mp3Src, Buffer.alloc(8192, 0xaa))
+    const importedMp3 = repo.importAudio({ filePath: mp3Src })
+
+    let mp3SyncCalls = 0
+    let mp3AsyncCalls = 0
+    let fallbackAsyncDiarize: string | null = null
+    const mp3AutoFallbackFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/audio/transcriptions')) {
+        mp3SyncCalls++
+        return new Response(
+          JSON.stringify({ error: { message: 'Payload Too Large' } }),
+          { status: 413 }
+        )
+      }
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+        mp3AsyncCalls++
+        const form = init.body as FormData
+        fallbackAsyncDiarize = form.get('diarize') as string | null
+        return new Response(
+          JSON.stringify({
+            job_id: 'job_rescue_413',
+            status: 'completed',
+            result: { segments: [{ start: 0.5, end: 5.0, text: '413 自动异步救援成功' }] }
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('Unexpected', { status: 404 })
+    }
+
+    const rescueMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({ fetchImpl: mp3AutoFallbackFetch, baseRetryDelayMs: 1 }),
+      ffmpegPath: ''
+    })
+    const rescued = await rescueMgr.transcribe({ meetingId: importedMp3.id })
+    expect(rescued.status).toBe('transcribed')
+    expect(mp3SyncCalls).toBe(1)
+    expect(mp3AsyncCalls).toBe(1)
+    expect(fallbackAsyncDiarize).toBe('false')
+    expect(rescued.segments[0].text).toBe('413 自动异步救援成功')
+
+    // 3. When asyncMode === 'off', unsplit non-WAV 413 MUST NOT hit /v1/meetings/transcribe
+    configStore.update({ asr: { asyncMode: 'off' } })
+    let offAsyncCalls = 0
+    const offMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('/v1/meetings/transcribe')) {
+            offAsyncCalls++
+          }
+          return new Response(JSON.stringify({ error: { message: 'Payload Too Large' } }), {
+            status: 413
+          })
+        },
+        baseRetryDelayMs: 1
+      }),
+      ffmpegPath: ''
+    })
+    await expect(offMgr.transcribe({ meetingId: importedMp3.id, force: true })).rejects.toThrow(
+      /HTTP 413/
+    )
+    expect(offAsyncCalls).toBe(0)
+
+    // 4. When asyncMode === 'auto' and /v1/meetings/transcribe returns 404, re-throws original HTTP 413 error
+    configStore.update({ asr: { asyncMode: 'auto' } })
+    const noAsyncMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('/v1/meetings/transcribe')) {
+            return new Response(JSON.stringify({ error: { message: 'Not Found' } }), { status: 404 })
+          }
+          return new Response(JSON.stringify({ error: { message: 'Entity Too Large' } }), {
+            status: 413
+          })
+        },
+        baseRetryDelayMs: 1
+      }),
+      ffmpegPath: ''
+    })
+    await expect(noAsyncMgr.transcribe({ meetingId: importedMp3.id, force: true })).rejects.toThrow(
+      /HTTP 413/
+    )
+
+    db.close()
+  })
+
+  it('compresses large WAN WAV chunks to MP3, falls back seamlessly to WAV, skips LAN endpoints, and resplits compressed MP3 on 413', async () => {
+    const root = makeTempDir('meeting-relay-wan-mp3-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-wan-test')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    // 25s WAV (~800 KB > 512 KB threshold)
+    const meeting = repo.createMeeting({
+      title: 'WAN MP3 Compression Test',
+      appId: 'manual',
+      appName: '手动录制',
+      status: 'recorded'
+    })
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(25, 16000, 0.25), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    // 1. Remote WAN OpenAI endpoint compresses WAV > 512 KB to MP3
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        chunkSeconds: 85,
+        asyncMode: 'auto'
+      },
+      ai: { autoSummarize: false }
+    })
+
+    const wanUploaded: Array<{ name: string; type: string; size: number }> = []
+    let compressorCalls = 0
+    const wanMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      wanChunkCompressor: async (wavBuf) => {
+        compressorCalls++
+        expect(wavBuf.length).toBeGreaterThan(512 * 1024)
+        return Buffer.alloc(120 * 1024, 0x33) // simulated ~120 KB MP3
+      },
+      asrClient: new AsrClient({
+        fetchImpl: async (_url, init) => {
+          const form = init?.body as FormData
+          const file = form.get('file') as unknown as { name: string; type: string; size: number }
+          wanUploaded.push({ name: file.name, type: file.type, size: file.size })
+          return new Response(
+            JSON.stringify({ segments: [{ start: 1.0, end: 4.0, text: 'WAN MP3 转写成功' }] }),
+            { status: 200 }
+          )
+        },
+        baseRetryDelayMs: 1
+      })
+    })
+    const wanDetail = await wanMgr.transcribe({ meetingId: meeting.id })
+    expect(compressorCalls).toBe(1)
+    expect(wanUploaded).toHaveLength(1)
+    expect(wanUploaded[0].name).toBe('system-chunk-001.mp3')
+    expect(wanUploaded[0].type).toBe('audio/mpeg')
+    expect(wanUploaded[0].size).toBe(120 * 1024)
+    expect(wanDetail.segments[0].text).toBe('WAN MP3 转写成功')
+
+    // 2. When compressor returns null (ffmpeg absent), seamlessly uploads WAV
+    const fbUploaded: Array<{ name: string; type: string }> = []
+    const fbMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      wanChunkCompressor: async () => null,
+      asrClient: new AsrClient({
+        fetchImpl: async (_url, init) => {
+          const form = init?.body as FormData
+          const file = form.get('file') as unknown as { name: string; type: string; size: number }
+          fbUploaded.push({ name: file.name, type: file.type })
+          return new Response(
+            JSON.stringify({ segments: [{ start: 0.5, end: 3.0, text: 'WAV 回退成功' }] }),
+            { status: 200 }
+          )
+        },
+        baseRetryDelayMs: 1
+      })
+    })
+    await fbMgr.transcribe({ meetingId: meeting.id, force: true })
+    expect(fbUploaded).toEqual([{ name: 'system-chunk-001.wav', type: 'audio/wav' }])
+
+    // 3. LAN endpoint (192.168.1.18) MUST NEVER invoke compressor and uploads WAV directly
+    configStore.update({
+      asr: { baseUrl: 'http://192.168.1.18:8001/v1' }
+    })
+    let lanCompressorCalls = 0
+    const lanUploaded: Array<{ name: string; type: string }> = []
+    const lanMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      wanChunkCompressor: async () => {
+        lanCompressorCalls++
+        return Buffer.alloc(1024, 0x11)
+      },
+      asrClient: new AsrClient({
+        fetchImpl: async (_url, init) => {
+          const form = init?.body as FormData
+          const file = form.get('file') as unknown as { name: string; type: string; size: number }
+          lanUploaded.push({ name: file.name, type: file.type })
+          return new Response(
+            JSON.stringify({ segments: [{ start: 0.5, end: 3.0, text: 'LAN 极速 WAV 成功' }] }),
+            { status: 200 }
+          )
+        },
+        baseRetryDelayMs: 1
+      })
+    })
+    await lanMgr.transcribe({ meetingId: meeting.id, force: true })
+    expect(lanCompressorCalls).toBe(0)
+    expect(lanUploaded).toEqual([{ name: 'system-chunk-001.wav', type: 'audio/wav' }])
+
+    // 4. Compressed MP3 chunk hitting HTTP 413 resplits losslessly via originalWavBuffer & preserves offsetSec
+    const raw60sWav = encodeWavPcm16(makeToneSamples(60, 16000, 0.25), 16000, 1)
+    let resplitCallCount = 0
+    const resplitClient = new AsrClient({
+      fetchImpl: async (_url, init) => {
+        resplitCallCount++
+        const form = init?.body as FormData
+        const file = form.get('file') as unknown as { name: string; type: string; size: number }
+        if (resplitCallCount === 1) {
+          expect(file.name).toBe('system-chunk-002.mp3')
+          return new Response(
+            JSON.stringify({ error: { message: 'Audio exceeds 40-second maximum limit' } }),
+            { status: 413 }
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            segments: [{ start: 1.0, end: 5.0, text: `子分段-${resplitCallCount}` }]
+          }),
+          { status: 200 }
+        )
+      },
+      baseRetryDelayMs: 1
+    })
+    const resplitSegs = await resplitClient.transcribeChunk(
+      {
+        index: 1,
+        buffer: Buffer.alloc(360 * 1024, 0x44),
+        fileName: 'system-chunk-002.mp3',
+        mimeType: 'audio/mpeg',
+        offsetSec: 120,
+        durationSec: 60,
+        rms: 0.25,
+        originalWavBuffer: raw60sWav
+      },
+      'system',
+      {
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-wan-test'
+      }
+    )
+    expect(resplitCallCount).toBeGreaterThanOrEqual(3)
+    expect(resplitSegs.length).toBeGreaterThanOrEqual(2)
+    expect(resplitSegs[0].startSec).toBeCloseTo(121.0, 1)
+    expect(resplitSegs[1].startSec).toBeGreaterThan(140)
+
+    db.close()
+  })
+
+  it('reports retry/downgrade/resplit via onStatus & console.warn without leaking API keys, and emits live elapsed-wait feedback without freezing at 23%', async () => {
+    const secretApiKey = 'sk-super-secret-never-log-999'
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    try {
+      // 1. Direct AsrClient onStatus + console.warn for 502 retry, 400 downgrade, and 413 resplit
+      const statuses: AsrStatusUpdate[] = []
+      let step = 0
+      const observabilityFetch: FetchLike = async (_url, init) => {
+        step++
+        const form = init?.body as FormData
+        if (step === 1) {
+          return new Response(JSON.stringify({ error: { message: 'Bad Gateway' } }), {
+            status: 502,
+            headers: { 'X-Oneapi-Request-Id': 'req-ioai-502' }
+          })
+        }
+        if (step === 2) {
+          return new Response(JSON.stringify({ error: { message: 'verbose_json unsupported' } }), {
+            status: 400,
+            headers: { 'X-Request-Id': 'req-ioai-400' }
+          })
+        }
+        if (step === 3) {
+          expect(form.get('response_format')).toBe('json')
+          return new Response(
+            JSON.stringify({ error: { message: 'Audio exceeds 40 seconds limit' } }),
+            { status: 413, headers: { 'X-Oneapi-Request-Id': 'req-ioai-413' } }
+          )
+        }
+        return new Response(JSON.stringify({ text: `子段成功-${step}` }), { status: 200 })
+      }
+
+      const client = new AsrClient({ fetchImpl: observabilityFetch, baseRetryDelayMs: 1 })
+      const segs = await client.transcribeChunk(
+        {
+          index: 0,
+          buffer: encodeWavPcm16(makeToneSamples(60, 16000, 0.25), 16000, 1),
+          fileName: 'system-chunk-001.wav',
+          mimeType: 'audio/wav',
+          offsetSec: 0,
+          durationSec: 60,
+          rms: 0.25
+        },
+        'system',
+        {
+          protocol: 'openai',
+          baseUrl: 'https://api.io-ai.tech/v1',
+          model: 'Qwen3-ASR-1.7B',
+          apiKey: secretApiKey,
+          requestVerboseJson: true,
+          locale: 'zh-CN',
+          onStatus: (info) => statuses.push(info)
+        }
+      )
+
+      expect(segs.length).toBeGreaterThanOrEqual(2)
+      expect(statuses.some((s) => s.phase === 'retrying' && s.statusCode === 502 && s.attempt === 2 && s.maxAttempts === 3 && s.requestId === 'req-ioai-502')).toBe(true)
+      expect(statuses.some((s) => s.phase === 'downgrading' && s.statusCode === 400 && s.requestId === 'req-ioai-400')).toBe(true)
+      expect(statuses.some((s) => s.phase === 'resplitting' && s.statusCode === 413 && s.requestId === 'req-ioai-413')).toBe(true)
+
+      const loggedText = warnSpy.mock.calls.map((args) => args.join(' ')).join('\n')
+      expect(loggedText).toContain('[meeting-relay:asr]')
+      expect(loggedText).toContain('req-ioai-502')
+      expect(loggedText).not.toContain(secretApiKey)
+
+      // 2. End-to-end PipelineManager asrTicker live elapsed-wait & retry feedback + deduplication
+      const root = makeTempDir('meeting-relay-ticker-')
+      const configStore = new ConfigStore({ dataRoot: root })
+      configStore.update({
+        asr: {
+          provider: 'custom',
+          protocol: 'openai',
+          baseUrl: 'https://api.io-ai.tech/v1',
+          model: 'Qwen3-ASR-1.7B',
+          chunkSeconds: 85,
+          asyncMode: 'auto'
+        },
+        ai: { autoSummarize: false }
+      })
+      const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+      secretStore.set('asrApiKey', secretApiKey)
+      const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+      const repo = new MeetingRepo(db, root)
+      const corpus = new CorpusService(db)
+      const templates = new TemplateService(db)
+
+      const meeting = repo.createMeeting({
+        title: 'Live Wait Ticker Test',
+        appId: 'manual',
+        appName: '手动录制',
+        status: 'recorded'
+      })
+      writeFileSync(
+        join(meeting.dirPath, 'system.wav'),
+        encodeWavPcm16(makeToneSamples(2, 16000, 0.25), 16000, 1)
+      )
+      repo.refreshAudioMetadata(meeting.id)
+
+      // 2a. Slow sync response -> hits progress ceiling in ~7 ticks (multi-chunk WAV), then emits live elapsed-wait message
+      const multiChunkMeeting = repo.createMeeting({
+        title: 'Live Wait Multi-Chunk Ticker Test',
+        appId: 'manual',
+        appName: '手动录制',
+        status: 'recorded'
+      })
+      // 110s WAV at chunkSeconds=15 -> 8 chunks => ceiling at 18 + round((0.85/8)*64) = 25% (~7 ticks)
+      writeFileSync(
+        join(multiChunkMeeting.dirPath, 'system.wav'),
+        encodeWavPcm16(makeToneSamples(110, 16000, 0.25), 16000, 1)
+      )
+      repo.refreshAudioMetadata(multiChunkMeeting.id)
+      configStore.update({ asr: { chunkSeconds: 15, concurrency: 1 } })
+
+      const waitEvents: PipelineProgressEvent[] = []
+      let resolveWaitObserved!: () => void
+      const waitObserved = new Promise<void>((resolve) => {
+        resolveWaitObserved = resolve
+      })
+      let firstChunkBlocked = false
+      const slowMgr = new PipelineManager({
+        configStore,
+        secretStore,
+        meetingRepo: repo,
+        corpusService: corpus,
+        templateService: templates,
+        db,
+        asrTickerIntervalMs: 12,
+        asrWaitFeedbackDelaySec: 0.05,
+        asrWaitEmitThrottleMs: 25,
+        wanChunkCompressor: async () => null,
+        asrClient: new AsrClient({
+          fetchImpl: async () => {
+            if (!firstChunkBlocked) {
+              firstChunkBlocked = true
+              let safetyTimer: NodeJS.Timeout | undefined
+              try {
+                await Promise.race([
+                  waitObserved,
+                  new Promise<void>((r) => {
+                    safetyTimer = setTimeout(r, 4000)
+                  })
+                ])
+              } finally {
+                if (safetyTimer) clearTimeout(safetyTimer)
+              }
+            }
+            return new Response(JSON.stringify({ text: '慢响应完成' }), { status: 200 })
+          },
+          baseRetryDelayMs: 1
+        })
+      })
+      slowMgr.onProgress((evt) => {
+        waitEvents.push(evt)
+        if (evt.message.includes('正在等待服务端响应')) {
+          resolveWaitObserved()
+        }
+      })
+      await slowMgr.transcribe({ meetingId: multiChunkMeeting.id })
+
+      expect(
+        waitEvents.some((e) => e.message.includes('正在等待服务端响应') && /分段 0\/\d+/.test(e.message))
+      ).toBe(true)
+      // Verify no two consecutive non-terminal events have identical (stage, progress, message, detail)
+      for (let i = 1; i < waitEvents.length; i++) {
+        const a = waitEvents[i - 1]
+        const b = waitEvents[i]
+        if (a.stage !== 'done' && a.stage !== 'error' && b.stage !== 'done' && b.stage !== 'error') {
+          const same =
+            a.stage === b.stage &&
+            a.progress === b.progress &&
+            a.message === b.message &&
+            a.detail === b.detail
+          expect(same).toBe(false)
+        }
+      }
+
+      // Restore single-chunk config for retry test below
+      configStore.update({ asr: { chunkSeconds: 85, concurrency: 0 } })
+
+      // 2b. HTTP 502 retry emits immediate retry status with chunk count
+      const retryEvents: PipelineProgressEvent[] = []
+      let retryAttempts = 0
+      const retryMgr = new PipelineManager({
+        configStore,
+        secretStore,
+        meetingRepo: repo,
+        corpusService: corpus,
+        templateService: templates,
+        db,
+        asrClient: new AsrClient({
+          fetchImpl: async () => {
+            retryAttempts++
+            if (retryAttempts === 1) {
+              return new Response('Bad Gateway', { status: 502 })
+            }
+            return new Response(JSON.stringify({ text: '重试成功' }), { status: 200 })
+          },
+          baseRetryDelayMs: 5
+        })
+      })
+      retryMgr.onProgress((evt) => retryEvents.push(evt))
+      await retryMgr.transcribe({ meetingId: meeting.id, force: true })
+      expect(
+        retryEvents.some(
+          (e) =>
+            e.message.includes('HTTP 502') &&
+            e.message.includes('2/3') &&
+            e.message.includes('分段 0/1')
+        )
+      ).toBe(true)
+
+      db.close()
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('uses stage fallback progress when async upstream reports progress: 0 and displays live elapsed wait', async () => {
+    const root = makeTempDir('meeting-relay-async-zero-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        asyncMode: 'always',
+        enableDiarization: true
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-async-test')
+
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: 'Async Zero Progress Fallback Test',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(2, 16000, 0.25), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let resolveQueuedWaitObserved!: () => void
+    const queuedWaitObserved = new Promise<void>((resolve) => {
+      resolveQueuedWaitObserved = resolve
+    })
+
+    let polls = 0
+    const zeroProgressFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url)
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/meetings/transcribe')) {
+        return new Response(
+          JSON.stringify({ job_id: 'job_zero_1', status: 'queued', stage: 'queued', progress: 0 }),
+          { status: 202 }
+        )
+      }
+      polls++
+      if (polls === 1) {
+        let safetyTimer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            queuedWaitObserved,
+            new Promise<void>((r) => {
+              safetyTimer = setTimeout(r, 2000)
+            })
+          ])
+        } finally {
+          if (safetyTimer) clearTimeout(safetyTimer)
+        }
+        return new Response(
+          JSON.stringify({ job_id: 'job_zero_1', status: 'processing', stage: 'diarizing', progress: 0 }),
+          { status: 200 }
+        )
+      }
+      if (polls === 2) {
+        return new Response(
+          JSON.stringify({ job_id: 'job_zero_1', status: 'processing', stage: 'transcribing', progress: 0 }),
+          { status: 200 }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          job_id: 'job_zero_1',
+          status: 'completed',
+          stage: 'done',
+          progress: 1,
+          result: { segments: [{ start: 0.1, end: 1.5, text: '异步进度回退成功' }] }
+        }),
+        { status: 200 }
+      )
+    }
+
+    const events: PipelineProgressEvent[] = []
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrTickerIntervalMs: 15,
+      asrWaitEmitThrottleMs: 25,
+      asyncPollInitialDelayMs: 5,
+      asyncPollMaxDelayMs: 10,
+      asrClient: new AsrClient({ fetchImpl: zeroProgressFetch, baseRetryDelayMs: 1 })
+    })
+    mgr.onProgress((e) => {
+      events.push(e)
+      if (e.message.includes('服务端排队中（已等待')) {
+        resolveQueuedWaitObserved()
+      }
+    })
+
+    const detail = await mgr.transcribe({ meetingId: meeting.id })
+    expect(detail.status).toBe('transcribed')
+    expect(detail.segments[0].text).toBe('异步进度回退成功')
+
+    // Even though upstream returned progress: 0 at every intermediate stage,
+    // stage fallback advances progress well beyond 16% (queued=19%, diarizing=39%, transcribing=59%)!
+    const queuedEvt = events.find((e) => e.detail === 'queued')
+    const diarizingEvt = events.find((e) => e.detail === 'diarizing')
+    const transcribingEvt = events.find((e) => e.detail === 'transcribing')
+    expect(queuedEvt?.progress).toBeGreaterThan(16)
+    expect(diarizingEvt?.progress).toBeGreaterThan(queuedEvt?.progress ?? 0)
+    expect(transcribingEvt?.progress).toBeGreaterThan(diarizingEvt?.progress ?? 0)
+    // Live elapsed-wait message was emitted while queued
+    expect(events.some((e) => e.message.includes('服务端排队中（已等待'))).toBe(true)
+
+    db.close()
   })
 })

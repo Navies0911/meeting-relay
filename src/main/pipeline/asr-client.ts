@@ -10,7 +10,11 @@ import type {
   ModelListResult,
   ModelOption
 } from '@shared/types'
-import { decodeAudioFileToWavBuffer, type AudioDecodeFallback } from './audio-decoder'
+import {
+  compressWavChunkToMp3,
+  decodeAudioFileToWavBuffer,
+  type AudioDecodeFallback
+} from './audio-decoder'
 import type { RawAsrSegment } from './transcript-postprocess'
 import {
   type AudioChunk,
@@ -32,6 +36,43 @@ export interface EndpointCapabilities {
   maxSyncChunkSec?: number
 }
 
+export type AsrStatusPhase = 'retrying' | 'downgrading' | 'resplitting' | 'waiting'
+
+export interface AsrStatusUpdate {
+  phase: AsrStatusPhase
+  message: string
+  statusCode?: number
+  attempt?: number
+  maxAttempts?: number
+  requestId?: string
+}
+
+export class AsrHttpError extends Error {
+  readonly statusCode: number
+  readonly detail: string
+  readonly isPayloadOrDurationLimit: boolean
+  readonly requestId?: string
+
+  constructor(
+    statusCode: number,
+    detail: string,
+    message: string,
+    isPayloadOrDurationLimit = false,
+    requestId?: string
+  ) {
+    super(message)
+    this.name = 'AsrHttpError'
+    this.statusCode = statusCode
+    this.detail = detail
+    this.isPayloadOrDurationLimit = isPayloadOrDurationLimit
+    this.requestId = requestId
+  }
+}
+
+export function isAsrPayloadOrDurationLimitError(error: unknown): boolean {
+  return error instanceof AsrHttpError && error.isPayloadOrDurationLimit
+}
+
 export interface AsrRequestConfig {
   protocol?: AsrProtocolType
   baseUrl: string
@@ -43,7 +84,7 @@ export interface AsrRequestConfig {
   customVocabulary?: string[]
   customHeaders?: Record<string, string>
   requestVerboseJson?: boolean
-  /** Request speaker diarization when supported by the model (e.g. gemini-transcribe-1, Qwen3-ASR). */
+  /** Request speaker diarization when supported by the model (e.g. gemini-transcribe-1, explicit async meetings). */
   enableDiarization?: boolean
   locale?: LocaleCode
   timeoutMs?: number
@@ -51,6 +92,8 @@ export interface AsrRequestConfig {
   signal?: AbortSignal
   /** Invoked immediately on HTTP 429 so adaptive concurrency pools can throttle cleanly. */
   onRateLimit?: (retryAfterMs: number) => void
+  /** Invoked on retryable HTTP errors, timeout retries, 400/422 param downgrades, or 413 resplits. */
+  onStatus?: (info: AsrStatusUpdate) => void
   /** Optional source file path for non-WAV 413 decode+resplit recovery. */
   sourceFilePath?: string
   /** Optional renderer Web Audio fallback decoder for non-WAV 413 recovery when ffmpeg is missing. */
@@ -180,6 +223,8 @@ interface OpenAiFormParams {
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
 const DEFAULT_TIMEOUT_MS = 120_000
+const DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS = 45_000
+const DEFAULT_ASYNC_SUBMIT_MAX_RETRIES = 2
 const DEFAULT_TEST_TIMEOUT_MS = 25_000
 const DEFAULT_MODELS_TIMEOUT_MS = 20_000
 const DEFAULT_POLL_TIMEOUT_MS = 30_000
@@ -191,6 +236,15 @@ const DEFAULT_ASYNC_POLL_MAX_MS = 4_000
 const DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS = 45 * 60_000
 const DEFAULT_ASYNC_MAX_STALL_WAIT_MS = 8 * 60_000
 const MAX_RESPLIT_DEPTH = 3
+
+/**
+ * Computes an adaptive per-chunk timeout (45s..90s) for OpenAI sync `/v1/audio/transcriptions`
+ * so dead upstreams fail with clear diagnostics instead of hanging silently for 4+ minutes.
+ */
+export function computeAdaptiveSyncTimeoutMs(durationSec: number): number {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 30
+  return Math.max(45_000, Math.min(90_000, Math.round(Math.max(30, safeDur) * 1_000)))
+}
 
 function isWhisperCppInferenceUrl(baseUrl: string): boolean {
   return baseUrl.trim().replace(/\/+$/, '').toLowerCase().endsWith('/inference')
@@ -390,10 +444,64 @@ export function mapLanguageToBcp47(language?: string): string | null {
 export function isLocalEndpointUrl(url: string): boolean {
   try {
     const parsed = new URL(url.trim())
-    const host = parsed.hostname.toLowerCase()
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
     return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0'
   } catch {
     return false
+  }
+}
+
+/**
+ * Returns true for loopback, mDNS `.local`, and RFC1918 private LAN endpoints
+ * (`localhost`, `127.x.x.x`, `::1`, `0.0.0.0`, `*.local`, `10.x.x.x`, `192.168.x.x`, `172.16.x.x`–`172.31.x.x`).
+ */
+export function isPrivateOrLanEndpointUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim())
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    if (!host) return false
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host.endsWith('.localhost')
+    ) {
+      return true
+    }
+    const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+    if (ipv4Match) {
+      const a = Number(ipv4Match[1])
+      const b = Number(ipv4Match[2])
+      const c = Number(ipv4Match[3])
+      const d = Number(ipv4Match[4])
+      if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+        if (a === 127) return true
+        if (a === 10) return true
+        if (a === 192 && b === 168) return true
+        if (a === 172 && b >= 16 && b <= 31) return true
+      }
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function extractRequestId(headers: Headers | null | undefined): string | undefined {
+  if (!headers) return undefined
+  const raw = headers.get('x-oneapi-request-id') ?? headers.get('x-request-id')
+  const trimmed = raw?.trim()
+  return trimmed || undefined
+}
+
+function formatSafeEndpointForLog(endpoint: string): string {
+  try {
+    const parsed = new URL(endpoint)
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return endpoint.split('?')[0] ?? endpoint
   }
 }
 
@@ -1301,6 +1409,7 @@ export class AsrClient {
 
     const endpoint = resolveAsrEndpoint(config.baseUrl)
     const locale = config.locale ?? 'zh-CN'
+    const isEn = locale === 'en-US'
     const caps = this.getCachedCapabilities(config.baseUrl, config.model) ?? {}
 
     const params: OpenAiFormParams = {
@@ -1310,7 +1419,11 @@ export class AsrClient {
           : config.requestVerboseJson !== false && caps.supportsVerboseJson !== false
             ? 'verbose_json'
             : 'json',
-      includeDiarize: Boolean(config.enableDiarization) && caps.supportsDiarizeParam !== false,
+      // OpenAI sync per-chunk `/v1/audio/transcriptions` intentionally omits `diarize=true`
+      // so legacy configs with `enableDiarization: true` do not trigger slow per-chunk CPU
+      // diarization or inconsistent cross-chunk speaker IDs. Native Gemini and explicit async
+      // full-meeting mode (`asyncMode: 'always'`) still honor `enableDiarization`.
+      includeDiarize: false,
       includePrompt: Boolean(config.prompt?.trim()) && caps.supportsPromptParam !== false,
       includeTemperature: caps.supportsTemperatureParam !== false
     }
@@ -1332,6 +1445,8 @@ export class AsrClient {
       }
 
       const detail = extractApiErrorMessage(resp.bodyText, resp.status)
+      const requestId = extractRequestId(resp.headers)
+      const isPayloadLimit = isPayloadOrDurationLimitError(resp.status, detail)
 
       // 1. Custom proxy with `gemini-*` model returned 404 on OpenAI `/audio/transcriptions` -> auto-fallback to Gemini protocol
       if (resp.status === 404 && isGeminiModelName(config.model)) {
@@ -1342,7 +1457,7 @@ export class AsrClient {
       }
 
       // 2. HTTP 413 or duration/size limit -> auto-resplit & cache maxSyncChunkSec
-      if (isPayloadOrDurationLimitError(resp.status, detail) && resplitDepth < MAX_RESPLIT_DEPTH) {
+      if (isPayloadLimit && resplitDepth < MAX_RESPLIT_DEPTH) {
         const targetSec = computeResplitTargetSec(detail, chunk.durationSec)
         this.updateCachedCapabilities(config.baseUrl, config.model, {
           maxSyncChunkSec: targetSec
@@ -1357,6 +1472,18 @@ export class AsrClient {
               (chunk.durationSec > 0 && subChunks[0].durationSec < chunk.durationSec * 0.95)))
 
         if (didSplitOrShrink) {
+          console.warn(
+            '[meeting-relay:asr]',
+            `HTTP ${resp.status} payload/duration limit on ${chunk.fileName}; resplitting into ${subChunks.length} chunk(s) <= ${targetSec}s${requestId ? ` (reqId=${requestId})` : ''}`
+          )
+          config.onStatus?.({
+            phase: 'resplitting',
+            statusCode: resp.status,
+            requestId,
+            message: isEn
+              ? `Chunk exceeded server limit (HTTP ${resp.status}), splitting into ${subChunks.length} smaller chunks…`
+              : `分段超出服务端限制 (HTTP ${resp.status})，正在自动拆分为 ${subChunks.length} 段重试…`
+          })
           const merged: RawAsrSegment[] = []
           for (const sub of subChunks) {
             if (config.signal?.aborted) {
@@ -1371,6 +1498,21 @@ export class AsrClient {
 
       // 3. HTTP 400 / 422 -> progressive parameter downgrade & cache
       if (resp.status === 400 || resp.status === 422) {
+        const notifyDowngrade = (actionTag: string, labelZh: string, labelEn: string): void => {
+          console.warn(
+            '[meeting-relay:asr]',
+            `HTTP ${resp.status} param downgrade (${actionTag}) on ${chunk.fileName}${requestId ? ` (reqId=${requestId})` : ''}: ${sanitizeDiagnosticDetail(detail, resp.status) || detail}`
+          )
+          config.onStatus?.({
+            phase: 'downgrading',
+            statusCode: resp.status,
+            requestId,
+            message: isEn
+              ? `Server returned HTTP ${resp.status}, downgrading parameters (${labelEn})…`
+              : `服务端返回 HTTP ${resp.status}，正在兼容降级参数（${labelZh}）…`
+          })
+        }
+
         const mentionsFormatError =
           /verbose_json|response_format|timestamp_granularit/i.test(detail)
         if (params.format === 'verbose_json' && mentionsFormatError) {
@@ -1378,6 +1520,7 @@ export class AsrClient {
           this.updateCachedCapabilities(config.baseUrl, config.model, {
             supportsVerboseJson: false
           })
+          notifyDowngrade('verbose_json->json', '切换 JSON 格式', 'switch to json')
           continue
         }
         if (params.includeDiarize) {
@@ -1385,6 +1528,7 @@ export class AsrClient {
           this.updateCachedCapabilities(config.baseUrl, config.model, {
             supportsDiarizeParam: false
           })
+          notifyDowngrade('drop-diarize', '移除 diarize', 'drop diarize')
           continue
         }
         if (params.format === 'verbose_json') {
@@ -1392,6 +1536,7 @@ export class AsrClient {
           this.updateCachedCapabilities(config.baseUrl, config.model, {
             supportsVerboseJson: false
           })
+          notifyDowngrade('verbose_json->json', '切换 JSON 格式', 'switch to json')
           continue
         }
         if (params.includePrompt || params.includeTemperature || params.format !== 'none') {
@@ -1411,11 +1556,18 @@ export class AsrClient {
           if (Object.keys(patch).length > 0) {
             this.updateCachedCapabilities(config.baseUrl, config.model, patch)
           }
+          notifyDowngrade('minimal-params', '使用精简参数', 'minimal params')
           continue
         }
       }
 
-      throw new Error(formatAsrHttpDiagnostic(resp.status, detail, 'openai'))
+      throw new AsrHttpError(
+        resp.status,
+        detail,
+        formatAsrHttpDiagnostic(resp.status, detail, 'openai'),
+        isPayloadLimit,
+        requestId
+      )
     }
   }
 
@@ -1424,8 +1576,40 @@ export class AsrClient {
     targetSec: number,
     config: AsrRequestConfig
   ): Promise<AudioChunk[]> {
-    if (chunk.mimeType === 'audio/wav') {
-      return resplitAudioChunk(chunk, targetSec)
+    if (chunk.mimeType === 'audio/wav' || chunk.originalWavBuffer) {
+      const splitSubs = resplitAudioChunk(chunk, targetSec)
+      // If the oversized chunk was WAN-compressed to MP3 (retaining originalWavBuffer),
+      // re-compress large resplit sub-chunks when ffmpeg is available so byte-capped gateways stay happy.
+      if (
+        chunk.originalWavBuffer &&
+        splitSubs.length > 0 &&
+        !isPrivateOrLanEndpointUrl(config.baseUrl)
+      ) {
+        const recompressed: AudioChunk[] = []
+        for (const sub of splitSubs) {
+          if (config.signal?.aborted) {
+            throw config.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+          }
+          if (sub.mimeType === 'audio/wav' && sub.buffer.length > 256 * 1024) {
+            const mp3Buf = await compressWavChunkToMp3(sub.buffer, { signal: config.signal })
+            if (mp3Buf && mp3Buf.length > 0 && mp3Buf.length < sub.buffer.length) {
+              recompressed.push({
+                ...sub,
+                buffer: mp3Buf,
+                fileName: /\.wav$/i.test(sub.fileName)
+                  ? sub.fileName.replace(/\.wav$/i, '.mp3')
+                  : `${sub.fileName}.mp3`,
+                mimeType: 'audio/mpeg',
+                originalWavBuffer: sub.buffer
+              })
+              continue
+            }
+          }
+          recompressed.push(sub)
+        }
+        return recompressed
+      }
+      return splitSubs
     }
 
     let wavBuf: Buffer | null = null
@@ -1498,9 +1682,10 @@ export class AsrClient {
 
     const endpoint = resolveAsyncMeetingsTranscribeEndpoint(req.baseUrl)
     const headers = buildAuthHeaders(req.apiKey, req.customHeaders)
-    const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
-    const maxRetries = Math.max(1, req.maxRetries ?? DEFAULT_MAX_RETRIES)
+    const timeoutMs = req.timeoutMs ?? DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS
+    const maxRetries = Math.max(1, req.maxRetries ?? DEFAULT_ASYNC_SUBMIT_MAX_RETRIES)
     const locale = req.locale ?? 'zh-CN'
+    const isEn = locale === 'en-US'
 
     const buildSubmitForm = (minimal = false): FormData => {
       const form = new FormData()
@@ -1540,7 +1725,11 @@ export class AsrClient {
         timeoutMs,
         maxRetries,
         req.signal,
-        req.onRateLimit
+        req.onRateLimit,
+        req.onStatus,
+        locale,
+        req.fileName,
+        'ASR async submit'
       )
 
     let submitResp: HttpTextResponse
@@ -1549,6 +1738,19 @@ export class AsrClient {
       // When optional params (prompt/context/diarize/summarize) are rejected with 400/422,
       // retry once with a minimal FormData (`file` + `model` + optional `language`) before giving up.
       if (submitResp.status === 400 || submitResp.status === 422) {
+        const reqId = extractRequestId(submitResp.headers)
+        console.warn(
+          '[meeting-relay:asr]',
+          `Async submit HTTP ${submitResp.status} on ${req.fileName}${reqId ? ` (reqId=${reqId})` : ''}; retrying with minimal parameters`
+        )
+        req.onStatus?.({
+          phase: 'downgrading',
+          statusCode: submitResp.status,
+          requestId: reqId,
+          message: isEn
+            ? `Server returned HTTP ${submitResp.status}, retrying async submit with minimal parameters…`
+            : `服务端返回 HTTP ${submitResp.status}，正在使用精简参数重新提交异步任务…`
+        })
         submitResp = await submitAttempt(true)
       }
     } catch (err) {
@@ -1705,7 +1907,10 @@ export class AsrClient {
           Math.min(timeoutMs, DEFAULT_POLL_TIMEOUT_MS),
           2,
           req.signal,
-          req.onRateLimit
+          req.onRateLimit,
+          req.onStatus,
+          locale,
+          req.fileName
         )
       } catch (err) {
         if (req.signal?.aborted || isAbortError(err)) {
@@ -2340,7 +2545,10 @@ export class AsrClient {
           timeoutMs,
           maxRetries,
           config.signal,
-          config.onRateLimit
+          config.onRateLimit,
+          config.onStatus,
+          locale,
+          chunk.fileName
         )
         if (resp.ok) {
           this.updateCachedCapabilities(config.baseUrl, config.model, {
@@ -2399,7 +2607,10 @@ export class AsrClient {
       timeoutMs,
       maxRetries,
       config.signal,
-      config.onRateLimit
+      config.onRateLimit,
+      config.onStatus,
+      locale,
+      chunk.fileName
     )
 
     if (response.ok) {
@@ -2435,7 +2646,10 @@ export class AsrClient {
         timeoutMs,
         maxRetries,
         config.signal,
-        config.onRateLimit
+        config.onRateLimit,
+        config.onStatus,
+        locale,
+        chunk.fileName
       )
       if (fallbackResp.ok) {
         this.updateCachedCapabilities(config.baseUrl, config.model, {
@@ -2616,6 +2830,9 @@ export class AsrClient {
     maxRetries: number
     externalSignal?: AbortSignal
     onRateLimit?: (retryAfterMs: number) => void
+    onStatus?: (info: AsrStatusUpdate) => void
+    locale?: LocaleCode
+    chunkName?: string
     errorLabel: string
   }): Promise<HttpTextResponse> {
     const {
@@ -2627,9 +2844,16 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      onStatus,
+      locale,
+      chunkName,
       errorLabel
     } = options
 
+    const isEn = locale === 'en-US'
+    const safeEndpoint = formatSafeEndpointForLog(endpoint)
+    const targetTag = chunkName ? `${chunkName} -> ${safeEndpoint}` : safeEndpoint
+    const requestStartedAt = Date.now()
     let lastError: unknown = null
     let timeoutRetriesUsed = 0
 
@@ -2638,6 +2862,7 @@ export class AsrClient {
         throw externalSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
       }
 
+      const attemptStartedAt = Date.now()
       const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
       let responseStatus = 0
       let responseHeaders: Headers | null = null
@@ -2668,20 +2893,65 @@ export class AsrClient {
         lastError = effectiveErr
 
         if (timedOut) {
+          const attemptElapsedSec = Math.max(1, Math.round((Date.now() - attemptStartedAt) / 1000))
+          const maxTimeoutAttempts = Math.min(maxRetries, MAX_TIMEOUT_RETRIES + 1)
           if (timeoutRetriesUsed >= MAX_TIMEOUT_RETRIES || attempt === maxRetries) {
-            throw effectiveErr
+            const totalElapsedSec = Math.max(1, Math.round((Date.now() - requestStartedAt) / 1000))
+            const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
+            console.warn(
+              '[meeting-relay:asr]',
+              `${errorLabel} timed out (${targetTag}, total=${totalElapsedSec}s, timeout=${timeoutSec}s, retries=${timeoutRetriesUsed})`
+            )
+            const chunkSuffix = chunkName ? ` (${chunkName})` : ''
+            const timeoutErr = new Error(
+              `ASR 请求超时${chunkSuffix}：等待服务端响应已达 ${totalElapsedSec}s（单次超时 ${timeoutSec}s，已重试 ${timeoutRetriesUsed} 次），请检查服务端负载或网络连接。/ ASR request timed out after ${totalElapsedSec}s${chunkSuffix}.`
+            )
+            timeoutErr.name = 'TimeoutError'
+            throw timeoutErr
           }
           timeoutRetriesUsed++
-        } else if (attempt === maxRetries) {
+          const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
+          console.warn(
+            '[meeting-relay:asr]',
+            `${errorLabel} timed out after ${attemptElapsedSec}s (${targetTag}, attempt ${attempt}/${maxTimeoutAttempts}, retrying in ${backoffMs}ms)`
+          )
+          onStatus?.({
+            phase: 'retrying',
+            attempt: attempt + 1,
+            maxAttempts: maxTimeoutAttempts,
+            message: isEn
+              ? `Request timed out after ${attemptElapsedSec}s, retrying (${attempt + 1}/${maxTimeoutAttempts})…`
+              : `服务端响应超时（${attemptElapsedSec}s），正在第 ${attempt + 1}/${maxTimeoutAttempts} 次重试…`
+          })
+          await sleepAbortable(backoffMs, externalSignal)
+          continue
+        }
+
+        if (attempt === maxRetries) {
           throw effectiveErr
         }
 
         const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
+        const errMsg = effectiveErr instanceof Error ? effectiveErr.message : String(effectiveErr)
+        console.warn(
+          '[meeting-relay:asr]',
+          `${errorLabel} network error (${targetTag}, attempt ${attempt}/${maxRetries}, retrying in ${backoffMs}ms): ${errMsg}`
+        )
+        onStatus?.({
+          phase: 'retrying',
+          attempt: attempt + 1,
+          maxAttempts: maxRetries,
+          message: isEn
+            ? `Network error, retrying (${attempt + 1}/${maxRetries})…`
+            : `网络请求异常，正在第 ${attempt + 1}/${maxRetries} 次重试…`
+        })
         await sleepAbortable(backoffMs, externalSignal)
         continue
       } finally {
         cleanup()
       }
+
+      const requestId = extractRequestId(responseHeaders)
 
       if (responseStatus === 429) {
         const waitMs = this.computeRetryWaitMs(
@@ -2690,6 +2960,10 @@ export class AsrClient {
           responseHeaders?.get('retry-after') ?? null
         )
         onRateLimit?.(waitMs)
+        console.warn(
+          '[meeting-relay:asr]',
+          `${errorLabel} HTTP 429 (${targetTag}, attempt ${attempt}/${maxRetries}${attempt < maxRetries ? `, retry in ${waitMs}ms` : ''}${requestId ? `, reqId=${requestId}` : ''})`
+        )
         if (attempt === maxRetries) {
           return {
             ok: responseOk,
@@ -2698,11 +2972,28 @@ export class AsrClient {
             bodyText
           }
         }
+        const waitSec = Math.max(1, Math.round(waitMs / 1000))
+        onStatus?.({
+          phase: 'retrying',
+          statusCode: 429,
+          attempt: attempt + 1,
+          maxAttempts: maxRetries,
+          requestId,
+          message: isEn
+            ? `Rate limited (HTTP 429), retrying (${attempt + 1}/${maxRetries}) in ${waitSec}s…`
+            : `服务端返回 HTTP 429 限流，等待 ${waitSec}s 后第 ${attempt + 1}/${maxRetries} 次重试…`
+        })
         await sleepAbortable(waitMs, externalSignal)
         continue
       }
 
       if (!RETRYABLE_HTTP_STATUSES.has(responseStatus) || attempt === maxRetries) {
+        if (RETRYABLE_HTTP_STATUSES.has(responseStatus)) {
+          console.warn(
+            '[meeting-relay:asr]',
+            `${errorLabel} HTTP ${responseStatus} exhausted retries (${targetTag}, attempt ${attempt}/${maxRetries}${requestId ? `, reqId=${requestId}` : ''})`
+          )
+        }
         return {
           ok: responseOk,
           status: responseStatus,
@@ -2716,6 +3007,20 @@ export class AsrClient {
         attempt,
         responseHeaders?.get('retry-after') ?? null
       )
+      console.warn(
+        '[meeting-relay:asr]',
+        `${errorLabel} HTTP ${responseStatus} (${targetTag}, attempt ${attempt}/${maxRetries}, retry in ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})`
+      )
+      onStatus?.({
+        phase: 'retrying',
+        statusCode: responseStatus,
+        attempt: attempt + 1,
+        maxAttempts: maxRetries,
+        requestId,
+        message: isEn
+          ? `Server returned HTTP ${responseStatus}, retrying (${attempt + 1}/${maxRetries})…`
+          : `服务端返回 HTTP ${responseStatus}，正在第 ${attempt + 1}/${maxRetries} 次重试…`
+      })
       await sleepAbortable(waitMs, externalSignal)
     }
 
@@ -2728,7 +3033,10 @@ export class AsrClient {
     timeoutMs: number,
     maxRetries: number,
     externalSignal?: AbortSignal,
-    onRateLimit?: (retryAfterMs: number) => void
+    onRateLimit?: (retryAfterMs: number) => void,
+    onStatus?: (info: AsrStatusUpdate) => void,
+    locale?: LocaleCode,
+    chunkName?: string
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -2738,6 +3046,9 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      onStatus,
+      locale,
+      chunkName,
       errorLabel: 'ASR GET request'
     })
   }
@@ -2749,7 +3060,10 @@ export class AsrClient {
     timeoutMs: number,
     maxRetries: number,
     externalSignal?: AbortSignal,
-    onRateLimit?: (retryAfterMs: number) => void
+    onRateLimit?: (retryAfterMs: number) => void,
+    onStatus?: (info: AsrStatusUpdate) => void,
+    locale?: LocaleCode,
+    chunkName?: string
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -2760,6 +3074,9 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      onStatus,
+      locale,
+      chunkName,
       errorLabel: 'Gemini ASR request'
     })
   }
@@ -2771,7 +3088,11 @@ export class AsrClient {
     timeoutMs: number,
     maxRetries: number,
     externalSignal?: AbortSignal,
-    onRateLimit?: (retryAfterMs: number) => void
+    onRateLimit?: (retryAfterMs: number) => void,
+    onStatus?: (info: AsrStatusUpdate) => void,
+    locale?: LocaleCode,
+    chunkName?: string,
+    errorLabel = 'ASR multipart request'
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -2782,7 +3103,10 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
-      errorLabel: 'ASR multipart request'
+      onStatus,
+      locale,
+      chunkName,
+      errorLabel
     })
   }
 
@@ -2793,7 +3117,7 @@ export class AsrClient {
     params: OpenAiFormParams
   ): Promise<HttpTextResponse> {
     const maxRetries = Math.max(1, config.maxRetries ?? DEFAULT_MAX_RETRIES)
-    const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const timeoutMs = config.timeoutMs ?? computeAdaptiveSyncTimeoutMs(chunk.durationSec)
     const headers = buildAuthHeaders(config.apiKey, config.customHeaders)
 
     return this.postFormDataWithRetry(
@@ -2803,7 +3127,10 @@ export class AsrClient {
       timeoutMs,
       maxRetries,
       config.signal,
-      config.onRateLimit
+      config.onRateLimit,
+      config.onStatus,
+      config.locale,
+      chunk.fileName
     )
   }
 

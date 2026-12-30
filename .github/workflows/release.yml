@@ -321,16 +321,18 @@ jobs:
 
           ## 本次更新内容 / What's New
 
-          - **修复 NewAPI 异步能力探测缓存污染（Fix NewAPI Async Capability Probe）**：
-            - 当网关未注册 `GET /v1/meetings`（如 NewAPI `v1.0.0-rc.51` 返回 `404`）时，自动补充探测 `OPTIONS /v1/meetings/transcribe`（`200`/`204`/`405`/`401`/`403` 均正确识别为支持长音频异步转写），杜绝测试连接误判并污染能力缓存；网络超时或异常时保持能力未知，由真实请求决定。
-          - **自动模式异步提交透明降级与精简表单重试（Graceful `asyncMode: auto` Fallback & Minimal Retry）**：
-            - `POST /v1/meetings/transcribe` 遇到 `HTTP 400/422`（拒绝可选参数）时先自动以精简表单（`file` + `model` + 可选 `language`）重试；在 `auto` 模式下若仍遇到 `413`/`400`/`422`/`5xx` 或网络异常，将自动无感降级为本地解码 + VAD 分片同步转写，且不污染异步能力缓存（认证/限流 `401`/`403`/`429` 与 `always` 模式仍保持明确报错）。
-          - **Linux 托盘驻留升级防旧进程陷阱（Prevent Stale-Binary Linux Tray Trap After Upgrade）**：
-            - 仅在 Linux 下安全检测运行中二进制是否已被 `apt`/`dpkg` 替换（`/proc/self/exe` 标记 `(deleted)` 或磁盘版本变化）；用户重新打开应用或点击托盘打开窗口时，空闲状态自动无缝重启至新版本，录音/转写进行中则弹出系统通知提示任务完成后重启生效（Windows 零影响）。
-          - **VBR MP3 精确时长解析（Accurate VBR MP3 Duration Parsing）**：
-            - 支持解析 MP3 首帧的 `Xing` / `Info` 与 Fraunhofer `VBRI` 变码率帧数头（兼容大尺寸 ID3v2 标签），准确计算 VBR 音频真实时长，无 VBR 头时自动回退至 CBR 码率估算。
-          - **修复 `HTTP 413` 单分段重切分守卫（Fix 413 Single-Chunk Resplit Guard）**：
-            - 当非 WAV 音频（如低码率 MP3）经解码与 VAD 裁剪为单个更短的 WAV 分段时，即使 WAV 字节体积大于原 MP3，也允许按 `mimeType` 变化或时长缩减（>5%）正确重试，避免误跳过重试。
+          - **极速本地切片同步优先（Fast-Lane Sync Chunking First by Default）**：
+            - 默认长音频模式（`asyncMode: auto`）改为优先走本地解码（`ffmpeg` / Web Audio）+ 自适应 VAD 切片同步转写（`POST /v1/audio/transcriptions`），无需手动调优即可完整恢复 **v0.4.2 级 90x–114x 局域网极速转写体验**（15 分钟会议 ~7.88s）；仅在 `asyncMode: always` 时直连 `/v1/meetings/transcribe`，并在 `auto` 模式下仅当无法切分的非 WAV 长音频遇到同步 `HTTP 413` 时自动回退异步接口兜底。
+          - **解耦 OpenAI 同步通道说话人分离（Decouple Diarization from OpenAI Sync Fast-Lane）**：
+            - OpenAI 兼容同步分段接口（`/v1/audio/transcriptions`）默认不再携带 `diarize=true`，彻底消除旧配置下误触发慢速 CPU 说话人分离与跨分段说话人编号漂移问题；原生 Gemini 协议与显式全会议异步模式（`asyncMode: always`）完整保留说话人分离能力，双轨录音仍自动区分「我 / 对方」。
+          - **真 AIMD 局域网/公网自适应并发（True AIMD Adaptive Concurrency）**：
+            - 新增局域网/私有网段识别（`localhost`、`127.x`、`::1`、`*.local`、`10.x`、`192.168.x`、`172.16–31.x`）：自动并发（`0`）在局域网与主流云预设默认 `3–4` 并发，公网自定义网关默认 `2–3` 并发；遇 `HTTP 429` 立即降至 `1` 并共享冷却，连续 3 次无错请求后自动平滑恢复。
+          - **公网 WAN 分段 MP3 压缩（~5.5× Smaller WAN Uploads with Seamless WAV Fallback）**：
+            - 面向公网非局域网 OpenAI 兼容接口且系统具备 `ffmpeg`（`libmp3lame`）时，自动将大于 512 KB 的 WAV 分段实时压缩为 48kbps 16kHz 单声道 MP3（约 500 KB 替代 2.7 MB，体积缩减约 **5.5 倍**），大幅降低跨网上传与网关中转耗时；无 `ffmpeg` 时静默回退 WAV，局域网与 Gemini 保持零开销直传，遇 `413` 仍可基于原 WAV 切片无损精确重切分。
+          - **消除 23% / 16% 静默卡死假象与全链路可观测性（Live Elapsed-Wait & Retry Observability）**：
+            - 全链路捕获并记录（脱敏无 Key）上游请求 ID（`X-Oneapi-Request-Id` / `X-Request-Id`）、重试状态、参数降级与 `413` 重切分事件；进度条到达当前分段上限后平滑展示实时等待耗时与重试进度（如「正在等待服务端响应（已等待 24s，分段 0/11）…」或「服务端返回 HTTP 502，正在第 2/3 次重试…」），异步模式同步修复 `progress: 0` 覆盖阶段估算问题并缩短提交超时至 45s（最多 2 次）。
+          - **自适应同步分段超时与渲染 CPU 优化（Adaptive 45–90s Sync Timeout & Lower UI CPU）**：
+            - 同步分段默认超时由固定 120s 调整为按分段时长自适应 `45–90s`（超时报错附带分段名与已等待秒数，Gemini 多模态保持 120s）；后端进度事件去重、降低轮询频次，叠加渲染层引用相等短路与无重排进度条动画，显著降低软件渲染下的活跃任务 CPU 占用。
 
           ---
 

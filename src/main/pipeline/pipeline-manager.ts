@@ -30,7 +30,6 @@ import type { MeetingDatabase } from '../storage/database'
 import {
   formatDurationReadable,
   formatTimestampMmSs,
-  parseWavFileHeader,
   type MeetingRepo
 } from '../storage/meeting-repo'
 import type { SecretStore } from '../storage/secret-store'
@@ -39,10 +38,13 @@ import { AiClient, type AiChatMessage } from './ai-client'
 import {
   AsrClient,
   isAbortError,
+  isAsrPayloadOrDurationLimitError,
   isLocalEndpointUrl,
+  isPrivateOrLanEndpointUrl,
+  type AsrStatusUpdate,
   type AsyncMeetingProgress
 } from './asr-client'
-import type { AudioDecodeFallback } from './audio-decoder'
+import { compressWavChunkToMp3, type AudioDecodeFallback } from './audio-decoder'
 import {
   mergeAndPostProcessTranscript,
   type RawAsrSegment
@@ -76,6 +78,16 @@ export interface PipelineManagerDeps {
   asyncPollInitialDelayMs?: number
   /** Override async meeting poll max delay in ms (useful for deterministic unit tests). */
   asyncPollMaxDelayMs?: number
+  /** Override ASR progress ticker interval in ms (default 1500; useful for deterministic unit tests). */
+  asrTickerIntervalMs?: number
+  /** Seconds without chunk completion before surfacing live elapsed-wait status (default 8). */
+  asrWaitFeedbackDelaySec?: number
+  /** Min ms between live elapsed-wait status emissions at progress ceiling (default 2500). */
+  asrWaitEmitThrottleMs?: number
+  /** Optional custom WAN WAV->MP3 compressor override (defaults to `compressWavChunkToMp3`). */
+  wanChunkCompressor?: (wavBuffer: Buffer, signal?: AbortSignal) => Promise<Buffer | null>
+  /** Optional explicit ffmpeg binary path override (pass `''` in tests to simulate missing ffmpeg). */
+  ffmpegPath?: string
 }
 
 interface ActiveJobEntry {
@@ -90,6 +102,10 @@ const DEFAULT_MAP_CHUNK_CHAR_SIZE = 32_000
 const MAX_SUMMARY_CONTINUATION_ROUNDS = 3
 const MAX_MAP_CONTINUATION_ROUNDS = 2
 const MAX_COOLDOWN_MS = 60_000
+const DEFAULT_ASR_TICKER_INTERVAL_MS = 1_500
+const DEFAULT_ASR_WAIT_FEEDBACK_DELAY_SEC = 8
+const DEFAULT_ASR_WAIT_EMIT_THROTTLE_MS = 2_500
+const WAN_MP3_COMPRESS_MIN_BYTES = 512 * 1024
 
 const HIGH_CONCURRENCY_ASR_PROVIDERS = new Set([
   'openai-whisper',
@@ -117,7 +133,7 @@ export interface AdaptiveConcurrencyController {
 }
 
 function isHighConcurrencyCloudAsr(provider: string, baseUrl: string): boolean {
-  if (provider === 'custom' || provider === 'local-whisper' || isLocalEndpointUrl(baseUrl)) {
+  if (provider === 'custom' || provider === 'local-whisper' || isPrivateOrLanEndpointUrl(baseUrl)) {
     return false
   }
   if (!HIGH_CONCURRENCY_ASR_PROVIDERS.has(provider)) {
@@ -167,12 +183,18 @@ export function createAdaptiveConcurrencyController(options: {
     const cap = Math.max(1, Math.min(6, Math.round(options.overrideConcurrency)))
     initialLimit = cap
     maxLimit = cap
+  } else if (
+    options.provider === 'local-whisper' ||
+    isPrivateOrLanEndpointUrl(options.baseUrl)
+  ) {
+    initialLimit = 3
+    maxLimit = 4
   } else if (isHighConcurrencyCloudAsr(options.provider, options.baseUrl)) {
+    initialLimit = 3
+    maxLimit = 4
+  } else {
     initialLimit = 2
     maxLimit = 3
-  } else {
-    initialLimit = 1
-    maxLimit = 1
   }
 
   let currentLimit = initialLimit
@@ -205,7 +227,7 @@ export function createAdaptiveConcurrencyController(options: {
         return
       }
       consecutiveSuccesses++
-      if (initialLimit > 1 && currentLimit < maxLimit && consecutiveSuccesses >= 3) {
+      if (currentLimit < maxLimit && consecutiveSuccesses >= 3) {
         currentLimit++
         consecutiveSuccesses = 0
       }
@@ -363,25 +385,61 @@ async function runWithConcurrency<T, R>(
   }
 }
 
-function formatAsyncMeetingStageMessage(info: AsyncMeetingProgress, locale: string): string {
+function formatAsyncMeetingStageMessage(
+  info: AsyncMeetingProgress,
+  locale: string,
+  elapsedSec?: number
+): string {
   const isEn = locale === 'en-US'
+  if (info.stage === 'done' || info.stage === 'completed') {
+    return isEn ? 'Server transcription completed.' : '服务端异步转写已完成。'
+  }
+  let base: string
   switch (info.stage) {
     case 'queued':
-      return isEn ? 'Queued for server-side long-audio transcription…' : '排队等待服务端异步转写…'
+      base = isEn ? 'Queued on server' : '服务端排队中'
+      break
     case 'converting':
-      return isEn ? 'Server converting audio format…' : '服务端正在转码音频…'
+      base = isEn ? 'Server converting audio format' : '服务端正在转码音频'
+      break
     case 'diarizing':
-      return isEn ? 'Server running speaker diarization…' : '服务端正在进行说话人分离…'
+      base = isEn ? 'Server running speaker diarization' : '服务端正在进行说话人分离'
+      break
     case 'transcribing':
-      return isEn ? 'Server transcribing long audio…' : '服务端正在异步转写长音频…'
+      base = isEn ? 'Server transcribing long audio' : '服务端正在异步转写长音频'
+      break
     case 'restoring_llm':
-      return isEn ? 'Server restoring punctuation & semantics…' : '服务端正在智能恢复标点与语义…'
-    case 'done':
-    case 'completed':
-      return isEn ? 'Server transcription completed.' : '服务端异步转写已完成。'
-    default:
-      return info.message || (isEn ? 'Server transcribing audio…' : '服务端正在异步转写音频…')
+      base = isEn ? 'Server restoring punctuation & semantics' : '服务端正在智能恢复标点与语义'
+      break
+    default: {
+      const raw = info.message?.replace(/[…\.]+$/, '').trim()
+      base = raw || (isEn ? 'Server transcribing audio' : '服务端正在异步转写音频')
+      break
+    }
   }
+  if (elapsedSec !== undefined && elapsedSec >= 1) {
+    return isEn ? `${base} (${elapsedSec}s elapsed)…` : `${base}（已等待 ${elapsedSec}s）…`
+  }
+  return `${base}…`
+}
+
+function formatSyncStatusMessage(
+  rawStatusMsg: string,
+  completedChunks: number,
+  totalChunks: number,
+  locale: string,
+  elapsedSec?: number
+): string {
+  const isEn = locale === 'en-US'
+  const base = rawStatusMsg.replace(/[…]+$/, '').replace(/\.{3}$/, '').trim()
+  if (elapsedSec !== undefined && elapsedSec >= 1) {
+    return isEn
+      ? `${base} (${elapsedSec}s elapsed, chunk ${completedChunks}/${totalChunks})…`
+      : `${base}（已等待 ${elapsedSec}s，分段 ${completedChunks}/${totalChunks}）…`
+  }
+  return isEn
+    ? `${base} (chunk ${completedChunks}/${totalChunks})…`
+    : `${base}（分段 ${completedChunks}/${totalChunks}）…`
 }
 
 function estimateAsyncStageFallbackProgress(stage?: string): number {
@@ -853,7 +911,16 @@ export class PipelineManager extends EventEmitter {
   private readonly mapChunkCharSize: number
   private readonly asyncPollInitialDelayMs?: number
   private readonly asyncPollMaxDelayMs?: number
+  private readonly asrTickerIntervalMs: number
+  private readonly asrWaitFeedbackDelaySec: number
+  private readonly asrWaitEmitThrottleMs: number
+  private readonly wanChunkCompressor: (
+    wavBuffer: Buffer,
+    signal?: AbortSignal
+  ) => Promise<Buffer | null>
+  private readonly ffmpegPath?: string
   private readonly activeJobs = new Map<string, ActiveJobEntry>()
+  private readonly lastProgressKeys = new Map<string, string>()
 
   constructor(deps: PipelineManagerDeps) {
     super()
@@ -876,6 +943,23 @@ export class PipelineManager extends EventEmitter {
     this.mapChunkCharSize = Math.max(2000, deps.mapChunkCharSize ?? DEFAULT_MAP_CHUNK_CHAR_SIZE)
     this.asyncPollInitialDelayMs = deps.asyncPollInitialDelayMs
     this.asyncPollMaxDelayMs = deps.asyncPollMaxDelayMs
+    this.asrTickerIntervalMs = Math.max(10, deps.asrTickerIntervalMs ?? DEFAULT_ASR_TICKER_INTERVAL_MS)
+    this.asrWaitFeedbackDelaySec = Math.max(
+      0,
+      deps.asrWaitFeedbackDelaySec ?? DEFAULT_ASR_WAIT_FEEDBACK_DELAY_SEC
+    )
+    this.asrWaitEmitThrottleMs = Math.max(
+      0,
+      deps.asrWaitEmitThrottleMs ??
+        (deps.asrTickerIntervalMs !== undefined
+          ? Math.min(DEFAULT_ASR_WAIT_EMIT_THROTTLE_MS, this.asrTickerIntervalMs * 2)
+          : DEFAULT_ASR_WAIT_EMIT_THROTTLE_MS)
+    )
+    this.ffmpegPath = deps.ffmpegPath
+    this.wanChunkCompressor =
+      deps.wanChunkCompressor ??
+      ((wavBuffer, signal) =>
+        compressWavChunkToMp3(wavBuffer, { signal, ffmpegPath: this.ffmpegPath }))
   }
 
   onProgress(listener: (event: PipelineProgressEvent) => void): () => void {
@@ -908,6 +992,7 @@ export class PipelineManager extends EventEmitter {
   }
 
   cancel(meetingId: string): void {
+    this.lastProgressKeys.delete(meetingId)
     const active = this.activeJobs.get(meetingId)
     if (active) {
       active.controller.abort(new DOMException('Canceled by user', 'AbortError'))
@@ -1021,6 +1106,7 @@ export class PipelineManager extends EventEmitter {
 
     const controller = new AbortController()
     const jobId = randomUUID()
+    this.lastProgressKeys.delete(meetingId)
     this.activeJobs.set(meetingId, { jobId, type: 'transcribe', controller })
     this.db?.createPipelineJob({ id: jobId, meetingId, jobType: 'transcribe', stage: 'preparing' })
 
@@ -1051,12 +1137,16 @@ export class PipelineManager extends EventEmitter {
         throw new DOMException('Canceled by user', 'AbortError')
       }
 
-      // 2. Plan tracks: prefer native async `/v1/meetings/transcribe` when appropriate, with transparent local sync fallback
+      // 2. Plan tracks: fast-lane local decode + VAD sync chunking FIRST by default (`asyncMode: 'auto'`).
+      // Only route directly to `/v1/meetings/transcribe` up-front when `asyncMode === 'always'`.
+      // In `auto` mode, `/v1/meetings/transcribe` serves as an automatic emergency fallback ONLY IF
+      // local decoding fails to split a non-WAV file and sync `/v1/audio/transcriptions` hits HTTP 413.
       const injectedPrompt = config.asr.enableCorpusPrompt ? injection.asrPrompt : ''
       const customVocabulary = config.asr.enableCorpusPrompt
         ? enabledCorpus.map((e) => e.term.trim()).filter(Boolean)
         : []
       const hasDualTracks = Boolean(micPath && sysPath)
+      const isEn = config.locale === 'en-US'
       const resolvedProtocol = this.asrClient.resolveProtocol(
         config.asr.protocol,
         config.asr.baseUrl,
@@ -1067,52 +1157,18 @@ export class PipelineManager extends EventEmitter {
       if (micPath) trackEntries.push({ track: 'mic', filePath: micPath })
       if (sysPath) trackEntries.push({ track: 'system', filePath: sysPath })
 
-      const getTrackDurationSec = (track: AudioTrackType, filePath: string): number => {
-        const metaDuration = meeting.audioFiles[track]?.durationSec ?? 0
-        if (metaDuration > 0) return metaDuration
-        if (extname(filePath).toLowerCase() === '.wav') {
-          return parseWavFileHeader(filePath)?.durationSec ?? 0
-        }
-        return 0
-      }
-
-      const initialCaps = this.asrClient.getCachedCapabilities(config.asr.baseUrl, config.asr.model)
-      const effectiveChunkSec = initialCaps?.maxSyncChunkSec
-        ? Math.min(config.asr.chunkSeconds, initialCaps.maxSyncChunkSec)
-        : config.asr.chunkSeconds
-
-      const shouldTryAsyncForTrack = (track: AudioTrackType, filePath: string): boolean => {
+      const shouldTryAsyncForTrack = (): boolean => {
         if (resolvedProtocol !== 'openai') return false
-        if (config.asr.asyncMode === 'off') return false
+        if (config.asr.asyncMode !== 'always') return false
         const caps = this.asrClient.getCachedCapabilities(config.asr.baseUrl, config.asr.model)
         if (caps?.supportsAsyncMeetings === false) return false
-
-        if (config.asr.asyncMode === 'always') {
-          return true
-        }
-        // For dual-track recordings, keep mic on VAD-chunked sync (skips ~85% silence) unless asyncMode === 'always'
-        if (hasDualTracks && track === 'mic') {
-          return false
-        }
-
-        const isWav = extname(filePath).toLowerCase() === '.wav'
-        const durationSec = getTrackDurationSec(track, filePath)
-        if (durationSec > effectiveChunkSec) {
-          return true
-        }
-        if (!isWav && (durationSec <= 0 || durationSec > effectiveChunkSec)) {
-          return true
-        }
-        if (!hasDualTracks && config.asr.enableDiarization && durationSec > 30) {
-          return true
-        }
-        return false
+        return true
       }
 
       const asyncCandidateTracks: Array<{ track: AudioTrackType; filePath: string }> = []
       const syncTracks: Array<{ track: AudioTrackType; filePath: string }> = []
       for (const entry of trackEntries) {
-        if (shouldTryAsyncForTrack(entry.track, entry.filePath)) {
+        if (shouldTryAsyncForTrack()) {
           asyncCandidateTracks.push(entry)
         } else {
           syncTracks.push(entry)
@@ -1123,8 +1179,156 @@ export class PipelineManager extends EventEmitter {
       let currentProgress = 14
       let asyncTracksSucceeded = 0
 
-      // 2a. Attempt native async long-audio transcription for eligible tracks
-      // (auto-falls back to local chunked sync on 404/405/501, and in `auto` mode also on 413/400/422/5xx/network errors)
+      const waitThresholdMs = this.asrWaitFeedbackDelaySec * 1000
+
+      const runAsyncMeetingTrack = async (
+        entry: { track: AudioTrackType; filePath: string },
+        asyncStartPct: number,
+        asyncSpanPct: number,
+        opts: { allowSyncFallback: boolean; enableDiarization: boolean }
+      ) => {
+        currentProgress = Math.max(currentProgress, asyncStartPct)
+        const trackFileName = basename(entry.filePath)
+        this.emitProgress(
+          meetingId,
+          jobId,
+          'transcribing',
+          currentProgress,
+          isEn ? 'Submitting async long-audio transcription…' : '正在提交长音频异步转写任务…',
+          trackFileName
+        )
+
+        const asyncStartedAt = Date.now()
+        let lastAsyncInfo: AsyncMeetingProgress | null = null
+        let latestAsyncStatusMsg: string | null = null
+        let lastAsyncEmitAt = asyncStartedAt
+
+        const asyncTicker = setInterval(() => {
+          if (controller.signal.aborted) return
+          const now = Date.now()
+          if (now - lastAsyncEmitAt < this.asrWaitEmitThrottleMs) return
+          const elapsedMs = now - asyncStartedAt
+          const elapsedSec = Math.max(1, Math.floor(elapsedMs / 1000))
+
+          if (latestAsyncStatusMsg) {
+            lastAsyncEmitAt = now
+            const baseMsg = latestAsyncStatusMsg.replace(/[…]+$/, '').replace(/\.{3}$/, '').trim()
+            const msg =
+              elapsedMs >= waitThresholdMs
+                ? isEn
+                  ? `${baseMsg} (${elapsedSec}s elapsed)…`
+                  : `${baseMsg}（已等待 ${elapsedSec}s）…`
+                : `${baseMsg}…`
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              currentProgress,
+              msg,
+              lastAsyncInfo?.stage || trackFileName
+            )
+            return
+          }
+
+          if (lastAsyncInfo) {
+            if (lastAsyncInfo.stage === 'done' || lastAsyncInfo.stage === 'completed') return
+            lastAsyncEmitAt = now
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              currentProgress,
+              formatAsyncMeetingStageMessage(lastAsyncInfo, config.locale, elapsedSec),
+              lastAsyncInfo.stage || trackFileName
+            )
+            return
+          }
+
+          if (elapsedMs >= waitThresholdMs) {
+            lastAsyncEmitAt = now
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              currentProgress,
+              isEn
+                ? `Submitting async long-audio transcription (${elapsedSec}s elapsed)…`
+                : `正在提交长音频异步转写任务（已等待 ${elapsedSec}s）…`,
+              trackFileName
+            )
+          }
+        }, this.asrTickerIntervalMs)
+
+        try {
+          const fileBuffer = readFileSync(entry.filePath)
+          return await this.asrClient.transcribeMeetingAsync({
+            protocol: resolvedProtocol,
+            baseUrl: config.asr.baseUrl,
+            model: config.asr.model,
+            apiKey: asrApiKey,
+            language: config.asr.language,
+            prompt: injectedPrompt,
+            context: injectedPrompt,
+            customHeaders: config.asr.customHeaders,
+            enableDiarization: opts.enableDiarization,
+            locale: config.locale,
+            signal: controller.signal,
+            fileBuffer,
+            fileName: trackFileName,
+            mimeType: getAudioMimeType(entry.filePath),
+            track: entry.track,
+            pollInitialDelayMs: this.asyncPollInitialDelayMs,
+            pollMaxDelayMs: this.asyncPollMaxDelayMs,
+            allowSyncFallback: opts.allowSyncFallback,
+            onStatus: (statusInfo: AsrStatusUpdate) => {
+              if (controller.signal.aborted) return
+              latestAsyncStatusMsg = statusInfo.message
+              lastAsyncEmitAt = Date.now()
+              this.emitProgress(
+                meetingId,
+                jobId,
+                'transcribing',
+                currentProgress,
+                statusInfo.message,
+                lastAsyncInfo?.stage || trackFileName
+              )
+            },
+            onProgress: (info) => {
+              lastAsyncInfo = info
+              latestAsyncStatusMsg = null
+              const frac =
+                info.progress !== undefined && info.progress > 0
+                  ? info.progress
+                  : estimateAsyncStageFallbackProgress(info.stage)
+              const pct = Math.max(
+                currentProgress,
+                Math.min(82, Math.round(asyncStartPct + frac * asyncSpanPct))
+              )
+              currentProgress = pct
+              const now = Date.now()
+              lastAsyncEmitAt = now
+              const elapsedSec = Math.floor((now - asyncStartedAt) / 1000)
+              this.emitProgress(
+                meetingId,
+                jobId,
+                'transcribing',
+                pct,
+                formatAsyncMeetingStageMessage(
+                  info,
+                  config.locale,
+                  elapsedSec >= 1 ? elapsedSec : undefined
+                ),
+                info.stage ? `${info.stage}` : trackFileName
+              )
+            }
+          })
+        } finally {
+          clearInterval(asyncTicker)
+        }
+      }
+
+      // 2a. Explicit full-meeting async transcription (`asyncMode === 'always'`)
+      // (still falls back to local chunked sync if the server responds 404/405/501 unsupported)
       if (asyncCandidateTracks.length > 0) {
         for (let i = 0; i < asyncCandidateTracks.length; i++) {
           const entry = asyncCandidateTracks[i]
@@ -1149,53 +1353,12 @@ export class PipelineManager extends EventEmitter {
             ? Math.round(32 / asyncCandidateTracks.length)
             : Math.round(66 / asyncCandidateTracks.length)
 
-          currentProgress = Math.max(currentProgress, asyncStartPct)
-          this.emitProgress(
-            meetingId,
-            jobId,
-            'transcribing',
-            currentProgress,
-            '正在提交长音频异步转写任务…',
-            basename(entry.filePath)
-          )
-
-          const fileBuffer = readFileSync(entry.filePath)
-          const asyncResult = await this.asrClient.transcribeMeetingAsync({
-            protocol: resolvedProtocol,
-            baseUrl: config.asr.baseUrl,
-            model: config.asr.model,
-            apiKey: asrApiKey,
-            language: config.asr.language,
-            prompt: injectedPrompt,
-            context: injectedPrompt,
-            customHeaders: config.asr.customHeaders,
+          const asyncResult = await runAsyncMeetingTrack(entry, asyncStartPct, asyncSpanPct, {
+            allowSyncFallback: false,
             enableDiarization:
-              config.asr.enableDiarization && !(hasDualTracks && entry.track === 'mic'),
-            locale: config.locale,
-            signal: controller.signal,
-            fileBuffer,
-            fileName: basename(entry.filePath),
-            mimeType: getAudioMimeType(entry.filePath),
-            track: entry.track,
-            pollInitialDelayMs: this.asyncPollInitialDelayMs,
-            pollMaxDelayMs: this.asyncPollMaxDelayMs,
-            allowSyncFallback: config.asr.asyncMode === 'auto',
-            onProgress: (info) => {
-              const frac = info.progress ?? estimateAsyncStageFallbackProgress(info.stage)
-              const pct = Math.max(
-                currentProgress,
-                Math.min(82, Math.round(asyncStartPct + frac * asyncSpanPct))
-              )
-              currentProgress = pct
-              this.emitProgress(
-                meetingId,
-                jobId,
-                'transcribing',
-                pct,
-                formatAsyncMeetingStageMessage(info, config.locale),
-                info.stage ? `${info.stage}` : basename(entry.filePath)
-              )
-            }
+              config.asr.asyncMode === 'always' &&
+              config.asr.enableDiarization &&
+              !(hasDualTracks && entry.track === 'mic')
           })
 
           if (asyncResult.supported) {
@@ -1214,8 +1377,13 @@ export class PipelineManager extends EventEmitter {
         }
       }
 
-      // 2b. Local decode + adaptive VAD chunking for sync tracks (or async fallback tracks)
-      const tasks: Array<{ track: AudioTrackType; chunk: AudioChunk; sourceFilePath: string }> = []
+      // 2b. Local decode + adaptive VAD chunking for fast-lane sync tracks (or async-unsupported fallback tracks)
+      const tasks: Array<{
+        track: AudioTrackType
+        chunk: AudioChunk
+        sourceFilePath: string
+        isUnsplitRawFallback: boolean
+      }> = []
       if (syncTracks.length > 0) {
         const vadPct = Math.max(currentProgress, 14)
         currentProgress = vadPct
@@ -1230,14 +1398,23 @@ export class PipelineManager extends EventEmitter {
           if (controller.signal.aborted) {
             throw new DOMException('Canceled by user', 'AbortError')
           }
+          const isWavFile = extname(entry.filePath).toLowerCase() === '.wav'
           const chunks = await prepareAudioChunksAsync(entry.filePath, {
             targetChunkSec: syncTargetChunkSec,
             fileNamePrefix: entry.track,
             decodeFallback: this.decodeFallback,
+            ffmpegPath: this.ffmpegPath,
             signal: controller.signal
           })
+          const isUnsplitRawFallback =
+            !isWavFile && chunks.length === 1 && chunks[0].mimeType !== 'audio/wav'
           for (const chunk of chunks) {
-            tasks.push({ track: entry.track, chunk, sourceFilePath: entry.filePath })
+            tasks.push({
+              track: entry.track,
+              chunk,
+              sourceFilePath: entry.filePath,
+              isUnsplitRawFallback
+            })
           }
         }
       }
@@ -1259,7 +1436,14 @@ export class PipelineManager extends EventEmitter {
         return savedDetail
       }
 
-      // 3. Upload sync chunks with AIMD adaptive bounded concurrency & immediate sibling abort on error
+      // 3. Upload sync chunks with AIMD adaptive bounded concurrency, optional WAN MP3 compression,
+      //    live elapsed/retry feedback, and automatic async fallback for unsplit non-WAV 413 in `auto` mode.
+      const deferredAsyncFallbackTracks: Array<{
+        track: AudioTrackType
+        filePath: string
+        originalError: unknown
+      }> = []
+
       if (tasks.length > 0) {
         const adaptivePool = createAdaptiveConcurrencyController({
           configuredConcurrency: config.asr.concurrency,
@@ -1268,7 +1452,15 @@ export class PipelineManager extends EventEmitter {
           overrideConcurrency: this.explicitAsrConcurrency
         })
 
+        const shouldCompressWanChunks =
+          resolvedProtocol === 'openai' &&
+          config.asr.provider !== 'local-whisper' &&
+          !isPrivateOrLanEndpointUrl(config.asr.baseUrl)
+
         let completedChunks = 0
+        let lastChunkDoneAt = Date.now()
+        let latestStatusMsg: string | null = null
+        let lastStatusOrWaitEmitAt = lastChunkDoneAt
         const syncStartPct = Math.max(currentProgress, 18)
         const syncSpanPct = Math.max(10, 82 - syncStartPct)
         currentProgress = syncStartPct
@@ -1277,29 +1469,83 @@ export class PipelineManager extends EventEmitter {
           jobId,
           'transcribing',
           currentProgress,
-          `正在转写音频（共 ${tasks.length} 个分段）…`,
+          isEn
+            ? `Transcribing audio (${tasks.length} chunks)…`
+            : `正在转写音频（共 ${tasks.length} 个分段）…`,
           `0 / ${tasks.length}`
         )
 
-        // Smooth monotonic progress ticker while waiting on network ASR responses
+        // Smooth monotonic progress ticker + live elapsed/retry feedback once ceiling is reached
         const asrTicker = setInterval(() => {
           if (controller.signal.aborted) return
+          const now = Date.now()
           const nextMilestone = Math.min(
             81,
             Math.round(syncStartPct + ((completedChunks + 0.85) / tasks.length) * syncSpanPct)
           )
+          const elapsedMs = now - lastChunkDoneAt
+          const elapsedSec = Math.max(1, Math.floor(elapsedMs / 1000))
+
           if (currentProgress < nextMilestone) {
             currentProgress++
+            lastStatusOrWaitEmitAt = now
+            const msg = latestStatusMsg
+              ? formatSyncStatusMessage(
+                  latestStatusMsg,
+                  completedChunks,
+                  tasks.length,
+                  config.locale
+                )
+              : isEn
+                ? `Transcribing audio chunks (${completedChunks}/${tasks.length})…`
+                : `正在转写音频分段（${completedChunks}/${tasks.length}）…`
             this.emitProgress(
               meetingId,
               jobId,
               'transcribing',
               currentProgress,
-              `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
+              msg,
+              `${completedChunks} / ${tasks.length}`
+            )
+            return
+          }
+
+          if (now - lastStatusOrWaitEmitAt < this.asrWaitEmitThrottleMs) {
+            return
+          }
+
+          if (latestStatusMsg) {
+            lastStatusOrWaitEmitAt = now
+            const msg = formatSyncStatusMessage(
+              latestStatusMsg,
+              completedChunks,
+              tasks.length,
+              config.locale,
+              elapsedMs >= waitThresholdMs ? elapsedSec : undefined
+            )
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              currentProgress,
+              msg,
+              `${completedChunks} / ${tasks.length}`
+            )
+          } else if (elapsedMs >= waitThresholdMs) {
+            lastStatusOrWaitEmitAt = now
+            const msg = isEn
+              ? `Waiting for server response (${elapsedSec}s elapsed, chunk ${completedChunks}/${tasks.length})…`
+              : `正在等待服务端响应（已等待 ${elapsedSec}s，分段 ${completedChunks}/${tasks.length}）…`
+            this.emitProgress(
+              meetingId,
+              jobId,
+              'transcribing',
+              currentProgress,
+              msg,
               `${completedChunks} / ${tasks.length}`
             )
           }
-        }, 750)
+        }, this.asrTickerIntervalMs)
 
         let chunkSegmentLists: RawAsrSegment[][]
         try {
@@ -1307,26 +1553,99 @@ export class PipelineManager extends EventEmitter {
             tasks,
             adaptivePool,
             async (task, _idx, workerSignal) => {
-              const segs = await this.asrClient.transcribeChunk(task.chunk, task.track, {
-                protocol: config.asr.protocol,
-                baseUrl: config.asr.baseUrl,
-                model: config.asr.model,
-                apiKey: asrApiKey,
-                language: config.asr.language,
-                prompt: injectedPrompt,
-                customVocabulary,
-                customHeaders: config.asr.customHeaders,
-                requestVerboseJson: config.asr.requestVerboseJson,
-                enableDiarization:
-                  config.asr.enableDiarization && !(hasDualTracks && task.track === 'mic'),
-                locale: config.locale,
-                signal: workerSignal,
-                onRateLimit: (retryAfterMs) => adaptivePool.onRateLimit(retryAfterMs),
-                sourceFilePath: task.sourceFilePath,
-                decodeFallback: this.decodeFallback
-              })
+              let effectiveChunk = task.chunk
+              if (
+                shouldCompressWanChunks &&
+                task.chunk.mimeType === 'audio/wav' &&
+                task.chunk.buffer.length > WAN_MP3_COMPRESS_MIN_BYTES
+              ) {
+                const compressedMp3 = await this.wanChunkCompressor(task.chunk.buffer, workerSignal)
+                if (
+                  !workerSignal.aborted &&
+                  compressedMp3 &&
+                  compressedMp3.length > 0 &&
+                  compressedMp3.length < task.chunk.buffer.length
+                ) {
+                  effectiveChunk = {
+                    ...task.chunk,
+                    buffer: compressedMp3,
+                    fileName: /\.wav$/i.test(task.chunk.fileName)
+                      ? task.chunk.fileName.replace(/\.wav$/i, '.mp3')
+                      : `${task.chunk.fileName}.mp3`,
+                    mimeType: 'audio/mpeg',
+                    originalWavBuffer: task.chunk.buffer
+                  }
+                }
+              }
+
+              let segs: RawAsrSegment[]
+              try {
+                segs = await this.asrClient.transcribeChunk(effectiveChunk, task.track, {
+                  protocol: config.asr.protocol,
+                  baseUrl: config.asr.baseUrl,
+                  model: config.asr.model,
+                  apiKey: asrApiKey,
+                  language: config.asr.language,
+                  prompt: injectedPrompt,
+                  customVocabulary,
+                  customHeaders: config.asr.customHeaders,
+                  requestVerboseJson: config.asr.requestVerboseJson,
+                  enableDiarization:
+                    config.asr.enableDiarization && !(hasDualTracks && task.track === 'mic'),
+                  locale: config.locale,
+                  signal: workerSignal,
+                  onRateLimit: (retryAfterMs) => adaptivePool.onRateLimit(retryAfterMs),
+                  onStatus: (statusInfo) => {
+                    if (workerSignal.aborted) return
+                    latestStatusMsg = statusInfo.message
+                    lastStatusOrWaitEmitAt = Date.now()
+                    this.emitProgress(
+                      meetingId,
+                      jobId,
+                      'transcribing',
+                      currentProgress,
+                      formatSyncStatusMessage(
+                        statusInfo.message,
+                        completedChunks,
+                        tasks.length,
+                        config.locale
+                      ),
+                      `${completedChunks} / ${tasks.length}`
+                    )
+                  },
+                  sourceFilePath: task.sourceFilePath,
+                  decodeFallback: this.decodeFallback
+                })
+              } catch (chunkErr) {
+                const canAutoFallbackToAsync =
+                  !workerSignal.aborted &&
+                  task.isUnsplitRawFallback &&
+                  resolvedProtocol === 'openai' &&
+                  config.asr.asyncMode === 'auto' &&
+                  this.asrClient.getCachedCapabilities(config.asr.baseUrl, config.asr.model)
+                    ?.supportsAsyncMeetings !== false &&
+                  isAsrPayloadOrDurationLimitError(chunkErr)
+
+                if (canAutoFallbackToAsync) {
+                  console.warn(
+                    '[meeting-relay:pipeline]',
+                    `Unsplit non-WAV track (${basename(task.sourceFilePath)}) hit sync payload/duration limit; auto-falling back to /v1/meetings/transcribe.`
+                  )
+                  deferredAsyncFallbackTracks.push({
+                    track: task.track,
+                    filePath: task.sourceFilePath,
+                    originalError: chunkErr
+                  })
+                  return []
+                }
+                throw chunkErr
+              }
+
               if (!workerSignal.aborted) {
                 completedChunks++
+                lastChunkDoneAt = Date.now()
+                latestStatusMsg = null
+                lastStatusOrWaitEmitAt = lastChunkDoneAt
                 const pct = Math.max(
                   currentProgress,
                   Math.round(syncStartPct + (completedChunks / tasks.length) * syncSpanPct)
@@ -1337,8 +1656,10 @@ export class PipelineManager extends EventEmitter {
                   jobId,
                   'transcribing',
                   pct,
-                  `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
-                  task.chunk.fileName
+                  isEn
+                    ? `Transcribing audio chunks (${completedChunks}/${tasks.length})…`
+                    : `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
+                  effectiveChunk.fileName
                 )
               }
               return segs
@@ -1350,6 +1671,36 @@ export class PipelineManager extends EventEmitter {
         }
 
         allRawSegments.push(...chunkSegmentLists.flat())
+      }
+
+      // 3b. Automatic async fallback for any unsplit non-WAV track that hit sync HTTP 413 in `auto` mode
+      if (deferredAsyncFallbackTracks.length > 0) {
+        const fbStartBase = Math.min(72, Math.max(currentProgress, 24))
+        const fbSpanEach = Math.max(
+          8,
+          Math.floor((82 - fbStartBase) / deferredAsyncFallbackTracks.length)
+        )
+        for (let i = 0; i < deferredAsyncFallbackTracks.length; i++) {
+          const fbEntry = deferredAsyncFallbackTracks[i]
+          if (controller.signal.aborted) {
+            throw new DOMException('Canceled by user', 'AbortError')
+          }
+          const asyncResult = await runAsyncMeetingTrack(
+            fbEntry,
+            fbStartBase + i * fbSpanEach,
+            fbSpanEach,
+            {
+              allowSyncFallback: false,
+              enableDiarization: false
+            }
+          )
+          if (asyncResult.supported) {
+            asyncTracksSucceeded++
+            allRawSegments.push(...asyncResult.segments)
+          } else {
+            throw fbEntry.originalError
+          }
+        }
       }
 
       // 4. Merge, PromptEcho filter, cross-track bleed removal & corpus alias normalization
@@ -1417,6 +1768,7 @@ export class PipelineManager extends EventEmitter {
       throw error
     } finally {
       this.activeJobs.delete(meetingId)
+      this.lastProgressKeys.delete(meetingId)
     }
 
     // 5. Optionally trigger AI summarization when autoSummarize is enabled and AI is configured
@@ -1482,6 +1834,7 @@ export class PipelineManager extends EventEmitter {
 
     const controller = new AbortController()
     const jobId = randomUUID()
+    this.lastProgressKeys.delete(meetingId)
     this.activeJobs.set(meetingId, { jobId, type: 'summarize', controller })
     this.db?.createPipelineJob({ id: jobId, meetingId, jobType: 'summarize', stage: 'summarizing' })
 
@@ -1856,6 +2209,7 @@ export class PipelineManager extends EventEmitter {
       throw error
     } finally {
       this.activeJobs.delete(meetingId)
+      this.lastProgressKeys.delete(meetingId)
     }
   }
 
@@ -2214,7 +2568,14 @@ export class PipelineManager extends EventEmitter {
     }
     const safeProgress = Math.min(100, Math.max(0, Math.round(progress)))
     if (stage !== 'done' && stage !== 'error') {
+      const dedupKey = `${jobId}|${stage}|${safeProgress}|${message}|${detail ?? ''}|${error ?? ''}`
+      if (this.lastProgressKeys.get(meetingId) === dedupKey) {
+        return
+      }
+      this.lastProgressKeys.set(meetingId, dedupKey)
       this.safeUpdatePipelineJob(jobId, { stage, progress: safeProgress })
+    } else {
+      this.lastProgressKeys.delete(meetingId)
     }
     const event: PipelineProgressEvent = {
       jobId,
