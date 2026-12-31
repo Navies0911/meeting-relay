@@ -103,9 +103,10 @@ const MAX_SUMMARY_CONTINUATION_ROUNDS = 3
 const MAX_MAP_CONTINUATION_ROUNDS = 2
 const MAX_COOLDOWN_MS = 60_000
 const DEFAULT_ASR_TICKER_INTERVAL_MS = 1_500
-const DEFAULT_ASR_WAIT_FEEDBACK_DELAY_SEC = 8
+const DEFAULT_ASR_WAIT_FEEDBACK_DELAY_SEC = 6
 const DEFAULT_ASR_WAIT_EMIT_THROTTLE_MS = 2_500
 const WAN_MP3_COMPRESS_MIN_BYTES = 512 * 1024
+const WAN_ASYNC_MP3_COMPRESS_MIN_BYTES = 2 * 1024 * 1024
 
 const HIGH_CONCURRENCY_ASR_PROVIDERS = new Set([
   'openai-whisper',
@@ -174,27 +175,38 @@ export function createAdaptiveConcurrencyController(options: {
 }): AdaptiveConcurrencyController {
   let initialLimit: number
   let maxLimit: number
+  let lanWarmupPending = false
+  let lockMaxOnRateLimit = false
 
   if (options.configuredConcurrency > 0) {
     const cap = Math.max(1, Math.min(6, Math.round(options.configuredConcurrency)))
     initialLimit = cap
     maxLimit = cap
+    lockMaxOnRateLimit = true
   } else if (options.overrideConcurrency !== undefined) {
     const cap = Math.max(1, Math.min(6, Math.round(options.overrideConcurrency)))
     initialLimit = cap
     maxLimit = cap
+    lockMaxOnRateLimit = true
   } else if (
     options.provider === 'local-whisper' ||
     isPrivateOrLanEndpointUrl(options.baseUrl)
   ) {
-    initialLimit = 3
+    // Warmup-safe LAN mode: send 1 chunk first so a cold Single-GPU Workbench swaps models cleanly,
+    // then immediately open up to 3 concurrent chunks on the first success (and 4 after 3 more).
+    initialLimit = 1
     maxLimit = 4
+    lanWarmupPending = true
+    lockMaxOnRateLimit = true
   } else if (isHighConcurrencyCloudAsr(options.provider, options.baseUrl)) {
     initialLimit = 3
     maxLimit = 4
   } else {
-    initialLimit = 2
-    maxLimit = 3
+    // Conservative unknown/custom WAN gateway mode: never self-collide on a 1-slot GPU on chunk 1,
+    // ramp to 2 only after 3 clean successes, and permanently lock maxLimit = 1 on any HTTP 429.
+    initialLimit = 1
+    maxLimit = 2
+    lockMaxOnRateLimit = true
   }
 
   let currentLimit = initialLimit
@@ -208,14 +220,21 @@ export function createAdaptiveConcurrencyController(options: {
     getMaxLimit: () => maxLimit,
     getEpoch: () => rateLimitEpoch,
     waitForCooldown: async (signal: AbortSignal): Promise<void> => {
-      const remaining = cooldownUntil - Date.now()
-      if (remaining > 0) {
+      while (true) {
+        const remaining = cooldownUntil - Date.now()
+        if (remaining <= 0) {
+          return
+        }
         await sleepAbortableLocal(remaining, signal)
       }
     },
     onRateLimit: (retryAfterMs: number): void => {
       rateLimitEpoch++
+      lanWarmupPending = false
       currentLimit = 1
+      if (lockMaxOnRateLimit) {
+        maxLimit = 1
+      }
       consecutiveSuccesses = 0
       const safeWait = Math.min(MAX_COOLDOWN_MS, Math.max(0, Math.round(retryAfterMs)))
       if (safeWait > 0) {
@@ -224,6 +243,12 @@ export function createAdaptiveConcurrencyController(options: {
     },
     onSuccess: (startedEpoch?: number): void => {
       if (startedEpoch !== undefined && startedEpoch !== rateLimitEpoch) {
+        return
+      }
+      if (lanWarmupPending) {
+        lanWarmupPending = false
+        consecutiveSuccesses = 0
+        currentLimit = Math.min(maxLimit, 3)
         return
       }
       consecutiveSuccesses++
@@ -385,25 +410,93 @@ async function runWithConcurrency<T, R>(
   }
 }
 
+function resolveAsyncUpstreamStage(info: AsyncMeetingProgress): string {
+  const status = (info.status ?? '').trim().toLowerCase()
+  const stage = (info.stage ?? '').trim().toLowerCase()
+  if (
+    status === 'completed' ||
+    status === 'success' ||
+    status === 'succeeded' ||
+    status === 'done'
+  ) {
+    return 'done'
+  }
+  if (status === 'queued' || status === 'pending' || stage === 'queued') {
+    return 'queued'
+  }
+  if (stage === 'converting') {
+    return 'converting'
+  }
+  if (stage === 'diarizing') {
+    return 'diarizing'
+  }
+  if (stage === 'transcribing') {
+    return 'transcribing'
+  }
+  if (stage === 'restoring_llm') {
+    return 'restoring_llm'
+  }
+  if (stage === 'done' || stage === 'completed') {
+    return 'done'
+  }
+  return (
+    stage ||
+    (status === 'running' || status === 'processing' || status === 'in_progress'
+      ? 'transcribing'
+      : 'waiting')
+  )
+}
+
+function isAsyncProgressIndeterminate(info: AsyncMeetingProgress): boolean {
+  const status = (info.status ?? '').trim().toLowerCase()
+  if (
+    status === 'completed' ||
+    status === 'success' ||
+    status === 'succeeded' ||
+    status === 'done'
+  ) {
+    return false
+  }
+  const hasRealProgress =
+    typeof info.progress === 'number' && Number.isFinite(info.progress) && info.progress > 0
+  return !hasRealProgress
+}
+
 function formatAsyncMeetingStageMessage(
   info: AsyncMeetingProgress,
   locale: string,
   elapsedSec?: number
 ): string {
   const isEn = locale === 'en-US'
-  if (info.stage === 'done' || info.stage === 'completed') {
+  const upstreamStage = resolveAsyncUpstreamStage(info)
+  const hasRealProgress =
+    typeof info.progress === 'number' && Number.isFinite(info.progress) && info.progress > 0
+
+  if (upstreamStage === 'done' && !isAsyncProgressIndeterminate(info)) {
     return isEn ? 'Server transcription completed.' : '服务端异步转写已完成。'
   }
+
+  if (upstreamStage === 'transcribing' && !hasRealProgress) {
+    if (elapsedSec !== undefined && elapsedSec >= 1) {
+      return isEn
+        ? `Server transcribing (waiting for first batch, ${elapsedSec}s elapsed)…`
+        : `服务端正在转写（等待首批切片完成，已等待 ${elapsedSec}s）…`
+    }
+    return isEn
+      ? 'Server transcribing (waiting for first batch)…'
+      : '服务端正在转写（等待首批切片完成）…'
+  }
+
   let base: string
-  switch (info.stage) {
+  switch (upstreamStage) {
     case 'queued':
       base = isEn ? 'Queued on server' : '服务端排队中'
       break
     case 'converting':
-      base = isEn ? 'Server converting audio format' : '服务端正在转码音频'
+      base = isEn ? 'Server decoding audio' : '服务端正在解码音频'
       break
     case 'diarizing':
-      base = isEn ? 'Server running speaker diarization' : '服务端正在进行说话人分离'
+      base = isEn ? 'Server separating speakers' : '服务端正在分离说话人'
       break
     case 'transcribing':
       base = isEn ? 'Server transcribing long audio' : '服务端正在异步转写长音频'
@@ -440,26 +533,6 @@ function formatSyncStatusMessage(
   return isEn
     ? `${base} (chunk ${completedChunks}/${totalChunks})…`
     : `${base}（分段 ${completedChunks}/${totalChunks}）…`
-}
-
-function estimateAsyncStageFallbackProgress(stage?: string): number {
-  switch (stage) {
-    case 'queued':
-      return 0.05
-    case 'converting':
-      return 0.15
-    case 'diarizing':
-      return 0.35
-    case 'transcribing':
-      return 0.65
-    case 'restoring_llm':
-      return 0.9
-    case 'done':
-    case 'completed':
-      return 1
-    default:
-      return 0.25
-  }
 }
 
 function isGenericTrackSpeakerLabel(label: string): boolean {
@@ -991,6 +1064,10 @@ export class PipelineManager extends EventEmitter {
     return this.activeJobs.size > 0
   }
 
+  clearAsrCapabilityCache(): void {
+    this.asrClient.clearCapabilityCache()
+  }
+
   cancel(meetingId: string): void {
     this.lastProgressKeys.delete(meetingId)
     const active = this.activeJobs.get(meetingId)
@@ -1189,13 +1266,17 @@ export class PipelineManager extends EventEmitter {
       ) => {
         currentProgress = Math.max(currentProgress, asyncStartPct)
         const trackFileName = basename(entry.filePath)
+        let lastAsyncIndeterminate = true
+        let lastAsyncUpstreamStage = 'waiting'
         this.emitProgress(
           meetingId,
           jobId,
           'transcribing',
           currentProgress,
           isEn ? 'Submitting async long-audio transcription…' : '正在提交长音频异步转写任务…',
-          trackFileName
+          trackFileName,
+          undefined,
+          { indeterminate: true, upstreamStage: 'waiting' }
         )
 
         const asyncStartedAt = Date.now()
@@ -1225,13 +1306,18 @@ export class PipelineManager extends EventEmitter {
               'transcribing',
               currentProgress,
               msg,
-              lastAsyncInfo?.stage || trackFileName
+              lastAsyncInfo?.stage || trackFileName,
+              undefined,
+              {
+                indeterminate: lastAsyncIndeterminate,
+                upstreamStage: lastAsyncUpstreamStage
+              }
             )
             return
           }
 
           if (lastAsyncInfo) {
-            if (lastAsyncInfo.stage === 'done' || lastAsyncInfo.stage === 'completed') return
+            if (lastAsyncUpstreamStage === 'done' && !lastAsyncIndeterminate) return
             lastAsyncEmitAt = now
             this.emitProgress(
               meetingId,
@@ -1239,7 +1325,12 @@ export class PipelineManager extends EventEmitter {
               'transcribing',
               currentProgress,
               formatAsyncMeetingStageMessage(lastAsyncInfo, config.locale, elapsedSec),
-              lastAsyncInfo.stage || trackFileName
+              lastAsyncInfo.stage || lastAsyncUpstreamStage || trackFileName,
+              undefined,
+              {
+                indeterminate: lastAsyncIndeterminate,
+                upstreamStage: lastAsyncUpstreamStage
+              }
             )
             return
           }
@@ -1254,13 +1345,47 @@ export class PipelineManager extends EventEmitter {
               isEn
                 ? `Submitting async long-audio transcription (${elapsedSec}s elapsed)…`
                 : `正在提交长音频异步转写任务（已等待 ${elapsedSec}s）…`,
-              trackFileName
+              trackFileName,
+              undefined,
+              { indeterminate: true, upstreamStage: 'waiting' }
             )
           }
         }, this.asrTickerIntervalMs)
 
         try {
-          const fileBuffer = readFileSync(entry.filePath)
+          const rawFileBuffer = readFileSync(entry.filePath)
+          let uploadBuffer: Buffer = rawFileBuffer
+          let uploadFileName = trackFileName
+          let uploadMimeType = getAudioMimeType(entry.filePath)
+          const isWavFile = extname(entry.filePath).toLowerCase() === '.wav'
+          const shouldCompressAsyncWan =
+            config.asr.provider !== 'local-whisper' &&
+            !isPrivateOrLanEndpointUrl(config.asr.baseUrl) &&
+            isWavFile &&
+            rawFileBuffer.length > WAN_ASYNC_MP3_COMPRESS_MIN_BYTES
+          if (shouldCompressAsyncWan) {
+            try {
+              const compressedMp3 = await this.wanChunkCompressor(rawFileBuffer, controller.signal)
+              if (
+                !controller.signal.aborted &&
+                compressedMp3 &&
+                compressedMp3.length > 0 &&
+                compressedMp3.length < rawFileBuffer.length
+              ) {
+                uploadBuffer = compressedMp3
+                uploadFileName = /\.wav$/i.test(trackFileName)
+                  ? trackFileName.replace(/\.wav$/i, '.mp3')
+                  : `${trackFileName}.mp3`
+                uploadMimeType = 'audio/mpeg'
+              }
+            } catch (compressErr) {
+              if (controller.signal.aborted || isAbortError(compressErr)) {
+                throw compressErr
+              }
+              // Fall back cleanly to original WAV when MP3 compression is unavailable
+            }
+          }
+
           return await this.asrClient.transcribeMeetingAsync({
             protocol: resolvedProtocol,
             baseUrl: config.asr.baseUrl,
@@ -1273,9 +1398,9 @@ export class PipelineManager extends EventEmitter {
             enableDiarization: opts.enableDiarization,
             locale: config.locale,
             signal: controller.signal,
-            fileBuffer,
-            fileName: trackFileName,
-            mimeType: getAudioMimeType(entry.filePath),
+            fileBuffer: uploadBuffer,
+            fileName: uploadFileName,
+            mimeType: uploadMimeType,
             track: entry.track,
             pollInitialDelayMs: this.asyncPollInitialDelayMs,
             pollMaxDelayMs: this.asyncPollMaxDelayMs,
@@ -1290,21 +1415,37 @@ export class PipelineManager extends EventEmitter {
                 'transcribing',
                 currentProgress,
                 statusInfo.message,
-                lastAsyncInfo?.stage || trackFileName
+                lastAsyncInfo?.stage || trackFileName,
+                undefined,
+                {
+                  indeterminate: lastAsyncIndeterminate,
+                  upstreamStage: lastAsyncUpstreamStage
+                }
               )
             },
             onProgress: (info) => {
               lastAsyncInfo = info
               latestAsyncStatusMsg = null
-              const frac =
-                info.progress !== undefined && info.progress > 0
-                  ? info.progress
-                  : estimateAsyncStageFallbackProgress(info.stage)
-              const pct = Math.max(
-                currentProgress,
-                Math.min(82, Math.round(asyncStartPct + frac * asyncSpanPct))
-              )
-              currentProgress = pct
+              const upstreamStage = resolveAsyncUpstreamStage(info)
+              const indeterminate = isAsyncProgressIndeterminate(info)
+              lastAsyncUpstreamStage = upstreamStage
+              lastAsyncIndeterminate = indeterminate
+
+              let pct = currentProgress
+              if (!indeterminate) {
+                const frac =
+                  typeof info.progress === 'number' &&
+                  Number.isFinite(info.progress) &&
+                  info.progress > 0
+                    ? info.progress
+                    : 1
+                pct = Math.max(
+                  currentProgress,
+                  Math.min(82, Math.round(asyncStartPct + frac * asyncSpanPct))
+                )
+                currentProgress = pct
+              }
+
               const now = Date.now()
               lastAsyncEmitAt = now
               const elapsedSec = Math.floor((now - asyncStartedAt) / 1000)
@@ -1318,7 +1459,9 @@ export class PipelineManager extends EventEmitter {
                   config.locale,
                   elapsedSec >= 1 ? elapsedSec : undefined
                 ),
-                info.stage ? `${info.stage}` : trackFileName
+                info.stage ? `${info.stage}` : upstreamStage || trackFileName,
+                undefined,
+                { indeterminate, upstreamStage }
               )
             }
           })
@@ -1472,19 +1615,64 @@ export class PipelineManager extends EventEmitter {
           isEn
             ? `Transcribing audio (${tasks.length} chunks)…`
             : `正在转写音频（共 ${tasks.length} 个分段）…`,
-          `0 / ${tasks.length}`
+          `0 / ${tasks.length}`,
+          undefined,
+          { indeterminate: true, upstreamStage: 'waiting' }
         )
 
-        // Smooth monotonic progress ticker + live elapsed/retry feedback once ceiling is reached
+        // Cold-start indeterminate UX while completedChunks === 0, switching to smooth determinate progress once >= 1 chunk finishes
         const asrTicker = setInterval(() => {
           if (controller.signal.aborted) return
           const now = Date.now()
+          const elapsedMs = now - lastChunkDoneAt
+          const elapsedSec = Math.max(1, Math.floor(elapsedMs / 1000))
+
+          if (completedChunks === 0) {
+            if (now - lastStatusOrWaitEmitAt < this.asrWaitEmitThrottleMs) {
+              return
+            }
+            if (latestStatusMsg) {
+              lastStatusOrWaitEmitAt = now
+              const msg = formatSyncStatusMessage(
+                latestStatusMsg,
+                completedChunks,
+                tasks.length,
+                config.locale,
+                elapsedMs >= waitThresholdMs ? elapsedSec : undefined
+              )
+              this.emitProgress(
+                meetingId,
+                jobId,
+                'transcribing',
+                currentProgress,
+                msg,
+                `0 / ${tasks.length}`,
+                undefined,
+                { indeterminate: true, upstreamStage: 'waiting' }
+              )
+            } else if (elapsedMs >= waitThresholdMs) {
+              lastStatusOrWaitEmitAt = now
+              const msg = isEn
+                ? `Waiting for first server response (model loading/switching may take 20–40s, ${elapsedSec}s elapsed)…`
+                : `正在等待服务端首段响应（若模型正在加载/切换，首次可能需 20–40 秒，已等待 ${elapsedSec}s）…`
+              this.emitProgress(
+                meetingId,
+                jobId,
+                'transcribing',
+                currentProgress,
+                msg,
+                `0 / ${tasks.length}`,
+                undefined,
+                { indeterminate: true, upstreamStage: 'waiting' }
+              )
+            }
+            return
+          }
+
           const nextMilestone = Math.min(
             81,
             Math.round(syncStartPct + ((completedChunks + 0.85) / tasks.length) * syncSpanPct)
           )
-          const elapsedMs = now - lastChunkDoneAt
-          const elapsedSec = Math.max(1, Math.floor(elapsedMs / 1000))
 
           if (currentProgress < nextMilestone) {
             currentProgress++
@@ -1505,7 +1693,9 @@ export class PipelineManager extends EventEmitter {
               'transcribing',
               currentProgress,
               msg,
-              `${completedChunks} / ${tasks.length}`
+              `${completedChunks} / ${tasks.length}`,
+              undefined,
+              { indeterminate: false, upstreamStage: 'transcribing' }
             )
             return
           }
@@ -1529,7 +1719,9 @@ export class PipelineManager extends EventEmitter {
               'transcribing',
               currentProgress,
               msg,
-              `${completedChunks} / ${tasks.length}`
+              `${completedChunks} / ${tasks.length}`,
+              undefined,
+              { indeterminate: false, upstreamStage: 'transcribing' }
             )
           } else if (elapsedMs >= waitThresholdMs) {
             lastStatusOrWaitEmitAt = now
@@ -1542,7 +1734,9 @@ export class PipelineManager extends EventEmitter {
               'transcribing',
               currentProgress,
               msg,
-              `${completedChunks} / ${tasks.length}`
+              `${completedChunks} / ${tasks.length}`,
+              undefined,
+              { indeterminate: false, upstreamStage: 'transcribing' }
             )
           }
         }, this.asrTickerIntervalMs)
@@ -1595,10 +1789,12 @@ export class PipelineManager extends EventEmitter {
                   locale: config.locale,
                   signal: workerSignal,
                   onRateLimit: (retryAfterMs) => adaptivePool.onRateLimit(retryAfterMs),
+                  waitForCooldown: (sig) => adaptivePool.waitForCooldown(sig),
                   onStatus: (statusInfo) => {
                     if (workerSignal.aborted) return
                     latestStatusMsg = statusInfo.message
                     lastStatusOrWaitEmitAt = Date.now()
+                    const waitingFirst = completedChunks === 0
                     this.emitProgress(
                       meetingId,
                       jobId,
@@ -1610,7 +1806,12 @@ export class PipelineManager extends EventEmitter {
                         tasks.length,
                         config.locale
                       ),
-                      `${completedChunks} / ${tasks.length}`
+                      `${completedChunks} / ${tasks.length}`,
+                      undefined,
+                      {
+                        indeterminate: waitingFirst,
+                        upstreamStage: waitingFirst ? 'waiting' : 'transcribing'
+                      }
                     )
                   },
                   sourceFilePath: task.sourceFilePath,
@@ -1659,7 +1860,9 @@ export class PipelineManager extends EventEmitter {
                   isEn
                     ? `Transcribing audio chunks (${completedChunks}/${tasks.length})…`
                     : `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
-                  effectiveChunk.fileName
+                  effectiveChunk.fileName,
+                  undefined,
+                  { indeterminate: false, upstreamStage: 'transcribing' }
                 )
               }
               return segs
@@ -2558,7 +2761,8 @@ export class PipelineManager extends EventEmitter {
     progress: number,
     message: string,
     detail?: string,
-    error?: string
+    error?: string,
+    extra?: { indeterminate?: boolean; upstreamStage?: string }
   ): void {
     const active = this.activeJobs.get(meetingId)
     if (stage !== 'done' && stage !== 'error') {
@@ -2567,8 +2771,10 @@ export class PipelineManager extends EventEmitter {
       }
     }
     const safeProgress = Math.min(100, Math.max(0, Math.round(progress)))
+    const indeterminate = extra?.indeterminate
+    const upstreamStage = extra?.upstreamStage
     if (stage !== 'done' && stage !== 'error') {
-      const dedupKey = `${jobId}|${stage}|${safeProgress}|${message}|${detail ?? ''}|${error ?? ''}`
+      const dedupKey = `${jobId}|${stage}|${safeProgress}|${indeterminate ? '1' : '0'}|${upstreamStage ?? ''}|${message}|${detail ?? ''}|${error ?? ''}`
       if (this.lastProgressKeys.get(meetingId) === dedupKey) {
         return
       }
@@ -2584,7 +2790,9 @@ export class PipelineManager extends EventEmitter {
       progress: safeProgress,
       message,
       detail,
-      error
+      error,
+      ...(indeterminate !== undefined ? { indeterminate } : {}),
+      ...(upstreamStage !== undefined ? { upstreamStage } : {})
     }
     this.emit('progress', event)
   }

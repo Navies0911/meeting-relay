@@ -465,6 +465,10 @@ export interface PipelineProgressEvent {
   message: string
   detail?: string
   error?: string
+  /** True during indeterminate phases (queued, converting, diarizing, async progress === 0, or waiting for first sync chunk) where UI should display a spinner + stage text without a fake %. */
+  indeterminate?: boolean
+  /** Optional normalized stage key (e.g. 'queued' | 'converting' | 'diarizing' | 'transcribing' | 'waiting') so UI can show stage-specific headlines. */
+  upstreamStage?: string
 }
 
 export interface AudioDecodeRequest {

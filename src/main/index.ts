@@ -92,6 +92,7 @@ const startHidden = process.argv.includes('--hidden')
 let mainWindow: BrowserWindow | null = null
 let isQuitting = false
 let isRelaunchingForUpgrade = false
+let hasShownUpgradeFocusNotice = false
 let shutdownPromise: Promise<void> | null = null
 let shutdownCompleted = false
 
@@ -482,6 +483,34 @@ function createMainWindow(config: AppConfig): BrowserWindow {
       mainWindow = null
     }
   })
+
+  if (process.platform === 'linux') {
+    win.on('focus', () => {
+      if (hasShownUpgradeFocusNotice || isRelaunchingForUpgrade) {
+        return
+      }
+      if (!isRunningBinaryUpgraded()) {
+        return
+      }
+      hasShownUpgradeFocusNotice = true
+      const isEn = configStore?.get().locale === 'en-US'
+      console.info(
+        '[meeting-relay:upgrade]',
+        `Detected upgraded binary on window focus (running v${app.getVersion()}); showing restart reminder.`
+      )
+      showOsNotification({
+        title: 'Meeting Relay',
+        body: isEn
+          ? 'A newer version of Meeting Relay was installed on disk. Please restart from the tray when idle to apply the update.'
+          : '检测到磁盘已安装新版本 Meeting Relay，请在空闲时从托盘退出并重启以生效。',
+        onClick: () => {
+          if (!handleUpgradedBinaryIfNeeded('tray-open')) {
+            showAndFocusMainWindow()
+          }
+        }
+      })
+    })
+  }
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) {

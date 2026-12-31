@@ -36,9 +36,15 @@ import {
   type FetchLike
 } from './index'
 import {
+  DEFAULT_ASYNC_MAX_PREPROCESSING_STALL_WAIT_MS,
+  DEFAULT_ASYNC_MAX_STALL_WAIT_MS,
+  DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS,
+  DEFAULT_ASYNC_POLL_INITIAL_MS,
+  DEFAULT_ASYNC_POLL_MAX_MS,
   computeAdaptiveSyncTimeoutMs,
   formatDiarizedSpeaker,
   inferAsrProtocol,
+  isFatalQuota429,
   isPrivateOrLanEndpointUrl,
   resolveAsyncMeetingStatusEndpoint,
   resolveAsyncMeetingsTranscribeEndpoint,
@@ -1296,7 +1302,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     db.close()
   })
 
-  it('protects slow response.text() body reads under timeoutMs and caps TimeoutError retries at 1', async () => {
+  it('protects slow response.text() body reads under timeoutMs and caps TimeoutError retries at 2', async () => {
     let attempts = 0
     const slowBodyFetch: FetchLike = async () => {
       attempts++
@@ -1329,45 +1335,48 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
           model: 'Qwen3-ASR-1.7B',
           apiKey: 'sk-test',
           timeoutMs: 60,
-          maxRetries: 3
+          maxRetries: 5
         }
       )
     ).rejects.toThrow(/timed out/i)
 
     const elapsedMs = Date.now() - startedAt
-    // TimeoutError retries at most 1 time (2 total attempts, NOT 3)
-    expect(attempts).toBe(2)
+    // TimeoutError retries at most 2 times (3 total attempts, even when maxRetries=5)
+    expect(attempts).toBe(3)
     expect(elapsedMs).toBeLessThan(2000)
   })
 
-  it('preserves upstream detail on HTTP 401/403/404/429 and applies true AIMD concurrency (LAN 3..4, cloud 3..4, public custom 2..3, 429 -> 1 -> recovery)', async () => {
-    // 1. Unit-test AIMD controller rules
-    // Public custom gateway (e.g. api.io-ai.tech): initial=2, max=3, drops to 1 on 429, recovers cleanly
+  it('preserves upstream detail on HTTP 401/403/404/429 and applies warmup-safe AIMD concurrency (custom WAN 1..2 & 429 lock, LAN 1->3->4 warmup, cloud 3..4)', async () => {
+    // 1. Unit-test warmup-safe AIMD controller rules
+    // Public custom WAN gateway (e.g. api.io-ai.tech): starts conservatively at 1, max 2 after 3 successes,
+    // and permanently locks maxLimit = 1 for the job on ANY HTTP 429!
     const customAuto = createAdaptiveConcurrencyController({
       configuredConcurrency: 0,
       provider: 'custom',
       baseUrl: 'https://api.io-ai.tech/v1'
     })
-    expect(customAuto.getInitialLimit()).toBe(2)
-    expect(customAuto.getMaxLimit()).toBe(3)
-    expect(customAuto.getLimit()).toBe(2)
-    customAuto.onRateLimit(10)
-    expect(customAuto.getLimit()).toBe(1) // immediately drops to 1 on 429
+    expect(customAuto.getInitialLimit()).toBe(1)
+    expect(customAuto.getMaxLimit()).toBe(2)
+    expect(customAuto.getLimit()).toBe(1)
     customAuto.onSuccess()
     customAuto.onSuccess()
     expect(customAuto.getLimit()).toBe(1)
-    customAuto.onSuccess() // 3rd consecutive clean success -> recovers 1 -> 2
+    customAuto.onSuccess() // 3rd consecutive clean success -> ramps 1 -> 2
     expect(customAuto.getLimit()).toBe(2)
     customAuto.onSuccess()
     customAuto.onSuccess()
-    customAuto.onSuccess() // 3 more -> ramps up 2 -> 3 (cap)
-    expect(customAuto.getLimit()).toBe(3)
     customAuto.onSuccess()
-    customAuto.onSuccess()
-    customAuto.onSuccess()
-    expect(customAuto.getLimit()).toBe(3) // capped at 3
+    expect(customAuto.getLimit()).toBe(2) // capped at 2
+    customAuto.onRateLimit(10)
+    expect(customAuto.getLimit()).toBe(1) // immediately drops to 1 on 429
+    expect(customAuto.getMaxLimit()).toBe(1) // permanently locked at 1 for the rest of the job
+    for (let i = 0; i < 6; i++) {
+      customAuto.onSuccess()
+    }
+    expect(customAuto.getLimit()).toBe(1)
 
-    // Local / LAN private IP (e.g. 192.168.1.18, localhost, 10.x.x.x, 172.16-31.x.x): initial=3, max=4
+    // Local / LAN private IP (e.g. 192.168.1.18, localhost, 10.x.x.x, 172.16-31.x.x):
+    // starts with 1 warmup chunk, jumps immediately to 3 on first success, and up to 4 after 3 more successes!
     for (const lanUrl of [
       'http://192.168.1.18:8001/v1',
       'http://localhost:8080/v1',
@@ -1380,12 +1389,19 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
         provider: 'custom',
         baseUrl: lanUrl
       })
-      expect(lanAuto.getInitialLimit()).toBe(3)
+      expect(lanAuto.getInitialLimit()).toBe(1)
       expect(lanAuto.getMaxLimit()).toBe(4)
+      expect(lanAuto.getLimit()).toBe(1)
+      lanAuto.onSuccess() // chunk 1 warm -> jump immediately to 3
       expect(lanAuto.getLimit()).toBe(3)
+      lanAuto.onSuccess()
+      lanAuto.onSuccess()
+      expect(lanAuto.getLimit()).toBe(3)
+      lanAuto.onSuccess() // 3 more successes -> 4
+      expect(lanAuto.getLimit()).toBe(4)
     }
 
-    // High-concurrency cloud presets: initial=3, max=4
+    // High-concurrency cloud presets: initial=3, max=4, AIMD recovery after 429
     const cloudAuto = createAdaptiveConcurrencyController({
       configuredConcurrency: 0,
       provider: 'openai-whisper',
@@ -1413,6 +1429,23 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     cloudAuto.onSuccess()
     cloudAuto.onSuccess()
     expect(cloudAuto.getLimit()).toBe(4) // capped at 4
+
+    // Explicit configured concurrency > 0 honors cap, AND on 429 still drops and locks maxLimit = 1!
+    const explicitTwo = createAdaptiveConcurrencyController({
+      configuredConcurrency: 2,
+      provider: 'custom',
+      baseUrl: 'https://api.io-ai.tech/v1'
+    })
+    expect(explicitTwo.getInitialLimit()).toBe(2)
+    expect(explicitTwo.getMaxLimit()).toBe(2)
+    expect(explicitTwo.getLimit()).toBe(2)
+    explicitTwo.onRateLimit(10)
+    expect(explicitTwo.getLimit()).toBe(1)
+    expect(explicitTwo.getMaxLimit()).toBe(1)
+    explicitTwo.onSuccess()
+    explicitTwo.onSuccess()
+    explicitTwo.onSuccess()
+    expect(explicitTwo.getLimit()).toBe(1)
 
     // Explicit configured concurrency = 1 stays strictly at 1
     const explicitOne = createAdaptiveConcurrencyController({
@@ -2562,14 +2595,15 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       expect(isPrivateOrLanEndpointUrl(wanUrl), `expected WAN: ${wanUrl}`).toBe(false)
     }
 
-    // 2. computeAdaptiveSyncTimeoutMs: floor 45s, proportional in between, cap 90s
-    expect(computeAdaptiveSyncTimeoutMs(0)).toBe(45_000)
-    expect(computeAdaptiveSyncTimeoutMs(10)).toBe(45_000)
-    expect(computeAdaptiveSyncTimeoutMs(45)).toBe(45_000)
-    expect(computeAdaptiveSyncTimeoutMs(60)).toBe(60_000)
-    expect(computeAdaptiveSyncTimeoutMs(85)).toBe(85_000)
-    expect(computeAdaptiveSyncTimeoutMs(90)).toBe(90_000)
-    expect(computeAdaptiveSyncTimeoutMs(180)).toBe(90_000)
+    // 2. computeAdaptiveSyncTimeoutMs: floor 120s, proportional in between (1.5x), cap 180s
+    expect(computeAdaptiveSyncTimeoutMs(0)).toBe(120_000)
+    expect(computeAdaptiveSyncTimeoutMs(10)).toBe(120_000)
+    expect(computeAdaptiveSyncTimeoutMs(45)).toBe(120_000)
+    expect(computeAdaptiveSyncTimeoutMs(80)).toBe(120_000)
+    expect(computeAdaptiveSyncTimeoutMs(90)).toBe(135_000)
+    expect(computeAdaptiveSyncTimeoutMs(100)).toBe(150_000)
+    expect(computeAdaptiveSyncTimeoutMs(120)).toBe(180_000)
+    expect(computeAdaptiveSyncTimeoutMs(180)).toBe(180_000)
 
     // 3. Clear timeout diagnostic includes chunk filename & elapsed seconds
     const timeoutClient = new AsrClient({
@@ -3126,16 +3160,31 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       })
       slowMgr.onProgress((evt) => {
         waitEvents.push(evt)
-        if (evt.message.includes('正在等待服务端响应')) {
+        if (evt.message.includes('正在等待服务端首段响应')) {
           resolveWaitObserved()
         }
       })
       await slowMgr.transcribe({ meetingId: multiChunkMeeting.id })
 
       expect(
-        waitEvents.some((e) => e.message.includes('正在等待服务端响应') && /分段 0\/\d+/.test(e.message))
+        waitEvents.some(
+          (e) =>
+            e.indeterminate === true &&
+            e.upstreamStage === 'waiting' &&
+            e.message.includes('正在等待服务端首段响应')
+        )
       ).toBe(true)
-      // Verify no two consecutive non-terminal events have identical (stage, progress, message, detail)
+      // Once chunk 1 finishes, switches cleanly to determinate transcribing with real %
+      expect(
+        waitEvents.some(
+          (e) =>
+            e.stage === 'transcribing' &&
+            e.indeterminate === false &&
+            e.upstreamStage === 'transcribing' &&
+            e.progress > 18
+        )
+      ).toBe(true)
+      // Verify no two consecutive non-terminal events have identical payload
       for (let i = 1; i < waitEvents.length; i++) {
         const a = waitEvents[i - 1]
         const b = waitEvents[i]
@@ -3143,6 +3192,8 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
           const same =
             a.stage === b.stage &&
             a.progress === b.progress &&
+            a.indeterminate === b.indeterminate &&
+            a.upstreamStage === b.upstreamStage &&
             a.message === b.message &&
             a.detail === b.detail
           expect(same).toBe(false)
@@ -3190,7 +3241,14 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     }
   })
 
-  it('uses stage fallback progress when async upstream reports progress: 0 and displays live elapsed wait', async () => {
+  it('emits indeterminate stage-driven preprocessing UI without fake % during async progress: 0, switches to real % once progress > 0, handles SUCCESS/nested data, and aligns 10-15s poll defaults', async () => {
+    // 1. Verify upstream-aligned async default constants (10-15s polling, 60m total, 15m/30m stall guard)
+    expect(DEFAULT_ASYNC_POLL_INITIAL_MS).toBe(10_000)
+    expect(DEFAULT_ASYNC_POLL_MAX_MS).toBe(15_000)
+    expect(DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS).toBe(60 * 60_000)
+    expect(DEFAULT_ASYNC_MAX_STALL_WAIT_MS).toBe(15 * 60_000)
+    expect(DEFAULT_ASYNC_MAX_PREPROCESSING_STALL_WAIT_MS).toBe(30 * 60_000)
+
     const root = makeTempDir('meeting-relay-async-zero-')
     const configStore = new ConfigStore({ dataRoot: root })
     configStore.update({
@@ -3213,7 +3271,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     const templates = new TemplateService(db)
 
     const meeting = repo.createMeeting({
-      title: 'Async Zero Progress Fallback Test',
+      title: 'Async Indeterminate Preprocessing Test',
       appId: 'manual',
       appName: '导入音频',
       status: 'recorded'
@@ -3252,23 +3310,38 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
           if (safetyTimer) clearTimeout(safetyTimer)
         }
         return new Response(
-          JSON.stringify({ job_id: 'job_zero_1', status: 'processing', stage: 'diarizing', progress: 0 }),
+          JSON.stringify({ job_id: 'job_zero_1', status: 'running', stage: 'converting', progress: 0 }),
           { status: 200 }
         )
       }
       if (polls === 2) {
         return new Response(
-          JSON.stringify({ job_id: 'job_zero_1', status: 'processing', stage: 'transcribing', progress: 0 }),
+          JSON.stringify({
+            job_id: 'job_zero_1',
+            data: { status: 'running', stage: 'diarizing', progress: 0 }
+          }),
+          { status: 200 }
+        )
+      }
+      if (polls === 3) {
+        return new Response(
+          JSON.stringify({ job_id: 'job_zero_1', status: 'running', stage: 'transcribing', progress: 0 }),
+          { status: 200 }
+        )
+      }
+      if (polls === 4) {
+        return new Response(
+          JSON.stringify({ job_id: 'job_zero_1', status: 'running', stage: 'transcribing', progress: 0.5 }),
           { status: 200 }
         )
       }
       return new Response(
         JSON.stringify({
           job_id: 'job_zero_1',
-          status: 'completed',
+          status: 'SUCCESS',
           stage: 'done',
           progress: 1,
-          result: { segments: [{ start: 0.1, end: 1.5, text: '异步进度回退成功' }] }
+          result: { segments: [{ start: 0.1, end: 1.5, text: '异步 SUCCESS 状态解析成功' }] }
         }),
         { status: 200 }
       )
@@ -3297,18 +3370,504 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
 
     const detail = await mgr.transcribe({ meetingId: meeting.id })
     expect(detail.status).toBe('transcribed')
-    expect(detail.segments[0].text).toBe('异步进度回退成功')
+    expect(detail.segments[0].text).toBe('异步 SUCCESS 状态解析成功')
 
-    // Even though upstream returned progress: 0 at every intermediate stage,
-    // stage fallback advances progress well beyond 16% (queued=19%, diarizing=39%, transcribing=59%)!
-    const queuedEvt = events.find((e) => e.detail === 'queued')
-    const diarizingEvt = events.find((e) => e.detail === 'diarizing')
-    const transcribingEvt = events.find((e) => e.detail === 'transcribing')
-    expect(queuedEvt?.progress).toBeGreaterThan(16)
-    expect(diarizingEvt?.progress).toBeGreaterThan(queuedEvt?.progress ?? 0)
-    expect(transcribingEvt?.progress).toBeGreaterThan(diarizingEvt?.progress ?? 0)
+    // Every preprocessing phase with progress === 0 MUST emit indeterminate: true + accurate upstreamStage and NO fake %
+    const queuedEvt = events.find((e) => e.upstreamStage === 'queued')
+    const convertingEvt = events.find((e) => e.upstreamStage === 'converting')
+    const diarizingEvt = events.find((e) => e.upstreamStage === 'diarizing')
+    const transcribingZeroEvt = events.find(
+      (e) => e.upstreamStage === 'transcribing' && e.indeterminate === true
+    )
+    const transcribingRealEvt = events.find(
+      (e) => e.upstreamStage === 'transcribing' && e.indeterminate === false
+    )
+
+    expect(queuedEvt?.indeterminate).toBe(true)
+    expect(queuedEvt?.progress).toBe(16)
+    expect(convertingEvt?.indeterminate).toBe(true)
+    expect(convertingEvt?.progress).toBe(16)
+    expect(convertingEvt?.message).toContain('服务端正在解码音频')
+    expect(diarizingEvt?.indeterminate).toBe(true)
+    expect(diarizingEvt?.progress).toBe(16)
+    expect(diarizingEvt?.message).toContain('服务端正在分离说话人')
+    expect(transcribingZeroEvt?.indeterminate).toBe(true)
+    expect(transcribingZeroEvt?.progress).toBe(16)
+    expect(transcribingZeroEvt?.message).toContain('等待首批切片完成')
+
+    // Once upstream progress > 0 (0.5), switches cleanly to indeterminate: false and real % = round(16 + 0.5*66) = 49
+    expect(transcribingRealEvt?.indeterminate).toBe(false)
+    expect(transcribingRealEvt?.progress).toBe(49)
+
     // Live elapsed-wait message was emitted while queued
-    expect(events.some((e) => e.message.includes('服务端排队中（已等待'))).toBe(true)
+    expect(events.some((e) => e.message.includes('服务端排队中（已等待') && e.indeterminate === true)).toBe(
+      true
+    )
+
+    // 2. Verify WAN async upload compresses >2MB WAV to MP3 (and skips compression on LAN)
+    const bigMeeting = repo.createMeeting({
+      title: 'WAN Async WAV Compression Test',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    // 70s WAV (~2.24 MB > 2 MB threshold)
+    writeFileSync(
+      join(bigMeeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(70, 16000, 0.2), 16000, 1)
+    )
+    repo.refreshAudioMetadata(bigMeeting.id)
+
+    let asyncCompressorCalls = 0
+    const uploadedAsyncFiles: Array<{ name: string; type: string; size: number }> = []
+    const wanAsyncMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asyncPollInitialDelayMs: 2,
+      asyncPollMaxDelayMs: 4,
+      wanChunkCompressor: async (wavBuf) => {
+        asyncCompressorCalls++
+        expect(wavBuf.length).toBeGreaterThan(2 * 1024 * 1024)
+        return Buffer.alloc(400 * 1024, 0x22)
+      },
+      asrClient: new AsrClient({
+        fetchImpl: async (_url, init) => {
+          const form = init?.body as FormData
+          const file = form.get('file') as unknown as { name: string; type: string; size: number }
+          uploadedAsyncFiles.push({ name: file.name, type: file.type, size: file.size })
+          return new Response(
+            JSON.stringify({
+              data: {
+                status: 'SUCCESS',
+                result: { segments: [{ start: 0, end: 2.0, text: 'WAN 异步压缩上传成功' }] }
+              }
+            }),
+            { status: 200 }
+          )
+        },
+        baseRetryDelayMs: 1
+      })
+    })
+    const wanAsyncRes = await wanAsyncMgr.transcribe({ meetingId: bigMeeting.id })
+    expect(asyncCompressorCalls).toBe(1)
+    expect(uploadedAsyncFiles).toEqual([
+      { name: 'system.mp3', type: 'audio/mpeg', size: 400 * 1024 }
+    ])
+    expect(wanAsyncRes.segments[0].text).toBe('WAN 异步压缩上传成功')
+
+    db.close()
+  })
+
+  it('retries transient HTTP 429 ASR-is-busy (>3 times) with shared cooldown & locks maxLimit=1, while failing fast on fatal billing/quota 429', async () => {
+    // 1. Unit check isFatalQuota429 classification
+    expect(isFatalQuota429('ASR is busy; retry later')).toBe(false)
+    expect(isFatalQuota429('Rate limit exceeded, try again later')).toBe(false)
+    expect(isFatalQuota429('Too many requests')).toBe(false)
+    expect(isFatalQuota429('Service overloaded, busy right now')).toBe(false)
+    expect(isFatalQuota429('insufficient_quota')).toBe(true)
+    expect(isFatalQuota429('quota_exceeded')).toBe(true)
+    expect(isFatalQuota429('You exceeded your current quota, please check your plan and billing details.')).toBe(
+      true
+    )
+    expect(isFatalQuota429('用户余额不足，请及时充值')).toBe(true)
+    expect(isFatalQuota429('令牌额度不足')).toBe(true)
+    expect(isFatalQuota429('本月配额已用尽')).toBe(true)
+
+    // 2. Fatal billing 429 MUST fail fast on attempt 1 (zero retries)
+    for (const fatalBody of [
+      { error: { message: 'insufficient_quota: billing balance depleted' } },
+      { error: { message: '账户余额不足，请充值' } }
+    ]) {
+      let fatalAttempts = 0
+      const fatalClient = new AsrClient({
+        fetchImpl: async () => {
+          fatalAttempts++
+          return new Response(JSON.stringify(fatalBody), { status: 429 })
+        },
+        baseRetryDelayMs: 1
+      })
+      await expect(
+        fatalClient.transcribeChunk(
+          {
+            index: 0,
+            buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+            fileName: 'c.wav',
+            mimeType: 'audio/wav',
+            offsetSec: 0,
+            durationSec: 1,
+            rms: 0.2
+          },
+          'system',
+          {
+            protocol: 'openai',
+            baseUrl: 'https://api.io-ai.tech/v1',
+            model: 'Qwen3-ASR-1.7B',
+            apiKey: 'sk-test'
+          }
+        )
+      ).rejects.toThrow(/HTTP 429/)
+      expect(fatalAttempts).toBe(1)
+    }
+
+    // 3. Transient 429 ("ASR is busy; retry later"): 5 busy responses then 200 succeeds, awaits waitForCooldown, emits onStatus
+    let busyCalls = 0
+    let cooldownWaits = 0
+    const rateLimitCallbacks: number[] = []
+    const statusUpdates: AsrStatusUpdate[] = []
+    const busyClient = new AsrClient({
+      fetchImpl: async () => {
+        busyCalls++
+        if (busyCalls <= 5) {
+          return new Response(
+            JSON.stringify({ error: { message: 'ASR is busy; retry later' } }),
+            { status: 429 }
+          )
+        }
+        return new Response(JSON.stringify({ text: '第6次尝试成功' }), { status: 200 })
+      },
+      baseRetryDelayMs: 1
+    })
+
+    const busySegs = await busyClient.transcribeChunk(
+      {
+        index: 0,
+        buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+        fileName: 'system-chunk-002.mp3',
+        mimeType: 'audio/mpeg',
+        offsetSec: 0,
+        durationSec: 1,
+        rms: 0.2
+      },
+      'system',
+      {
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        apiKey: 'sk-test',
+        locale: 'zh-CN',
+        onRateLimit: (waitMs) => rateLimitCallbacks.push(waitMs),
+        waitForCooldown: async () => {
+          cooldownWaits++
+        },
+        onStatus: (info) => statusUpdates.push(info)
+      }
+    )
+    expect(busyCalls).toBe(6)
+    expect(rateLimitCallbacks).toHaveLength(5)
+    expect(cooldownWaits).toBe(5)
+    expect(
+      statusUpdates.some(
+        (s) =>
+          s.phase === 'retrying' &&
+          s.statusCode === 429 &&
+          s.attempt === 5 &&
+          s.maxAttempts === 8 &&
+          s.message.includes('服务端繁忙 (HTTP 429)')
+      )
+    ).toBe(true)
+    expect(busySegs[0].text).toBe('第6次尝试成功')
+
+    // 4. End-to-end PipelineManager with explicit concurrency: 2 on custom WAN hitting 429 busy -> locks to 1 and SUCCEEDS!
+    const root = makeTempDir('meeting-relay-busy429-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'https://api.io-ai.tech/v1',
+        model: 'Qwen3-ASR-1.7B',
+        chunkSeconds: 20,
+        asyncMode: 'off',
+        concurrency: 2
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-ioai')
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: 'Busy 429 Serialization Test',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    // 95s WAV at 20s chunks -> 5 chunks
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(95, 16000, 0.25), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let inFlight = 0
+    let busyReturned = 0
+    let maxConcurrentAfterLock = 0
+    let completedCount = 0
+    const singleSlotGpuFetch: FetchLike = async () => {
+      inFlight++
+      if (inFlight > 1 || busyReturned < 4) {
+        busyReturned++
+        inFlight--
+        return new Response(
+          JSON.stringify({ error: { message: 'ASR is busy; retry later' } }),
+          { status: 429 }
+        )
+      }
+      if (completedCount >= 2 && inFlight > maxConcurrentAfterLock) {
+        maxConcurrentAfterLock = inFlight
+      }
+      await new Promise((r) => setTimeout(r, 2))
+      inFlight--
+      completedCount++
+      return new Response(JSON.stringify({ text: `单卡串行成功-${completedCount}` }), { status: 200 })
+    }
+
+    const busyMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      wanChunkCompressor: async () => null,
+      asrClient: new AsrClient({ fetchImpl: singleSlotGpuFetch, baseRetryDelayMs: 1 })
+    })
+    const busyDetail = await busyMgr.transcribe({ meetingId: meeting.id })
+    expect(busyDetail.status).toBe('transcribed')
+    expect(busyDetail.segments.length).toBeGreaterThanOrEqual(5)
+    expect(busyReturned).toBeGreaterThanOrEqual(4)
+    expect(maxConcurrentAfterLock).toBe(1)
+
+    db.close()
+  })
+
+  it('warms up LAN private IP (192.168.1.18) with 1 chunk, then immediately jumps to 3 concurrent chunks once chunk 1 succeeds', async () => {
+    const root = makeTempDir('meeting-relay-lan-warmup-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    configStore.update({
+      asr: {
+        provider: 'custom',
+        protocol: 'openai',
+        baseUrl: 'http://192.168.1.18:8001/v1',
+        model: 'qwen3-asr-1.7b',
+        chunkSeconds: 20,
+        asyncMode: 'off',
+        concurrency: 0
+      },
+      ai: { autoSummarize: false }
+    })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    secretStore.set('asrApiKey', 'sk-lan')
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const meeting = repo.createMeeting({
+      title: 'LAN Warmup Concurrency Test',
+      appId: 'manual',
+      appName: '导入音频',
+      status: 'recorded'
+    })
+    // 115s WAV at 20s chunks -> 6 chunks
+    writeFileSync(
+      join(meeting.dirPath, 'system.wav'),
+      encodeWavPcm16(makeToneSamples(115, 16000, 0.25), 16000, 1)
+    )
+    repo.refreshAudioMetadata(meeting.id)
+
+    let inFlight = 0
+    let maxInFlightDuringChunk1 = 0
+    let maxInFlightAfterChunk1 = 0
+    let chunk1Completed = false
+    let warmWaveCount = 0
+    let callSeq = 0
+
+    let releaseWarmWave!: () => void
+    const warmWaveGate = new Promise<void>((resolve) => {
+      releaseWarmWave = resolve
+    })
+
+    const lanWarmupFetch: FetchLike = async () => {
+      const seq = ++callSeq
+      inFlight++
+      if (!chunk1Completed) {
+        maxInFlightDuringChunk1 = Math.max(maxInFlightDuringChunk1, inFlight)
+        // Yield several microtask/macrotask ticks to prove NO 2nd chunk launches while chunk 1 is still warming up
+        await Promise.resolve()
+        await new Promise((r) => setTimeout(r, 15))
+        maxInFlightDuringChunk1 = Math.max(maxInFlightDuringChunk1, inFlight)
+        inFlight--
+        chunk1Completed = true
+        return new Response(JSON.stringify({ text: 'chunk-1-warm' }), { status: 200 })
+      }
+
+      // After chunk 1 finishes, deterministic barrier waits for all 3 concurrent chunks to arrive together!
+      warmWaveCount++
+      maxInFlightAfterChunk1 = Math.max(maxInFlightAfterChunk1, inFlight)
+      if (warmWaveCount >= 3) {
+        releaseWarmWave()
+      } else {
+        let safetyTimer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([
+            warmWaveGate,
+            new Promise<void>((r) => {
+              safetyTimer = setTimeout(r, 2000)
+            })
+          ])
+        } finally {
+          if (safetyTimer) clearTimeout(safetyTimer)
+        }
+      }
+      maxInFlightAfterChunk1 = Math.max(maxInFlightAfterChunk1, inFlight)
+      inFlight--
+      return new Response(JSON.stringify({ text: `chunk-${seq}` }), { status: 200 })
+    }
+
+    const mgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: new AsrClient({ fetchImpl: lanWarmupFetch, baseRetryDelayMs: 1 })
+    })
+
+    const detail = await mgr.transcribe({ meetingId: meeting.id })
+    expect(detail.status).toBe('transcribed')
+    expect(detail.segments.length).toBeGreaterThanOrEqual(6)
+    expect(maxInFlightDuringChunk1).toBe(1)
+    expect(maxInFlightAfterChunk1).toBeGreaterThanOrEqual(3)
+
+    db.close()
+  })
+
+  it('unwraps error.cause.code and target URL in network errors (never bare fetch failed) and clears capabilityCache cleanly', async () => {
+    const hostUnreachErr = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('connect EHOSTUNREACH 192.168.0.1:80'), {
+        code: 'EHOSTUNREACH'
+      })
+    })
+    const netErrClient = new AsrClient({
+      fetchImpl: async () => {
+        throw hostUnreachErr
+      },
+      baseRetryDelayMs: 1
+    })
+
+    // 1. transcribeChunk unwraps cause + includes safe target URL (stripped of query/auth)
+    await expect(
+      netErrClient.transcribeChunk(
+        {
+          index: 0,
+          buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+          fileName: 'mic-chunk-001.wav',
+          mimeType: 'audio/wav',
+          offsetSec: 0,
+          durationSec: 1,
+          rms: 0.2
+        },
+        'mic',
+        {
+          protocol: 'openai',
+          baseUrl: 'http://user:secret@192.168.0.1/v1',
+          model: 'qwen3-asr-1.7b',
+          maxRetries: 1
+        }
+      )
+    ).rejects.toThrow(/http:\/\/192\.168\.0\.1\/v1\/audio\/transcriptions.*EHOSTUNREACH/)
+
+    // Verify user:secret is never leaked in the thrown error message
+    try {
+      await netErrClient.transcribeChunk(
+        {
+          index: 0,
+          buffer: encodeWavPcm16(makeToneSamples(1, 16000, 0.2), 16000, 1),
+          fileName: 'mic-chunk-001.wav',
+          mimeType: 'audio/wav',
+          offsetSec: 0,
+          durationSec: 1,
+          rms: 0.2
+        },
+        'mic',
+        {
+          protocol: 'openai',
+          baseUrl: 'http://user:secret@192.168.0.1/v1',
+          model: 'qwen3-asr-1.7b',
+          maxRetries: 1
+        }
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      expect(msg).not.toBe('fetch failed')
+      expect(msg).not.toContain('user:secret')
+      expect(msg).toContain('http://192.168.0.1/v1/audio/transcriptions')
+      expect(msg).toContain('EHOSTUNREACH')
+    }
+
+    // 2. testAsrConnection & listModels also unwrap cause + safe URL
+    const testRes = await netErrClient.testAsrConnection({
+      protocol: 'openai',
+      baseUrl: 'http://192.168.0.1/v1',
+      model: 'qwen3-asr-1.7b'
+    })
+    expect(testRes.ok).toBe(false)
+    expect(testRes.message).toContain('http://192.168.0.1/v1/audio/transcriptions')
+    expect(testRes.message).toContain('EHOSTUNREACH')
+
+    const modelsRes = await netErrClient.listModels({
+      protocol: 'openai',
+      baseUrl: 'http://192.168.0.1/v1'
+    })
+    expect(modelsRes.ok).toBe(false)
+    expect(modelsRes.message).toContain('http://192.168.0.1/v1/models')
+    expect(modelsRes.message).toContain('EHOSTUNREACH')
+
+    // 3. clearCapabilityCache() & pipelineManager.clearAsrCapabilityCache() wipe cached capabilities cleanly
+    const root = makeTempDir('meeting-relay-cache-')
+    const configStore = new ConfigStore({ dataRoot: root })
+    const secretStore = new SecretStore({ dataRoot: root, safeStorage: null })
+    const db = new MeetingDatabase(join(root, 'meeting-relay.sqlite'))
+    const repo = new MeetingRepo(db, root)
+    const corpus = new CorpusService(db)
+    const templates = new TemplateService(db)
+
+    const cacheClient = new AsrClient({ baseRetryDelayMs: 1 })
+    cacheClient.updateCachedCapabilities('https://api.io-ai.tech/v1', 'Qwen3-ASR-1.7B', {
+      supportsAsyncMeetings: false,
+      supportsVerboseJson: false,
+      maxSyncChunkSec: 30
+    })
+    expect(
+      cacheClient.getCachedCapabilities('https://api.io-ai.tech/v1', 'Qwen3-ASR-1.7B')
+    ).toEqual({
+      supportsAsyncMeetings: false,
+      supportsVerboseJson: false,
+      maxSyncChunkSec: 30
+    })
+
+    const cacheMgr = new PipelineManager({
+      configStore,
+      secretStore,
+      meetingRepo: repo,
+      corpusService: corpus,
+      templateService: templates,
+      db,
+      asrClient: cacheClient
+    })
+    cacheMgr.clearAsrCapabilityCache()
+    expect(
+      cacheClient.getCachedCapabilities('https://api.io-ai.tech/v1', 'Qwen3-ASR-1.7B')
+    ).toBeUndefined()
 
     db.close()
   })

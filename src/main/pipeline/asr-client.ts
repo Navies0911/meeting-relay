@@ -92,6 +92,8 @@ export interface AsrRequestConfig {
   signal?: AbortSignal
   /** Invoked immediately on HTTP 429 so adaptive concurrency pools can throttle cleanly. */
   onRateLimit?: (retryAfterMs: number) => void
+  /** Optional shared cooldown waiter (e.g. from adaptive concurrency pool) to serialize retries after HTTP 429. */
+  waitForCooldown?: (signal: AbortSignal) => Promise<void>
   /** Invoked on retryable HTTP errors, timeout retries, 400/422 param downgrades, or 413 resplits. */
   onStatus?: (info: AsrStatusUpdate) => void
   /** Optional source file path for non-WAV 413 decode+resplit recovery. */
@@ -116,13 +118,13 @@ export interface AsyncMeetingTranscribeRequest extends AsrRequestConfig {
   track: AudioTrackType
   /** Optional context string (defaults to `prompt` when omitted). */
   context?: string
-  /** Initial polling delay in ms (default 2000). */
+  /** Initial polling delay in ms (default 10000). */
   pollInitialDelayMs?: number
-  /** Max polling delay in ms (default 4000). */
+  /** Max polling delay in ms (default 15000). */
   pollMaxDelayMs?: number
-  /** Max total async wait time in ms (default 45 minutes). */
+  /** Max total async wait time in ms (default 60 minutes). */
   maxTotalWaitMs?: number
-  /** Max stall time without status/stage/progress change in ms (default 8 minutes). */
+  /** Max stall time without status/stage/progress change in ms (default 15 minutes; 30 minutes during preprocessing). */
   maxStallWaitMs?: number
   /**
    * When true (e.g. `asyncMode === 'auto'`), submit-stage 413/400/422/5xx/network failures
@@ -222,28 +224,36 @@ interface OpenAiFormParams {
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
+const DEFAULT_BASE_RETRY_DELAY_MS = 800
 const DEFAULT_TIMEOUT_MS = 120_000
-const DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS = 45_000
+const DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS = 120_000
 const DEFAULT_ASYNC_SUBMIT_MAX_RETRIES = 2
-const DEFAULT_TEST_TIMEOUT_MS = 25_000
+const DEFAULT_TEST_TIMEOUT_MS = 60_000
 const DEFAULT_MODELS_TIMEOUT_MS = 20_000
 const DEFAULT_POLL_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RETRIES = 3
-const MAX_TIMEOUT_RETRIES = 1
+const MAX_TIMEOUT_RETRIES = 2
+const MAX_TRANSIENT_429_RETRIES = 8
+const TRANSIENT_429_BACKOFF_SCHEDULE_MS = [3_000, 5_000, 8_000, 12_000, 15_000, 15_000, 15_000, 15_000]
 const MAX_RETRY_AFTER_MS = 60_000
-const DEFAULT_ASYNC_POLL_INITIAL_MS = 2_000
-const DEFAULT_ASYNC_POLL_MAX_MS = 4_000
-const DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS = 45 * 60_000
-const DEFAULT_ASYNC_MAX_STALL_WAIT_MS = 8 * 60_000
+export const DEFAULT_ASYNC_POLL_INITIAL_MS = 10_000
+export const DEFAULT_ASYNC_POLL_MAX_MS = 15_000
+export const DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS = 60 * 60_000
+export const DEFAULT_ASYNC_MAX_STALL_WAIT_MS = 15 * 60_000
+export const DEFAULT_ASYNC_MAX_PREPROCESSING_STALL_WAIT_MS = 30 * 60_000
+const MAX_CONSECUTIVE_ASYNC_POLL_ERRORS = 8
 const MAX_RESPLIT_DEPTH = 3
 
+const TERMINAL_ASYNC_SUCCESS_STATUSES = new Set(['completed', 'success', 'succeeded', 'done'])
+const TERMINAL_ASYNC_FAILURE_STATUSES = new Set(['failed', 'error', 'canceled', 'cancelled'])
+
 /**
- * Computes an adaptive per-chunk timeout (45s..90s) for OpenAI sync `/v1/audio/transcriptions`
- * so dead upstreams fail with clear diagnostics instead of hanging silently for 4+ minutes.
+ * Computes an adaptive per-chunk timeout (120s..180s) for OpenAI sync `/v1/audio/transcriptions`
+ * so Single-GPU cold swaps (20-35s) and slow V100 chunks complete reliably without premature aborts.
  */
 export function computeAdaptiveSyncTimeoutMs(durationSec: number): number {
-  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 30
-  return Math.max(45_000, Math.min(90_000, Math.round(Math.max(30, safeDur) * 1_000)))
+  const safeDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 60
+  return Math.max(120_000, Math.min(180_000, Math.round(Math.max(60, safeDur) * 1_500)))
 }
 
 function isWhisperCppInferenceUrl(baseUrl: string): boolean {
@@ -501,8 +511,101 @@ function formatSafeEndpointForLog(endpoint: string): string {
     const parsed = new URL(endpoint)
     return `${parsed.origin}${parsed.pathname}`
   } catch {
-    return endpoint.split('?')[0] ?? endpoint
+    const withoutQuery = endpoint.split(/[?#]/)[0] ?? endpoint
+    return withoutQuery.replace(/\/\/[^/@]+@/, '//')
   }
+}
+
+export function extractNetworkErrorCauseDetail(error: unknown): string {
+  let code = ''
+  let causeMsg = ''
+  let topMsg = ''
+  const seen = new Set<unknown>()
+  let cur: unknown = error
+
+  for (let depth = 0; depth < 5 && cur !== undefined && cur !== null; depth++) {
+    if (seen.has(cur)) break
+    seen.add(cur)
+
+    if (typeof cur === 'object') {
+      const rec = cur as {
+        code?: unknown
+        message?: unknown
+        cause?: unknown
+        errors?: unknown[]
+      }
+      if (!code && typeof rec.code === 'string' && rec.code.trim()) {
+        code = rec.code.trim()
+      }
+      if (typeof rec.message === 'string' && rec.message.trim()) {
+        const msg = rec.message.trim()
+        if (depth === 0) {
+          topMsg = msg
+        } else if (msg.toLowerCase() !== 'fetch failed') {
+          causeMsg = msg
+        }
+      }
+      if (!code && Array.isArray(rec.errors)) {
+        for (const sub of rec.errors) {
+          if (sub && typeof sub === 'object') {
+            const subRec = sub as { code?: unknown; message?: unknown }
+            if (!code && typeof subRec.code === 'string' && subRec.code.trim()) {
+              code = subRec.code.trim()
+            }
+            if (!causeMsg && typeof subRec.message === 'string' && subRec.message.trim()) {
+              causeMsg = subRec.message.trim()
+            }
+            if (code && causeMsg) break
+          }
+        }
+      }
+      if (rec.cause !== undefined && rec.cause !== null) {
+        cur = rec.cause
+        continue
+      }
+      if (Array.isArray(rec.errors) && rec.errors.length > 0) {
+        cur = rec.errors[0]
+        continue
+      }
+      break
+    }
+
+    if (typeof cur === 'string' && cur.trim()) {
+      if (depth === 0) {
+        topMsg = cur.trim()
+      } else {
+        causeMsg = cur.trim()
+      }
+    }
+    break
+  }
+
+  const effectiveMsg =
+    causeMsg || (topMsg && topMsg.toLowerCase() !== 'fetch failed' ? topMsg : '')
+
+  if (code && effectiveMsg) {
+    if (effectiveMsg.toLowerCase().includes(code.toLowerCase())) {
+      return effectiveMsg
+    }
+    return `${code}: ${effectiveMsg}`
+  }
+  if (code) {
+    return code
+  }
+  if (effectiveMsg) {
+    return effectiveMsg
+  }
+  return topMsg || String(error || 'Unknown network error')
+}
+
+export function formatAsrNetworkError(error: unknown, endpoint: string): string {
+  const safeEndpoint = formatSafeEndpointForLog(endpoint)
+  const detail = extractNetworkErrorCauseDetail(error)
+  return `网络请求失败：无法连接到 ${safeEndpoint} (${detail}) / Network error: ${detail}`
+}
+
+function createAsrNetworkError(error: unknown, endpoint: string): Error {
+  return new Error(formatAsrNetworkError(error, endpoint), { cause: error })
 }
 
 export function isTimeoutError(error: unknown): boolean {
@@ -737,6 +840,35 @@ function sanitizeDiagnosticDetail(detail: string, status: number): string {
   return cleaned.length > 280 ? `${cleaned.slice(0, 280)}…` : cleaned
 }
 
+/**
+ * Distinguishes fatal billing/quota-exhaustion HTTP 429 errors (fail fast immediately)
+ * from transient busy/rate-limit HTTP 429 responses (e.g. `ASR is busy; retry later`).
+ */
+export function isFatalQuota429(detail: string): boolean {
+  const text = detail.trim()
+  if (!text) return false
+
+  // Explicit billing / balance exhaustion is always fatal
+  if (
+    /insufficient[\s_-]*quota|exceeded\s+your\s+current\s+quota|\bbilling\b|余额不足|额度不足|配额已用尽|账户欠费/i.test(
+      text
+    )
+  ) {
+    return true
+  }
+
+  // Explicit busy / rate-limit / retry-later wording is transient
+  if (
+    /\b(?:asr\s+is\s+busy|retry\s+later|try\s+again\s+later|rate[\s_-]*limit|too\s+many\s+requests|busy|overloaded)\b|繁忙|限流|稍后重试/i.test(
+      text
+    )
+  ) {
+    return false
+  }
+
+  return /quota[\s_-]*exceeded|配额不足/i.test(text)
+}
+
 function formatAsrHttpDiagnostic(
   status: number,
   detail: string,
@@ -759,9 +891,14 @@ function formatAsrHttpDiagnostic(
       : `接口或模型不存在 (HTTP 404)：请检查 Base URL（应兼容 /audio/transcriptions）与 Model 名称。/ Endpoint or model not found.`
   }
   if (status === 429) {
+    if (isFatalQuota429(detail)) {
+      return cleanDetail
+        ? `账户配额或余额不足 (HTTP 429)：${cleanDetail} / Quota exceeded or insufficient balance.`
+        : `账户配额或余额不足 (HTTP 429)：请检查账户余额或套餐配额。/ Quota exceeded or insufficient balance.`
+    }
     return cleanDetail
-      ? `请求限流或配额不足 (HTTP 429)：${cleanDetail} / Rate limited or quota exceeded.`
-      : `请求限流或配额不足 (HTTP 429)：请稍后重试或检查账户余额。/ Rate limited or quota exceeded.`
+      ? `请求限流或服务端繁忙 (HTTP 429)：${cleanDetail} / Rate limited or server busy.`
+      : `请求限流或服务端繁忙 (HTTP 429)：服务端当前繁忙，请稍后重试。/ Rate limited or server busy.`
   }
   if (status >= 500) {
     return `服务端异常 (HTTP ${status})：${cleanDetail || detail}`
@@ -1331,14 +1468,16 @@ export class AsrClient {
   private readonly fetchImpl: FetchLike
   private readonly baseRetryDelayMs: number
   private readonly rateLimitBaseDelayMs: number
+  private readonly hasExplicitRateLimitBaseDelay: boolean
   private readonly capabilityCache = new Map<string, EndpointCapabilities>()
 
   constructor(options?: AsrClientOptions) {
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch
-    this.baseRetryDelayMs = options?.baseRetryDelayMs ?? 800
+    this.baseRetryDelayMs = options?.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS
+    this.hasExplicitRateLimitBaseDelay = options?.rateLimitBaseDelayMs !== undefined
     this.rateLimitBaseDelayMs =
       options?.rateLimitBaseDelayMs ??
-      (options?.baseRetryDelayMs !== undefined ? options.baseRetryDelayMs : 2000)
+      (options?.baseRetryDelayMs !== undefined ? options.baseRetryDelayMs : 3_000)
   }
 
   getCachedCapabilities(baseUrl: string, model: string): EndpointCapabilities | undefined {
@@ -1729,7 +1868,8 @@ export class AsrClient {
         req.onStatus,
         locale,
         req.fileName,
-        'ASR async submit'
+        'ASR async submit',
+        req.waitForCooldown
       )
 
     let submitResp: HttpTextResponse
@@ -1817,21 +1957,33 @@ export class AsrClient {
       }
     }
 
-    const dataObj =
-      submitJson.data && typeof submitJson.data === 'object' && !Array.isArray(submitJson.data)
-        ? (submitJson.data as Record<string, unknown>)
-        : undefined
-    const jobIdRaw = submitJson.job_id ?? submitJson.jobId ?? submitJson.id ?? dataObj?.job_id ?? dataObj?.id
+    const dataObj = extractNestedDataObject(submitJson)
+    const jobIdRaw =
+      submitJson.job_id ??
+      submitJson.jobId ??
+      submitJson.id ??
+      dataObj?.job_id ??
+      dataObj?.jobId ??
+      dataObj?.id
     const jobId = typeof jobIdRaw === 'string' && jobIdRaw.trim() ? jobIdRaw.trim() : ''
 
-    const submitStatus = String(submitJson.status ?? submitJson.state ?? '').toLowerCase()
+    const submitStatus = normalizeAsyncStatus(submitJson)
+
+    if (TERMINAL_ASYNC_FAILURE_STATUSES.has(submitStatus)) {
+      const upstreamErr = extractAsyncJobError(submitJson)
+      throw new Error(`服务端异步转写失败 (${jobId || 'submit'})：${upstreamErr}`)
+    }
 
     // Some servers return immediate completed result without needing polling
     if (
-      submitStatus === 'completed' ||
-      submitStatus === 'done' ||
-      submitStatus === 'succeeded' ||
-      (!jobId && (submitJson.result || submitJson.segments || submitJson.text))
+      TERMINAL_ASYNC_SUCCESS_STATUSES.has(submitStatus) ||
+      (!jobId &&
+        (submitJson.result !== undefined ||
+          submitJson.segments !== undefined ||
+          submitJson.text !== undefined ||
+          dataObj?.result !== undefined ||
+          dataObj?.segments !== undefined ||
+          dataObj?.text !== undefined))
     ) {
       this.updateCachedCapabilities(req.baseUrl, req.model, {
         resolvedProtocol: 'openai',
@@ -1859,6 +2011,7 @@ export class AsrClient {
     const pollInitialMs = Math.max(1, req.pollInitialDelayMs ?? DEFAULT_ASYNC_POLL_INITIAL_MS)
     const pollMaxMs = Math.max(pollInitialMs, req.pollMaxDelayMs ?? DEFAULT_ASYNC_POLL_MAX_MS)
     const maxTotalWaitMs = Math.max(1_000, req.maxTotalWaitMs ?? DEFAULT_ASYNC_MAX_TOTAL_WAIT_MS)
+    const hasExplicitStallWait = req.maxStallWaitMs !== undefined
     const maxStallWaitMs = Math.max(1_000, req.maxStallWaitMs ?? DEFAULT_ASYNC_MAX_STALL_WAIT_MS)
 
     const startedAt = Date.now()
@@ -1867,16 +2020,13 @@ export class AsrClient {
     let pollCount = 0
     let consecutivePollErrors = 0
 
-    const initialStage =
-      typeof submitJson.stage === 'string' && submitJson.stage.trim()
-        ? submitJson.stage.trim().toLowerCase()
-        : submitStatus || 'queued'
-    const initialProgress = normalizeUpstreamProgress(submitJson.progress)
+    const initialStage = normalizeAsyncStage(submitJson, submitStatus) ?? 'queued'
+    const initialProgress = extractAsyncProgress(submitJson)
     req.onProgress?.({
       jobId,
       status: submitStatus || 'queued',
       stage: initialStage,
-      progress: initialProgress ?? 0
+      progress: initialProgress
     })
 
     while (true) {
@@ -1910,14 +2060,15 @@ export class AsrClient {
           req.onRateLimit,
           req.onStatus,
           locale,
-          req.fileName
+          req.fileName,
+          req.waitForCooldown
         )
       } catch (err) {
         if (req.signal?.aborted || isAbortError(err)) {
           throw err
         }
         consecutivePollErrors++
-        if (consecutivePollErrors >= 5) {
+        if (consecutivePollErrors >= MAX_CONSECUTIVE_ASYNC_POLL_ERRORS) {
           throw err
         }
         continue
@@ -1925,9 +2076,12 @@ export class AsrClient {
 
       if (!pollResp.ok) {
         const detail = extractApiErrorMessage(pollResp.bodyText, pollResp.status)
+        if (pollResp.status === 429 && isFatalQuota429(detail)) {
+          throw new Error(formatAsrHttpDiagnostic(pollResp.status, detail, 'openai'))
+        }
         if (RETRYABLE_HTTP_STATUSES.has(pollResp.status)) {
           consecutivePollErrors++
-          if (consecutivePollErrors >= 5) {
+          if (consecutivePollErrors >= MAX_CONSECUTIVE_ASYNC_POLL_ERRORS) {
             throw new Error(formatAsrHttpDiagnostic(pollResp.status, detail, 'openai'))
           }
           continue
@@ -1946,7 +2100,7 @@ export class AsrClient {
         pollBody = parsed as Record<string, unknown>
       } catch (err) {
         consecutivePollErrors++
-        if (consecutivePollErrors >= 5) {
+        if (consecutivePollErrors >= MAX_CONSECUTIVE_ASYNC_POLL_ERRORS) {
           throw new Error(
             `解析异步转写状态响应失败 (${jobId})：${err instanceof Error ? err.message : String(err)}`
           )
@@ -1954,24 +2108,37 @@ export class AsrClient {
         continue
       }
 
-      const status = String(pollBody.status ?? pollBody.state ?? '').toLowerCase()
-      const stage =
-        typeof pollBody.stage === 'string' && pollBody.stage.trim()
-          ? pollBody.stage.trim().toLowerCase()
-          : status || undefined
-      const progress01 = normalizeUpstreamProgress(pollBody.progress)
-      const message =
-        typeof pollBody.message === 'string' && pollBody.message.trim()
-          ? pollBody.message.trim()
-          : typeof pollBody.detail === 'string' && pollBody.detail.trim()
-            ? pollBody.detail.trim()
-            : undefined
+      const status = normalizeAsyncStatus(pollBody)
+      const stage = normalizeAsyncStage(pollBody, status)
+      const progress01 = extractAsyncProgress(pollBody)
+      const message = extractAsyncMessage(pollBody)
+
+      const isActiveInProgressStatus =
+        status === 'queued' ||
+        status === 'pending' ||
+        status === 'processing' ||
+        status === 'running' ||
+        status === 'in_progress'
+
+      const isPreprocessingState =
+        status === 'queued' ||
+        status === 'pending' ||
+        stage === 'queued' ||
+        stage === 'converting' ||
+        stage === 'diarizing' ||
+        (isActiveInProgressStatus && (progress01 === undefined || progress01 === 0))
+
+      const effectiveStallLimitMs = hasExplicitStallWait
+        ? maxStallWaitMs
+        : isPreprocessingState
+          ? Math.max(maxStallWaitMs, DEFAULT_ASYNC_MAX_PREPROCESSING_STALL_WAIT_MS)
+          : maxStallWaitMs
 
       const fingerprint = `${status}|${stage ?? ''}|${progress01 ?? ''}`
       if (fingerprint !== lastFingerprint) {
         lastFingerprint = fingerprint
         lastChangeAt = Date.now()
-      } else if (Date.now() - lastChangeAt > maxStallWaitMs) {
+      } else if (Date.now() - lastChangeAt > effectiveStallLimitMs) {
         throw new Error(
           `异步转写任务长时间无进度更新（状态停滞在 ${stage || status || 'unknown'}，Job: ${jobId}）。/ Async transcription stalled.`
         )
@@ -1985,26 +2152,12 @@ export class AsrClient {
         message
       })
 
-      if (
-        status === 'failed' ||
-        status === 'error' ||
-        status === 'canceled' ||
-        status === 'cancelled'
-      ) {
+      if (TERMINAL_ASYNC_FAILURE_STATUSES.has(status)) {
         const upstreamErr = extractAsyncJobError(pollBody)
         throw new Error(`服务端异步转写失败 (${jobId})：${upstreamErr}`)
       }
 
-      const isActiveInProgressStatus =
-        status === 'queued' ||
-        status === 'pending' ||
-        status === 'processing' ||
-        status === 'running' ||
-        status === 'in_progress'
-      const pollDataObj =
-        pollBody.data && typeof pollBody.data === 'object' && !Array.isArray(pollBody.data)
-          ? (pollBody.data as Record<string, unknown>)
-          : undefined
+      const pollDataObj = extractNestedDataObject(pollBody)
       const hasResultPayload = Boolean(
         pollBody.result !== undefined ||
           pollBody.segments !== undefined ||
@@ -2012,6 +2165,7 @@ export class AsrClient {
           pollBody.words !== undefined ||
           pollBody.text !== undefined ||
           pollBody.markdown !== undefined ||
+          pollDataObj?.result !== undefined ||
           pollDataObj?.segments !== undefined ||
           pollDataObj?.utterances !== undefined ||
           pollDataObj?.words !== undefined ||
@@ -2019,9 +2173,7 @@ export class AsrClient {
           pollDataObj?.markdown !== undefined
       )
       const isCompleted =
-        status === 'completed' ||
-        status === 'done' ||
-        status === 'succeeded' ||
+        TERMINAL_ASYNC_SUCCESS_STATUSES.has(status) ||
         (stage === 'done' && !isActiveInProgressStatus && (!status || hasResultPayload))
 
       if (isCompleted) {
@@ -2040,23 +2192,29 @@ export class AsrClient {
       body.result && typeof body.result === 'object' && !Array.isArray(body.result)
         ? (body.result as Record<string, unknown>)
         : undefined
-    const dataObj =
-      body.data && typeof body.data === 'object' && !Array.isArray(body.data)
-        ? (body.data as Record<string, unknown>)
+    const dataObj = extractNestedDataObject(body)
+    const nestedDataResultObj =
+      dataObj?.result && typeof dataObj.result === 'object' && !Array.isArray(dataObj.result)
+        ? (dataObj.result as Record<string, unknown>)
         : undefined
 
     const durationSec =
       parseSecondsValue(
         resultObj?.duration ??
           resultObj?.duration_sec ??
+          nestedDataResultObj?.duration ??
+          nestedDataResultObj?.duration_sec ??
           body.duration ??
           body.duration_sec ??
-          dataObj?.duration
+          dataObj?.duration ??
+          dataObj?.duration_sec
       ) ?? 0
 
     const segCandidates = [
       resultObj?.segments,
       resultObj?.utterances,
+      nestedDataResultObj?.segments,
+      nestedDataResultObj?.utterances,
       body.segments,
       body.utterances,
       dataObj?.segments,
@@ -2077,7 +2235,12 @@ export class AsrClient {
       }
     }
 
-    const wordCandidates = [resultObj?.words, body.words, dataObj?.words]
+    const wordCandidates = [
+      resultObj?.words,
+      nestedDataResultObj?.words,
+      body.words,
+      dataObj?.words
+    ]
     for (const cand of wordCandidates) {
       if (Array.isArray(cand) && cand.length > 0) {
         const parsed = parseWordsArray(cand as WhisperWordItem[], 0, track, locale)
@@ -2089,9 +2252,11 @@ export class AsrClient {
 
     const textCandidates = [
       resultObj?.text,
+      nestedDataResultObj?.text,
       body.text,
       dataObj?.text,
       resultObj?.markdown,
+      nestedDataResultObj?.markdown,
       body.markdown,
       dataObj?.markdown
     ]
@@ -2154,11 +2319,15 @@ export class AsrClient {
         statusCode: response.status
       }
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error)
+      const safeEndpoint = formatSafeEndpointForLog(endpoint)
+      const detail = extractNetworkErrorCauseDetail(error)
+      const isTimeout = isTimeoutError(error)
       return {
         ok: false,
         models: [],
-        message: `拉取模型列表失败：${errMsg}`
+        message: isTimeout
+          ? `拉取模型列表超时：${safeEndpoint}（${detail}）`
+          : `拉取模型列表失败：${formatAsrNetworkError(error, endpoint)}`
       }
     } finally {
       cleanup()
@@ -2274,15 +2443,16 @@ export class AsrClient {
           message: '测试已取消。/ Connection test canceled.'
         }
       }
-      const errMsg = error instanceof Error ? error.message : String(error)
+      const detail = extractNetworkErrorCauseDetail(error)
       const isTimeout = isTimeoutError(error)
+      const safeEndpoint = formatSafeEndpointForLog(endpoint)
       return {
         ok: false,
         latencyMs,
         message: isTimeout
-          ? `连接超时 (${latencyMs} ms)：请检查网络代理或目标服务地址。/ Request timed out.`
-          : `网络请求失败：无法连接到 ${endpoint}。/ Network error: ${errMsg}`,
-        detail: errMsg
+          ? `连接超时 (${latencyMs} ms)：${safeEndpoint}，请检查网络代理、模型加载状态或目标服务地址。/ Request timed out.`
+          : formatAsrNetworkError(error, endpoint),
+        detail
       }
     } finally {
       cleanup()
@@ -2548,7 +2718,8 @@ export class AsrClient {
           config.onRateLimit,
           config.onStatus,
           locale,
-          chunk.fileName
+          chunk.fileName,
+          config.waitForCooldown
         )
         if (resp.ok) {
           this.updateCachedCapabilities(config.baseUrl, config.model, {
@@ -2610,7 +2781,8 @@ export class AsrClient {
       config.onRateLimit,
       config.onStatus,
       locale,
-      chunk.fileName
+      chunk.fileName,
+      config.waitForCooldown
     )
 
     if (response.ok) {
@@ -2649,7 +2821,8 @@ export class AsrClient {
         config.onRateLimit,
         config.onStatus,
         locale,
-        chunk.fileName
+        chunk.fileName,
+        config.waitForCooldown
       )
       if (fallbackResp.ok) {
         this.updateCachedCapabilities(config.baseUrl, config.model, {
@@ -2821,6 +2994,26 @@ export class AsrClient {
     return backoffMs + jitterMs
   }
 
+  private computeTransient429WaitMs(retryIndex: number, retryAfterHeader: string | null): number {
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader)
+    if (retryAfterMs !== null) {
+      return retryAfterMs
+    }
+    const rawScheduleMs =
+      TRANSIENT_429_BACKOFF_SCHEDULE_MS[
+        Math.min(retryIndex, TRANSIENT_429_BACKOFF_SCHEDULE_MS.length - 1)
+      ]
+    const scale = this.hasExplicitRateLimitBaseDelay
+      ? this.rateLimitBaseDelayMs / 3_000
+      : this.baseRetryDelayMs / DEFAULT_BASE_RETRY_DELAY_MS
+    const scaledMs = Math.max(0, Math.round(rawScheduleMs * scale))
+    if (scaledMs <= 0) {
+      return 0
+    }
+    const jitterMs = Math.round(Math.random() * Math.min(250, scaledMs * 0.1))
+    return scaledMs + jitterMs
+  }
+
   private async requestWithRetry(options: {
     endpoint: string
     method: 'GET' | 'POST'
@@ -2830,6 +3023,7 @@ export class AsrClient {
     maxRetries: number
     externalSignal?: AbortSignal
     onRateLimit?: (retryAfterMs: number) => void
+    waitForCooldown?: (signal: AbortSignal) => Promise<void>
     onStatus?: (info: AsrStatusUpdate) => void
     locale?: LocaleCode
     chunkName?: string
@@ -2844,6 +3038,7 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      waitForCooldown,
       onStatus,
       locale,
       chunkName,
@@ -2854,13 +3049,21 @@ export class AsrClient {
     const safeEndpoint = formatSafeEndpointForLog(endpoint)
     const targetTag = chunkName ? `${chunkName} -> ${safeEndpoint}` : safeEndpoint
     const requestStartedAt = Date.now()
-    let lastError: unknown = null
-    let timeoutRetriesUsed = 0
+    const maxTimeoutRetries = Math.min(Math.max(0, maxRetries - 1), MAX_TIMEOUT_RETRIES)
+    const max429Retries = maxRetries <= 1 ? 0 : Math.max(maxRetries - 1, MAX_TRANSIENT_429_RETRIES)
+    const maxTotalAttempts = maxRetries + max429Retries + 2
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    let lastError: unknown = null
+    let regularFailures = 0
+    let timeoutRetriesUsed = 0
+    let transient429RetriesUsed = 0
+    let totalAttempts = 0
+
+    while (totalAttempts < maxTotalAttempts) {
       if (externalSignal?.aborted) {
         throw externalSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
       }
+      totalAttempts++
 
       const attemptStartedAt = Date.now()
       const { signal, cleanup } = createCombinedSignal(externalSignal, timeoutMs)
@@ -2894,8 +3097,8 @@ export class AsrClient {
 
         if (timedOut) {
           const attemptElapsedSec = Math.max(1, Math.round((Date.now() - attemptStartedAt) / 1000))
-          const maxTimeoutAttempts = Math.min(maxRetries, MAX_TIMEOUT_RETRIES + 1)
-          if (timeoutRetriesUsed >= MAX_TIMEOUT_RETRIES || attempt === maxRetries) {
+          const maxTimeoutAttempts = maxTimeoutRetries + 1
+          if (timeoutRetriesUsed >= maxTimeoutRetries) {
             const totalElapsedSec = Math.max(1, Math.round((Date.now() - requestStartedAt) / 1000))
             const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000))
             console.warn(
@@ -2910,40 +3113,45 @@ export class AsrClient {
             throw timeoutErr
           }
           timeoutRetriesUsed++
-          const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
+          const backoffMs = this.baseRetryDelayMs * Math.pow(2, timeoutRetriesUsed - 1)
           console.warn(
             '[meeting-relay:asr]',
-            `${errorLabel} timed out after ${attemptElapsedSec}s (${targetTag}, attempt ${attempt}/${maxTimeoutAttempts}, retrying in ${backoffMs}ms)`
+            `${errorLabel} timed out after ${attemptElapsedSec}s (${targetTag}, attempt ${timeoutRetriesUsed}/${maxTimeoutAttempts}, retrying in ${backoffMs}ms)`
           )
           onStatus?.({
             phase: 'retrying',
-            attempt: attempt + 1,
+            attempt: timeoutRetriesUsed + 1,
             maxAttempts: maxTimeoutAttempts,
             message: isEn
-              ? `Request timed out after ${attemptElapsedSec}s, retrying (${attempt + 1}/${maxTimeoutAttempts})…`
-              : `服务端响应超时（${attemptElapsedSec}s），正在第 ${attempt + 1}/${maxTimeoutAttempts} 次重试…`
+              ? `Request timed out after ${attemptElapsedSec}s, retrying (${timeoutRetriesUsed + 1}/${maxTimeoutAttempts})…`
+              : `服务端响应超时（${attemptElapsedSec}s），正在第 ${timeoutRetriesUsed + 1}/${maxTimeoutAttempts} 次重试…`
           })
           await sleepAbortable(backoffMs, externalSignal)
           continue
         }
 
-        if (attempt === maxRetries) {
-          throw effectiveErr
+        regularFailures++
+        const causeDetail = extractNetworkErrorCauseDetail(effectiveErr)
+        if (regularFailures >= maxRetries) {
+          console.warn(
+            '[meeting-relay:asr]',
+            `${errorLabel} network error exhausted retries (${targetTag}, attempt ${regularFailures}/${maxRetries}): ${causeDetail}`
+          )
+          throw createAsrNetworkError(effectiveErr, endpoint)
         }
 
-        const backoffMs = this.baseRetryDelayMs * Math.pow(2, attempt - 1)
-        const errMsg = effectiveErr instanceof Error ? effectiveErr.message : String(effectiveErr)
+        const backoffMs = this.baseRetryDelayMs * Math.pow(2, regularFailures - 1)
         console.warn(
           '[meeting-relay:asr]',
-          `${errorLabel} network error (${targetTag}, attempt ${attempt}/${maxRetries}, retrying in ${backoffMs}ms): ${errMsg}`
+          `${errorLabel} network error (${targetTag}, attempt ${regularFailures}/${maxRetries}, retrying in ${backoffMs}ms): ${causeDetail}`
         )
         onStatus?.({
           phase: 'retrying',
-          attempt: attempt + 1,
+          attempt: regularFailures + 1,
           maxAttempts: maxRetries,
           message: isEn
-            ? `Network error, retrying (${attempt + 1}/${maxRetries})…`
-            : `网络请求异常，正在第 ${attempt + 1}/${maxRetries} 次重试…`
+            ? `Network error (${causeDetail}), retrying (${regularFailures + 1}/${maxRetries})…`
+            : `网络请求异常（${causeDetail}），正在第 ${regularFailures + 1}/${maxRetries} 次重试…`
         })
         await sleepAbortable(backoffMs, externalSignal)
         continue
@@ -2954,17 +3162,12 @@ export class AsrClient {
       const requestId = extractRequestId(responseHeaders)
 
       if (responseStatus === 429) {
-        const waitMs = this.computeRetryWaitMs(
-          429,
-          attempt,
-          responseHeaders?.get('retry-after') ?? null
-        )
-        onRateLimit?.(waitMs)
-        console.warn(
-          '[meeting-relay:asr]',
-          `${errorLabel} HTTP 429 (${targetTag}, attempt ${attempt}/${maxRetries}${attempt < maxRetries ? `, retry in ${waitMs}ms` : ''}${requestId ? `, reqId=${requestId}` : ''})`
-        )
-        if (attempt === maxRetries) {
+        const detail = extractApiErrorMessage(bodyText, 429)
+        if (isFatalQuota429(detail)) {
+          console.warn(
+            '[meeting-relay:asr]',
+            `${errorLabel} fatal quota/billing HTTP 429 (${targetTag}${requestId ? `, reqId=${requestId}` : ''}): ${sanitizeDiagnosticDetail(detail, 429) || detail}`
+          )
           return {
             ok: responseOk,
             status: responseStatus,
@@ -2972,28 +3175,63 @@ export class AsrClient {
             bodyText
           }
         }
+
+        const waitMs = this.computeTransient429WaitMs(
+          transient429RetriesUsed,
+          responseHeaders?.get('retry-after') ?? null
+        )
+        onRateLimit?.(waitMs)
+        if (transient429RetriesUsed >= max429Retries) {
+          console.warn(
+            '[meeting-relay:asr]',
+            `${errorLabel} HTTP 429 exhausted retries (${targetTag}, retries=${transient429RetriesUsed}/${max429Retries}${requestId ? `, reqId=${requestId}` : ''})`
+          )
+          return {
+            ok: responseOk,
+            status: responseStatus,
+            headers: responseHeaders ?? new Headers(),
+            bodyText
+          }
+        }
+
+        transient429RetriesUsed++
         const waitSec = Math.max(1, Math.round(waitMs / 1000))
+        console.warn(
+          '[meeting-relay:asr]',
+          `${errorLabel} transient HTTP 429 (${targetTag}, retry ${transient429RetriesUsed}/${max429Retries}, wait ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})`
+        )
         onStatus?.({
           phase: 'retrying',
           statusCode: 429,
-          attempt: attempt + 1,
-          maxAttempts: maxRetries,
+          attempt: transient429RetriesUsed,
+          maxAttempts: max429Retries,
           requestId,
           message: isEn
-            ? `Rate limited (HTTP 429), retrying (${attempt + 1}/${maxRetries}) in ${waitSec}s…`
-            : `服务端返回 HTTP 429 限流，等待 ${waitSec}s 后第 ${attempt + 1}/${maxRetries} 次重试…`
+            ? `Server busy (HTTP 429), retry ${transient429RetriesUsed}/${max429Retries} in ~${waitSec}s…`
+            : `服务端繁忙 (HTTP 429)，正在第 ${transient429RetriesUsed}/${max429Retries} 次重试（约 ${waitSec}s 后）…`
         })
         await sleepAbortable(waitMs, externalSignal)
+        if (waitForCooldown) {
+          await waitForCooldown(externalSignal ?? new AbortController().signal)
+        }
         continue
       }
 
-      if (!RETRYABLE_HTTP_STATUSES.has(responseStatus) || attempt === maxRetries) {
-        if (RETRYABLE_HTTP_STATUSES.has(responseStatus)) {
-          console.warn(
-            '[meeting-relay:asr]',
-            `${errorLabel} HTTP ${responseStatus} exhausted retries (${targetTag}, attempt ${attempt}/${maxRetries}${requestId ? `, reqId=${requestId}` : ''})`
-          )
+      if (!RETRYABLE_HTTP_STATUSES.has(responseStatus)) {
+        return {
+          ok: responseOk,
+          status: responseStatus,
+          headers: responseHeaders ?? new Headers(),
+          bodyText
         }
+      }
+
+      regularFailures++
+      if (regularFailures >= maxRetries) {
+        console.warn(
+          '[meeting-relay:asr]',
+          `${errorLabel} HTTP ${responseStatus} exhausted retries (${targetTag}, attempt ${regularFailures}/${maxRetries}${requestId ? `, reqId=${requestId}` : ''})`
+        )
         return {
           ok: responseOk,
           status: responseStatus,
@@ -3004,27 +3242,29 @@ export class AsrClient {
 
       const waitMs = this.computeRetryWaitMs(
         responseStatus,
-        attempt,
+        regularFailures,
         responseHeaders?.get('retry-after') ?? null
       )
       console.warn(
         '[meeting-relay:asr]',
-        `${errorLabel} HTTP ${responseStatus} (${targetTag}, attempt ${attempt}/${maxRetries}, retry in ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})`
+        `${errorLabel} HTTP ${responseStatus} (${targetTag}, attempt ${regularFailures}/${maxRetries}, retry in ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})`
       )
       onStatus?.({
         phase: 'retrying',
         statusCode: responseStatus,
-        attempt: attempt + 1,
+        attempt: regularFailures + 1,
         maxAttempts: maxRetries,
         requestId,
         message: isEn
-          ? `Server returned HTTP ${responseStatus}, retrying (${attempt + 1}/${maxRetries})…`
-          : `服务端返回 HTTP ${responseStatus}，正在第 ${attempt + 1}/${maxRetries} 次重试…`
+          ? `Server returned HTTP ${responseStatus}, retrying (${regularFailures + 1}/${maxRetries})…`
+          : `服务端返回 HTTP ${responseStatus}，正在第 ${regularFailures + 1}/${maxRetries} 次重试…`
       })
       await sleepAbortable(waitMs, externalSignal)
     }
 
-    throw lastError instanceof Error ? lastError : new Error(`${errorLabel} failed after retries`)
+    throw lastError instanceof Error
+      ? createAsrNetworkError(lastError, endpoint)
+      : new Error(`${errorLabel} failed after retries`)
   }
 
   private async getTextWithRetry(
@@ -3036,7 +3276,8 @@ export class AsrClient {
     onRateLimit?: (retryAfterMs: number) => void,
     onStatus?: (info: AsrStatusUpdate) => void,
     locale?: LocaleCode,
-    chunkName?: string
+    chunkName?: string,
+    waitForCooldown?: (signal: AbortSignal) => Promise<void>
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -3046,6 +3287,7 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      waitForCooldown,
       onStatus,
       locale,
       chunkName,
@@ -3063,7 +3305,8 @@ export class AsrClient {
     onRateLimit?: (retryAfterMs: number) => void,
     onStatus?: (info: AsrStatusUpdate) => void,
     locale?: LocaleCode,
-    chunkName?: string
+    chunkName?: string,
+    waitForCooldown?: (signal: AbortSignal) => Promise<void>
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -3074,6 +3317,7 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      waitForCooldown,
       onStatus,
       locale,
       chunkName,
@@ -3092,7 +3336,8 @@ export class AsrClient {
     onStatus?: (info: AsrStatusUpdate) => void,
     locale?: LocaleCode,
     chunkName?: string,
-    errorLabel = 'ASR multipart request'
+    errorLabel = 'ASR multipart request',
+    waitForCooldown?: (signal: AbortSignal) => Promise<void>
   ): Promise<HttpTextResponse> {
     return this.requestWithRetry({
       endpoint,
@@ -3103,6 +3348,7 @@ export class AsrClient {
       maxRetries,
       externalSignal,
       onRateLimit,
+      waitForCooldown,
       onStatus,
       locale,
       chunkName,
@@ -3130,7 +3376,9 @@ export class AsrClient {
       config.onRateLimit,
       config.onStatus,
       config.locale,
-      chunk.fileName
+      chunk.fileName,
+      'ASR multipart request',
+      config.waitForCooldown
     )
   }
 
@@ -3208,6 +3456,48 @@ export class AsrClient {
   }
 }
 
+function extractNestedDataObject(
+  body: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  return body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+    ? (body.data as Record<string, unknown>)
+    : undefined
+}
+
+function normalizeAsyncStatus(body: Record<string, unknown>): string {
+  const dataObj = extractNestedDataObject(body)
+  const raw = body.status ?? body.state ?? dataObj?.status ?? dataObj?.state ?? ''
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : String(raw ?? '').trim().toLowerCase()
+}
+
+function normalizeAsyncStage(
+  body: Record<string, unknown>,
+  normalizedStatus: string
+): string | undefined {
+  const dataObj = extractNestedDataObject(body)
+  const rawStage = body.stage ?? dataObj?.stage
+  if (typeof rawStage === 'string' && rawStage.trim()) {
+    return rawStage.trim().toLowerCase()
+  }
+  return normalizedStatus || undefined
+}
+
+function extractAsyncProgress(body: Record<string, unknown>): number | undefined {
+  const dataObj = extractNestedDataObject(body)
+  return normalizeUpstreamProgress(body.progress ?? dataObj?.progress)
+}
+
+function extractAsyncMessage(body: Record<string, unknown>): string | undefined {
+  const dataObj = extractNestedDataObject(body)
+  const candidates = [body.message, body.detail, dataObj?.message, dataObj?.detail]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return c.trim()
+    }
+  }
+  return undefined
+}
+
 function normalizeUpstreamProgress(val: unknown): number | undefined {
   if (typeof val !== 'number' || !Number.isFinite(val)) {
     return undefined
@@ -3220,17 +3510,22 @@ function normalizeUpstreamProgress(val: unknown): number | undefined {
 }
 
 function extractAsyncJobError(body: Record<string, unknown>): string {
-  const errField = body.error
-  if (typeof errField === 'string' && errField.trim()) {
-    return errField.trim()
+  const dataObj = extractNestedDataObject(body)
+  const errCandidates = [body.error, dataObj?.error]
+  for (const errField of errCandidates) {
+    if (typeof errField === 'string' && errField.trim()) {
+      return errField.trim()
+    }
+    if (errField && typeof errField === 'object') {
+      const obj = errField as { message?: unknown; detail?: unknown }
+      if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+      if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim()
+    }
   }
-  if (errField && typeof errField === 'object') {
-    const obj = errField as { message?: unknown; detail?: unknown }
-    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
-    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim()
+  const msgCandidates = [body.message, body.detail, dataObj?.message, dataObj?.detail]
+  for (const m of msgCandidates) {
+    if (typeof m === 'string' && m.trim()) return m.trim()
   }
-  if (typeof body.message === 'string' && body.message.trim()) return body.message.trim()
-  if (typeof body.detail === 'string' && body.detail.trim()) return body.detail.trim()
   return 'Unknown upstream error'
 }
 

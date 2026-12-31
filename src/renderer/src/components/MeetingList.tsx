@@ -43,7 +43,7 @@ import {
   type AppVisualMeta
 } from '../lib/format'
 import { getTagColor } from '../lib/tagColors'
-import { ui } from '../lib/uiText'
+import { getUpstreamStageLabel, ui } from '../lib/uiText'
 import { FloatingPopover } from './FloatingPopover'
 
 interface MeetingListProps {
@@ -787,29 +787,53 @@ export function MeetingList({
                       {group.items.map((meeting) => {
                         const isSelected = meeting.id === selectedMeetingId
                         const livePipe = pipelineByMeeting[meeting.id]
-                        const isBusyStatus =
-                          meeting.status === 'transcribing' ||
-                          meeting.status === 'summarizing' ||
-                          meeting.status === 'recording'
-                        const livePct =
+                        const isActiveLivePipe = Boolean(
                           livePipe && livePipe.stage !== 'done' && livePipe.stage !== 'error'
+                        )
+                        const isPipeTranscribing =
+                          meeting.status === 'transcribing' ||
+                          Boolean(
+                            isActiveLivePipe &&
+                              ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
+                                livePipe?.stage ?? ''
+                              )
+                          )
+                        const isPipeSummarizing =
+                          !isPipeTranscribing &&
+                          (meeting.status === 'summarizing' ||
+                            (isActiveLivePipe && livePipe?.stage === 'summarizing'))
+                        const isBusyStatus =
+                          isPipeTranscribing ||
+                          isPipeSummarizing ||
+                          meeting.status === 'recording'
+                        const isIndeterminatePipe = isPipeTranscribing
+                          ? livePipe
+                            ? Boolean(livePipe.indeterminate || livePipe.progress <= 0)
+                            : true
+                          : Boolean(livePipe?.indeterminate)
+                        const livePct =
+                          isActiveLivePipe && livePipe && !isIndeterminatePipe && livePipe.progress > 0
                             ? Math.round(Math.max(1, Math.min(99, livePipe.progress)))
                             : null
-                        const statusLabel =
-                          livePct !== null &&
-                          (meeting.status === 'transcribing' ||
-                            ['preparing', 'vad', 'transcribing', 'merging', 'correcting'].includes(
-                              livePipe?.stage ?? ''
-                            ))
-                            ? ui(locale, 'pipeline.listTranscribing', { pct: livePct })
-                            : livePct !== null &&
-                                (meeting.status === 'summarizing' ||
-                                  livePipe?.stage === 'summarizing')
+                        const compactStageLabel = isPipeTranscribing
+                          ? getUpstreamStageLabel(locale, livePipe?.upstreamStage, true)
+                          : null
+                        const statusLabel = isPipeTranscribing
+                          ? isIndeterminatePipe
+                            ? compactStageLabel ??
+                              ui(locale, 'pipeline.listTranscribingIndeterminate')
+                            : livePct !== null
+                              ? ui(locale, 'pipeline.listTranscribing', { pct: livePct })
+                              : getMeetingStatusLabel(locale, meeting.status)
+                          : isPipeSummarizing
+                            ? livePct !== null
                               ? ui(locale, 'pipeline.listSummarizing', { pct: livePct })
                               : getMeetingStatusLabel(locale, meeting.status)
+                            : getMeetingStatusLabel(locale, meeting.status)
 
                         // Only show status pill when active or needing action; completed stays serene
-                        const showStatusPill = meeting.status !== 'completed'
+                        const showStatusPill =
+                          meeting.status !== 'completed' || isPipeTranscribing || isPipeSummarizing
                         const cleanTitle = getDisplayMeetingTitle(
                           meeting.title,
                           meeting.appName,
@@ -907,10 +931,25 @@ export function MeetingList({
                                 {showStatusPill ? (
                                   <>
                                     <span
-                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-[1px] text-[10px] leading-[15px] font-medium tabular-nums ${getStatusPillClass(meeting.status)}`}
+                                      title={
+                                        isActiveLivePipe && livePipe?.message
+                                          ? livePipe.message
+                                          : undefined
+                                      }
+                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-[1px] text-[10px] leading-[15px] font-medium tabular-nums ${getStatusPillClass(
+                                        isPipeTranscribing
+                                          ? 'transcribing'
+                                          : isPipeSummarizing
+                                            ? 'summarizing'
+                                            : meeting.status
+                                      )}`}
                                     >
-                                      {isBusyStatus && (
-                                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                                      {isPipeTranscribing || isPipeSummarizing ? (
+                                        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                                      ) : (
+                                        isBusyStatus && (
+                                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                                        )
                                       )}
                                       {statusLabel}
                                     </span>

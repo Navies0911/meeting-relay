@@ -259,6 +259,23 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
       if (prev.launchAtLogin !== next.launchAtLogin) {
         applyLaunchAtLogin(next.launchAtLogin)
       }
+      const asrPatch = patch?.asr
+      const asrCapabilityChanged =
+        (asrPatch !== undefined &&
+          ('baseUrl' in asrPatch ||
+            'model' in asrPatch ||
+            'protocol' in asrPatch ||
+            'asyncMode' in asrPatch ||
+            'provider' in asrPatch ||
+            'customHeaders' in asrPatch)) ||
+        prev.asr.baseUrl !== next.asr.baseUrl ||
+        prev.asr.model !== next.asr.model ||
+        prev.asr.protocol !== next.asr.protocol ||
+        prev.asr.asyncMode !== next.asr.asyncMode ||
+        prev.asr.provider !== next.asr.provider
+      if (asrCapabilityChanged) {
+        pipelineManager.clearAsrCapabilityCache()
+      }
       onConfigChanged(next)
       return next
     }
@@ -270,6 +287,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
     if (prev.launchAtLogin !== next.launchAtLogin) {
       applyLaunchAtLogin(next.launchAtLogin)
     }
+    pipelineManager.clearAsrCapabilityCache()
     onConfigChanged(next)
     return next
   })
@@ -281,18 +299,30 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): void {
   ipcMain.handle(
     IPC_CHANNELS.SECRETS_SET,
     (_event, key: SecretKeyName, value: string): SecretStatus => {
-      return secretStore.set(key, value)
+      const status = secretStore.set(key, value)
+      if (key === 'asrApiKey') {
+        pipelineManager.clearAsrCapabilityCache()
+      }
+      return status
     }
   )
 
   ipcMain.handle(IPC_CHANNELS.SECRETS_DELETE, (_event, key: SecretKeyName): SecretStatus => {
-    return secretStore.delete(key)
+    const status = secretStore.delete(key)
+    if (key === 'asrApiKey') {
+      pipelineManager.clearAsrCapabilityCache()
+    }
+    return status
   })
 
   ipcMain.handle(
     IPC_CHANNELS.SECRETS_COPY,
     (_event, from: SecretKeyName, to: SecretKeyName): SecretStatus => {
-      return secretStore.copy(from, to)
+      const status = secretStore.copy(from, to)
+      if (to === 'asrApiKey') {
+        pipelineManager.clearAsrCapabilityCache()
+      }
+      return status
     }
   )
 

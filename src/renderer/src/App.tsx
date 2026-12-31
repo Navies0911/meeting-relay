@@ -61,6 +61,25 @@ const TERMINAL_MEETING_STATUSES = new Set<MeetingStatus>([
 
 const CLEAR_PIPELINE_EVENT = 'meeting-relay:clear-pipeline'
 
+const INDETERMINATE_BAR_STYLE_ID = 'mr-indeterminate-keyframes'
+const INDETERMINATE_BAR_CSS = `
+@keyframes mr-indeterminate-slide {
+  0% { transform: translateX(-100%) scaleX(0.75); }
+  50% { transform: translateX(75%) scaleX(1.15); }
+  100% { transform: translateX(250%) scaleX(0.75); }
+}
+.mr-indeterminate-bar {
+  will-change: transform;
+  animation: mr-indeterminate-slide 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mr-indeterminate-bar {
+    animation: none;
+    transform: translateX(75%);
+  }
+}
+`
+
 function encodeMonoPcm16Wav(samples: Float32Array, sampleRate: number): Uint8Array {
   const numSamples = samples.length
   const dataBytes = numSamples * 2
@@ -284,6 +303,15 @@ export default function App() {
     return () => media.removeEventListener('change', apply)
   }, [config.theme])
 
+  // Register GPU-composited indeterminate progress bar keyframes once
+  useEffect(() => {
+    if (document.getElementById(INDETERMINATE_BAR_STYLE_ID)) return
+    const style = document.createElement('style')
+    style.id = INDETERMINATE_BAR_STYLE_ID
+    style.textContent = INDETERMINATE_BAR_CSS
+    document.head.appendChild(style)
+  }, [])
+
   // Sync <html lang="...">
   useEffect(() => {
     document.documentElement.lang = config.locale
@@ -457,7 +485,9 @@ export default function App() {
             existing.progress === event.progress &&
             existing.message === event.message &&
             existing.detail === event.detail &&
-            existing.jobId === event.jobId
+            existing.jobId === event.jobId &&
+            existing.indeterminate === event.indeterminate &&
+            existing.upstreamStage === event.upstreamStage
           ) {
             return prev
           }
@@ -731,7 +761,7 @@ export default function App() {
         meetingId,
         title: titleLookup.get(meetingId) || meetingId,
         stage: event.stage,
-        progress: event.progress
+        progress: event.indeterminate ? 0 : event.progress
       })
     }
 

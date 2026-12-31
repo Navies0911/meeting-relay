@@ -141,6 +141,16 @@ const UI_DICT = {
     'pipeline.stepTranscribeDone': '转写已完成',
     'pipeline.stepSummarize': '正在 AI 润色总结',
     'pipeline.stepSummarizeWaiting': '等待转写完成后 AI 润色总结',
+    'pipeline.stageQueued': '排队中',
+    'pipeline.stageConverting': '正在解码',
+    'pipeline.stageDiarizing': '正在分离说话人',
+    'pipeline.stageWaiting': '等待服务端响应',
+    'pipeline.stageTranscribing': '正在转写',
+    'pipeline.listQueued': '排队中',
+    'pipeline.listConverting': '解码中',
+    'pipeline.listDiarizing': '分离说话人',
+    'pipeline.listWaiting': '等待响应',
+    'pipeline.listTranscribingIndeterminate': '转写中',
     'pipeline.listTranscribing': '转写 {pct}%',
     'pipeline.listSummarizing': '润色 {pct}%',
     'template.autoName': '智能自动匹配（默认通用会议）',
@@ -321,9 +331,9 @@ const UI_DICT = {
     'settings.asrAsyncOff': '仅本地切片同步',
     'settings.asrAsyncHint': '默认优先本地解码并按静音切片并发转写；仅在无法切片且触发体积上限时自动回退服务端异步接口（/v1/meetings/transcribe）。',
     'settings.asrMaxConcurrency': '最大并发数',
-    'settings.asrConcurrencyAuto': '自动自适应（局域网 3–4 并发，公网 2–3 并发遇限流自动降级）',
+    'settings.asrConcurrencyAuto': '自动自适应（局域网首片预热后 3–4 并发；公网保守起步遇繁忙自动排队重试）',
     'settings.asrConcurrencyFixed': '{n} 并发',
-    'settings.asrConcurrencyHint': '自动模式在局域网/本地接口默认 3–4 并发，公网接口默认 2–3 并发，遇 HTTP 429 限流自动降级并在恢复后回升。',
+    'settings.asrConcurrencyHint': '局域网/本地接口先发首片预热，成功后立即提速至 3–4 并发；公网自定义网关从 1 并发保守起步，遇 HTTP 429 繁忙自动排队冷却并持续重试（固定并发遇 429 亦自动降级保护）。',
     'settings.capProtocolOpenai': 'OpenAI 协议',
     'settings.capProtocolGemini': 'Gemini 协议',
     'settings.capAsyncMeetings': '支持长音频异步转写',
@@ -520,6 +530,16 @@ const UI_DICT = {
     'pipeline.stepTranscribeDone': 'Transcription complete',
     'pipeline.stepSummarize': 'AI Polishing & Summarizing',
     'pipeline.stepSummarizeWaiting': 'Waiting to polish & summarize',
+    'pipeline.stageQueued': 'Queued',
+    'pipeline.stageConverting': 'Decoding audio',
+    'pipeline.stageDiarizing': 'Separating speakers',
+    'pipeline.stageWaiting': 'Waiting for server',
+    'pipeline.stageTranscribing': 'Transcribing',
+    'pipeline.listQueued': 'Queued',
+    'pipeline.listConverting': 'Decoding',
+    'pipeline.listDiarizing': 'Diarizing',
+    'pipeline.listWaiting': 'Waiting',
+    'pipeline.listTranscribingIndeterminate': 'ASR',
     'pipeline.listTranscribing': 'ASR {pct}%',
     'pipeline.listSummarizing': 'AI {pct}%',
     'template.autoName': 'Auto-Match (Default: General Meeting)',
@@ -703,9 +723,9 @@ const UI_DICT = {
     'settings.asrAsyncOff': 'Sync Chunking Only',
     'settings.asrAsyncHint': 'Defaults to fast local decode + VAD sync chunking with parallel uploads; falls back to async full-audio (/v1/meetings/transcribe) only if unsplit audio hits a payload limit.',
     'settings.asrMaxConcurrency': 'Max Concurrency',
-    'settings.asrConcurrencyAuto': 'Auto Adaptive (3–4 LAN, 2–3 remote with 429 backoff)',
+    'settings.asrConcurrencyAuto': 'Auto Adaptive (LAN 3–4 after warmup; conservative WAN with busy retry)',
     'settings.asrConcurrencyFixed': '{n} concurrent',
-    'settings.asrConcurrencyHint': 'Auto mode runs 3–4 concurrent uploads on LAN/local endpoints and 2–3 on remote gateways, backing off on HTTP 429 rate limits and recovering automatically.',
+    'settings.asrConcurrencyHint': 'LAN/local endpoints warm up with 1 chunk then ramp to 3–4 concurrent uploads; custom remote gateways start conservatively at 1 and automatically queue/retry with backoff on HTTP 429 busy responses (fixed overrides also back off on 429).',
     'settings.capProtocolOpenai': 'OpenAI Protocol',
     'settings.capProtocolGemini': 'Gemini Protocol',
     'settings.capAsyncMeetings': 'Async Long-Audio Supported',
@@ -784,4 +804,40 @@ export function ui(
     }
   }
   return text
+}
+
+/**
+ * Maps a normalized `PipelineProgressEvent.upstreamStage` value (e.g. 'queued',
+ * 'converting', 'diarizing', 'waiting', 'transcribing') to a localized headline
+ * or compact list badge label. Returns null when unrecognized so callers fall back
+ * to the generic pipeline stage label.
+ */
+export function getUpstreamStageLabel(
+  locale: LocaleCode,
+  upstreamStage?: string,
+  compact = false
+): string | null {
+  const key = upstreamStage?.trim().toLowerCase()
+  if (!key) return null
+  switch (key) {
+    case 'queued':
+    case 'pending':
+      return ui(locale, compact ? 'pipeline.listQueued' : 'pipeline.stageQueued')
+    case 'converting':
+    case 'decoding':
+      return ui(locale, compact ? 'pipeline.listConverting' : 'pipeline.stageConverting')
+    case 'diarizing':
+    case 'diarization':
+      return ui(locale, compact ? 'pipeline.listDiarizing' : 'pipeline.stageDiarizing')
+    case 'waiting':
+      return ui(locale, compact ? 'pipeline.listWaiting' : 'pipeline.stageWaiting')
+    case 'transcribing':
+    case 'running':
+      return ui(
+        locale,
+        compact ? 'pipeline.listTranscribingIndeterminate' : 'pipeline.stageTranscribing'
+      )
+    default:
+      return null
+  }
 }

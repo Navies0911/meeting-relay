@@ -321,18 +321,19 @@ jobs:
 
           ## 本次更新内容 / What's New
 
-          - **极速本地切片同步优先（Fast-Lane Sync Chunking First by Default）**：
-            - 默认长音频模式（`asyncMode: auto`）改为优先走本地解码（`ffmpeg` / Web Audio）+ 自适应 VAD 切片同步转写（`POST /v1/audio/transcriptions`），无需手动调优即可完整恢复 **v0.4.2 级 90x–114x 局域网极速转写体验**（15 分钟会议 ~7.88s）；仅在 `asyncMode: always` 时直连 `/v1/meetings/transcribe`，并在 `auto` 模式下仅当无法切分的非 WAV 长音频遇到同步 `HTTP 413` 时自动回退异步接口兜底。
-          - **解耦 OpenAI 同步通道说话人分离（Decouple Diarization from OpenAI Sync Fast-Lane）**：
-            - OpenAI 兼容同步分段接口（`/v1/audio/transcriptions`）默认不再携带 `diarize=true`，彻底消除旧配置下误触发慢速 CPU 说话人分离与跨分段说话人编号漂移问题；原生 Gemini 协议与显式全会议异步模式（`asyncMode: always`）完整保留说话人分离能力，双轨录音仍自动区分「我 / 对方」。
-          - **真 AIMD 局域网/公网自适应并发（True AIMD Adaptive Concurrency）**：
-            - 新增局域网/私有网段识别（`localhost`、`127.x`、`::1`、`*.local`、`10.x`、`192.168.x`、`172.16–31.x`）：自动并发（`0`）在局域网与主流云预设默认 `3–4` 并发，公网自定义网关默认 `2–3` 并发；遇 `HTTP 429` 立即降至 `1` 并共享冷却，连续 3 次无错请求后自动平滑恢复。
-          - **公网 WAN 分段 MP3 压缩（~5.5× Smaller WAN Uploads with Seamless WAV Fallback）**：
-            - 面向公网非局域网 OpenAI 兼容接口且系统具备 `ffmpeg`（`libmp3lame`）时，自动将大于 512 KB 的 WAV 分段实时压缩为 48kbps 16kHz 单声道 MP3（约 500 KB 替代 2.7 MB，体积缩减约 **5.5 倍**），大幅降低跨网上传与网关中转耗时；无 `ffmpeg` 时静默回退 WAV，局域网与 Gemini 保持零开销直传，遇 `413` 仍可基于原 WAV 切片无损精确重切分。
-          - **消除 23% / 16% 静默卡死假象与全链路可观测性（Live Elapsed-Wait & Retry Observability）**：
-            - 全链路捕获并记录（脱敏无 Key）上游请求 ID（`X-Oneapi-Request-Id` / `X-Request-Id`）、重试状态、参数降级与 `413` 重切分事件；进度条到达当前分段上限后平滑展示实时等待耗时与重试进度（如「正在等待服务端响应（已等待 24s，分段 0/11）…」或「服务端返回 HTTP 502，正在第 2/3 次重试…」），异步模式同步修复 `progress: 0` 覆盖阶段估算问题并缩短提交超时至 45s（最多 2 次）。
-          - **自适应同步分段超时与渲染 CPU 优化（Adaptive 45–90s Sync Timeout & Lower UI CPU）**：
-            - 同步分段默认超时由固定 120s 调整为按分段时长自适应 `45–90s`（超时报错附带分段名与已等待秒数，Gemini 多模态保持 120s）；后端进度事件去重、降低轮询频次，叠加渲染层引用相等短路与无重排进度条动画，显著降低软件渲染下的活跃任务 CPU 占用。
+          - **彻底修复 `HTTP 429: ASR is busy` 繁忙崩溃与单卡并发碰撞（Transient 429 Resilience & Concurrency Lock）**：
+            - 精准区分**瞬时服务端繁忙/限流 429**（如 `ASR is busy; retry later`、`rate limit`、`too many requests`）与**致命余额/配额耗尽 429**（如 `insufficient_quota`、`余额不足`、`额度不足`）：配额耗尽立即快速失败并保留上游原文；瞬时繁忙提供独立 **8 次重试预算**（平滑退避 `3s → 5s → 8s → 12s → 15s…`，遵循 `Retry-After` ≤ 60s）并结合共享冷却 `waitForCooldown` 串行排队，实时展示重试进度。
+            - 公网自定义网关自动模式保守从 `1` 并发起步（上限 `2`），遇任意 `HTTP 429` 立即永久锁定本任务 `maxLimit = 1`（即使手动配置并发 `2/3` 也会安全降为 `1` 并冷却），彻底避免单卡 GPU 锁自碰撞。
+          - **局域网单卡冷切换预热并发与稳健超时恢复（LAN 1→3→4 Warmup & Restored 120–180s Timeouts）**：
+            - 局域网/私有网段（如 `192.168.x` / `localhost`）自动并发首片采用 `1` 并发预热，让单卡工作站（如 LLM → Qwen3-ASR 冷切换）无竞争平滑加载，首片完成后立即跃升至 `3` 并发（连续 3 次成功后升至 `4`），完整兼顾冷启动稳定性与热态极速转写。
+            - 同步分段超时恢复为自适应 `120–180s`（最多重试 `2` 次），「测试连接」超时提升至 `60s`，彻底避免冷切换或慢速分段误超时；首片等待期间展示活跃转圈动画与清晰冷启动提示（≥ 6s 提示首次模型加载耗时）。
+          - **完整对齐上游异步长音频规范与无假百分比阶段 UI（Upstream Async Alignment & Stage-Driven Spinner UI）**：
+            - 异步状态轮询间隔对齐上游推荐 `10–15s`（`GET /v1/meetings/{job_id}?include_text=true`），总等待上限 `60` 分钟、预处理（`queued` / `converting` / `diarizing` / `progress: 0`）防卡死阈值放宽至 `30` 分钟（转写阶段 `15` 分钟）、支持连续 `8` 次瞬时轮询容错，并兼容 `SUCCESS` / `completed` / `succeeded` / `done` 及嵌套 `data.*` 响应。
+            - 预处理与首片等待阶段不再编造假进度百分比，跨列表、详情页与转写区统一展示旋转指示器、明确阶段文案（排队中 / 正在解码 / 正在分离说话人 / 等待服务端响应）、实时等待秒数与 GPU 合成不定长进度条；仅当上游返回真实 `progress > 0` 或完成首个切片后平滑切换为真实百分比。
+            - 公网异步任务提交超时提升至 `120s`，并对 `> 2 MB` 的 `.wav` 自动压缩为紧凑 MP3 后上传（不可用时无感回退原 WAV）。
+          - **可定位网络报错、能力缓存自动失效与 Linux 升级提醒（Actionable Network Diagnostics & Polish）**：
+            - 自动解包 `error.cause`（如 `EHOSTUNREACH` / `ECONNREFUSED` / `ETIMEDOUT`）并在报错中附带脱敏目标地址，告别模糊的 `"fetch failed"`。
+            - 修改 ASR 配置（地址、模型、协议、异步模式）或更新/复制/删除 `asrApiKey` 时自动清空能力探测缓存；Linux 托盘常驻进程检测到磁盘新版本时在主窗口聚焦提醒重启生效。
 
           ---
 
