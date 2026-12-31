@@ -176,27 +176,37 @@ export function createAdaptiveConcurrencyController(options: {
   let initialLimit: number
   let maxLimit: number
   let lanWarmupPending = false
+  let warmupJumpLimit = 3
   let lockMaxOnRateLimit = false
+  const isLanOrLocal =
+    options.provider === 'local-whisper' || isPrivateOrLanEndpointUrl(options.baseUrl)
 
   if (options.configuredConcurrency > 0) {
     const cap = Math.max(1, Math.min(6, Math.round(options.configuredConcurrency)))
-    initialLimit = cap
-    maxLimit = cap
+    if (isLanOrLocal && cap > 1) {
+      // Warm up chunk #1 with 1 request on LAN/local servers so cold Single-GPU swaps or errors
+      // never stampede, then immediately open up to the user's configured cap on first success.
+      initialLimit = 1
+      maxLimit = cap
+      lanWarmupPending = true
+      warmupJumpLimit = cap
+    } else {
+      initialLimit = cap
+      maxLimit = cap
+    }
     lockMaxOnRateLimit = true
   } else if (options.overrideConcurrency !== undefined) {
     const cap = Math.max(1, Math.min(6, Math.round(options.overrideConcurrency)))
     initialLimit = cap
     maxLimit = cap
     lockMaxOnRateLimit = true
-  } else if (
-    options.provider === 'local-whisper' ||
-    isPrivateOrLanEndpointUrl(options.baseUrl)
-  ) {
+  } else if (isLanOrLocal) {
     // Warmup-safe LAN mode: send 1 chunk first so a cold Single-GPU Workbench swaps models cleanly,
     // then immediately open up to 3 concurrent chunks on the first success (and 4 after 3 more).
     initialLimit = 1
     maxLimit = 4
     lanWarmupPending = true
+    warmupJumpLimit = 3
     lockMaxOnRateLimit = true
   } else if (isHighConcurrencyCloudAsr(options.provider, options.baseUrl)) {
     initialLimit = 3
@@ -248,7 +258,7 @@ export function createAdaptiveConcurrencyController(options: {
       if (lanWarmupPending) {
         lanWarmupPending = false
         consecutiveSuccesses = 0
-        currentLimit = Math.min(maxLimit, 3)
+        currentLimit = Math.min(maxLimit, warmupJumpLimit)
         return
       }
       consecutiveSuccesses++
@@ -1613,86 +1623,40 @@ export class PipelineManager extends EventEmitter {
           'transcribing',
           currentProgress,
           isEn
-            ? `Transcribing audio (${tasks.length} chunks)…`
-            : `正在转写音频（共 ${tasks.length} 个分段）…`,
+            ? `Transcribing audio chunks (0/${tasks.length})…`
+            : `正在转写音频分段（0/${tasks.length}）…`,
           `0 / ${tasks.length}`,
           undefined,
-          { indeterminate: true, upstreamStage: 'waiting' }
+          { indeterminate: false, upstreamStage: 'transcribing' }
         )
 
-        // Cold-start indeterminate UX while completedChunks === 0, switching to smooth determinate progress once >= 1 chunk finishes
+        // Smooth determinate progress (18% -> 82%) matching v0.4.2 compact UX, with concise single-line wait/retry feedback
         const asrTicker = setInterval(() => {
           if (controller.signal.aborted) return
           const now = Date.now()
           const elapsedMs = now - lastChunkDoneAt
           const elapsedSec = Math.max(1, Math.floor(elapsedMs / 1000))
 
-          if (completedChunks === 0) {
-            if (now - lastStatusOrWaitEmitAt < this.asrWaitEmitThrottleMs) {
-              return
-            }
-            if (latestStatusMsg) {
-              lastStatusOrWaitEmitAt = now
-              const msg = formatSyncStatusMessage(
-                latestStatusMsg,
-                completedChunks,
-                tasks.length,
-                config.locale,
-                elapsedMs >= waitThresholdMs ? elapsedSec : undefined
-              )
-              this.emitProgress(
-                meetingId,
-                jobId,
-                'transcribing',
-                currentProgress,
-                msg,
-                `0 / ${tasks.length}`,
-                undefined,
-                { indeterminate: true, upstreamStage: 'waiting' }
-              )
-            } else if (elapsedMs >= waitThresholdMs) {
-              lastStatusOrWaitEmitAt = now
-              const msg = isEn
-                ? `Waiting for first server response (model loading/switching may take 20–40s, ${elapsedSec}s elapsed)…`
-                : `正在等待服务端首段响应（若模型正在加载/切换，首次可能需 20–40 秒，已等待 ${elapsedSec}s）…`
-              this.emitProgress(
-                meetingId,
-                jobId,
-                'transcribing',
-                currentProgress,
-                msg,
-                `0 / ${tasks.length}`,
-                undefined,
-                { indeterminate: true, upstreamStage: 'waiting' }
-              )
-            }
-            return
-          }
-
           const nextMilestone = Math.min(
             81,
-            Math.round(syncStartPct + ((completedChunks + 0.85) / tasks.length) * syncSpanPct)
+            Math.round(
+              syncStartPct +
+                ((completedChunks + (completedChunks === 0 ? 0.45 : 0.85)) / tasks.length) *
+                  syncSpanPct
+            )
           )
 
-          if (currentProgress < nextMilestone) {
+          if (currentProgress < nextMilestone && elapsedMs < waitThresholdMs && !latestStatusMsg) {
             currentProgress++
             lastStatusOrWaitEmitAt = now
-            const msg = latestStatusMsg
-              ? formatSyncStatusMessage(
-                  latestStatusMsg,
-                  completedChunks,
-                  tasks.length,
-                  config.locale
-                )
-              : isEn
-                ? `Transcribing audio chunks (${completedChunks}/${tasks.length})…`
-                : `正在转写音频分段（${completedChunks}/${tasks.length}）…`
             this.emitProgress(
               meetingId,
               jobId,
               'transcribing',
               currentProgress,
-              msg,
+              isEn
+                ? `Transcribing audio chunks (${completedChunks}/${tasks.length})…`
+                : `正在转写音频分段（${completedChunks}/${tasks.length}）…`,
               `${completedChunks} / ${tasks.length}`,
               undefined,
               { indeterminate: false, upstreamStage: 'transcribing' }
@@ -1794,7 +1758,6 @@ export class PipelineManager extends EventEmitter {
                     if (workerSignal.aborted) return
                     latestStatusMsg = statusInfo.message
                     lastStatusOrWaitEmitAt = Date.now()
-                    const waitingFirst = completedChunks === 0
                     this.emitProgress(
                       meetingId,
                       jobId,
@@ -1809,8 +1772,8 @@ export class PipelineManager extends EventEmitter {
                       `${completedChunks} / ${tasks.length}`,
                       undefined,
                       {
-                        indeterminate: waitingFirst,
-                        upstreamStage: waitingFirst ? 'waiting' : 'transcribing'
+                        indeterminate: false,
+                        upstreamStage: 'transcribing'
                       }
                     )
                   },

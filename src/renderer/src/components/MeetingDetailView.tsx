@@ -249,11 +249,7 @@ export function MeetingDetailView({
 
   const isActivePipeline = isTranscribing || isSummarizing
 
-  const isIndeterminatePipeline = isTranscribing
-    ? pipelineProgress
-      ? Boolean(pipelineProgress.indeterminate || pipelineProgress.progress <= 0)
-      : true
-    : Boolean(pipelineProgress?.indeterminate)
+  const isIndeterminatePipeline = Boolean(pipelineProgress?.indeterminate)
 
   const upstreamStageLabel = isTranscribing
     ? getUpstreamStageLabel(locale, pipelineProgress?.upstreamStage, false)
@@ -471,7 +467,10 @@ export function MeetingDetailView({
       onMeetingDetailChange(updated)
       setActiveTab('transcript')
     } catch (err) {
-      toast.error(getErrorMessage(err))
+      const msg = getErrorMessage(err)
+      if (!/AbortError|Canceled by user/i.test(msg)) {
+        toast.error(msg)
+      }
     } finally {
       setPipelineActionBusy(false)
     }
@@ -493,7 +492,10 @@ export function MeetingDetailView({
       }
       onMeetingDetailChange(updated)
     } catch (err) {
-      toast.error(getErrorMessage(err))
+      const msg = getErrorMessage(err)
+      if (!/AbortError|Canceled by user/i.test(msg)) {
+        toast.error(msg)
+      }
     } finally {
       setPipelineActionBusy(false)
     }
@@ -1092,27 +1094,23 @@ export function MeetingDetailView({
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
           {/* Active Two-Stage Pipeline Progress Bar */}
           {isActivePipeline && (() => {
-            const rawPct = pipelineProgress?.progress ?? (isSummarizing ? 10 : 0)
-            const activePct = Math.round(Math.max(1, Math.min(99, rawPct)))
+            const rawPct = pipelineProgress?.progress ?? (isSummarizing ? 10 : 6)
+            const activePct = Math.round(Math.max(4, Math.min(99, rawPct)))
+            const barPct = isIndeterminatePipeline
+              ? Math.max(8, Math.min(18, activePct))
+              : activePct
             const headline = isSummarizing
               ? ui(locale, 'pipeline.stepSummarize')
               : upstreamStageLabel ??
                 (pipelineProgress
                   ? getPipelineStageLabel(pipelineProgress.stage, locale)
                   : ui(locale, 'pipeline.stepTranscribe'))
-            const statusMessage = pipelineProgress?.message?.trim() || ''
-            const statusDetail = pipelineProgress?.detail?.trim() || ''
-            const messageCoversHeadline =
-              statusMessage.length > 0 &&
-              (statusMessage.startsWith(headline) || statusMessage.startsWith(`服务端${headline}`))
-            const normalizedMsg = statusMessage.replace(/\s+/g, '')
-            const normalizedDetail = statusDetail.replace(/\s+/g, '')
-            const showDetail =
-              statusDetail.length > 0 &&
-              statusDetail !== headline &&
-              (!normalizedMsg || !normalizedMsg.includes(normalizedDetail))
+            const detailMessage = pipelineProgress?.message?.trim() || ''
+            const messageStartsWithHeadline =
+              detailMessage.length > 0 &&
+              (detailMessage.startsWith(headline) || detailMessage.startsWith(`服务端${headline}`))
             return (
-              <div className="rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-sm shadow-indigo-950/[0.04] dark:border-indigo-500/30 dark:bg-[#121622]">
+              <div className="animate-mr-fade-in rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-sm shadow-indigo-950/[0.04] dark:border-indigo-500/30 dark:bg-[#121622]">
                 {/* Two-Stage Status Pills */}
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
@@ -1124,15 +1122,15 @@ export function MeetingDetailView({
                       }`}
                     >
                       {isTranscribing ? (
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                       ) : (
                         <CheckCircle2 className="h-3 w-3 shrink-0" />
                       )}
                       <span>
                         {isTranscribing
                           ? isIndeterminatePipeline
-                            ? headline
-                            : `${headline} ${activePct}%`
+                            ? upstreamStageLabel ?? ui(locale, 'pipeline.stepTranscribe')
+                            : `${ui(locale, 'pipeline.stepTranscribe')} ${activePct}%`
                           : ui(locale, 'pipeline.stepTranscribeDone')}
                       </span>
                     </span>
@@ -1147,7 +1145,7 @@ export function MeetingDetailView({
                       }`}
                     >
                       {isSummarizing ? (
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                       ) : (
                         <Sparkles className="h-3 w-3 shrink-0 opacity-60" />
                       )}
@@ -1176,29 +1174,19 @@ export function MeetingDetailView({
                   </button>
                 </div>
 
-                {/* Progress Bar & Live Status */}
-                <div className="flex items-start justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex-1 space-y-0.5 tabular-nums">
-                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 leading-snug">
-                      {!messageCoversHeadline && statusMessage && (
-                        <span className="shrink-0 font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                          {headline}
-                        </span>
-                      )}
-                      <span
-                        className={`break-words ${
-                          !statusMessage || messageCoversHeadline
-                            ? 'font-semibold text-[#0F172A] dark:text-[#F1F5F9]'
-                            : 'text-[#475569] dark:text-[#CBD5E1]'
-                        }`}
-                      >
-                        {statusMessage || headline}
+                {/* Progress Bar & Live Percentage (compact single-line v0.4.2 layout) */}
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <div
+                    className="flex min-w-0 items-center gap-2"
+                    title={detailMessage || headline}
+                  >
+                    <span className="truncate font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                      {messageStartsWithHeadline ? detailMessage : headline}
+                    </span>
+                    {detailMessage && !messageStartsWithHeadline && (
+                      <span className="truncate text-[#64748B] dark:text-[#94A3B8]">
+                        {detailMessage}
                       </span>
-                    </div>
-                    {showDetail && (
-                      <div className="break-words text-[11px] leading-relaxed text-[#64748B] dark:text-[#94A3B8]">
-                        {statusDetail}
-                      </div>
                     )}
                   </div>
                   {!isIndeterminatePipeline && (
@@ -1209,14 +1197,10 @@ export function MeetingDetailView({
                 </div>
 
                 <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-indigo-100/90 dark:bg-indigo-950/75">
-                  {isIndeterminatePipeline ? (
-                    <div className="mr-indeterminate-bar h-full w-2/5 rounded-full bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#7C3AED] dark:from-[#6366F1] dark:via-[#818CF8] dark:to-[#A78BFA]" />
-                  ) : (
-                    <div
-                      style={{ transform: `translateX(-${100 - activePct}%)` }}
-                      className="h-full w-full rounded-full bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#7C3AED] transition-transform duration-300 ease-out dark:from-[#6366F1] dark:via-[#818CF8] dark:to-[#A78BFA]"
-                    />
-                  )}
+                  <div
+                    style={{ width: `${barPct}%` }}
+                    className="mr-progress-bar h-full rounded-full transition-all duration-300"
+                  />
                 </div>
               </div>
             )

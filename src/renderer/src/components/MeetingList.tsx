@@ -806,11 +806,7 @@ export function MeetingList({
                           isPipeTranscribing ||
                           isPipeSummarizing ||
                           meeting.status === 'recording'
-                        const isIndeterminatePipe = isPipeTranscribing
-                          ? livePipe
-                            ? Boolean(livePipe.indeterminate || livePipe.progress <= 0)
-                            : true
-                          : Boolean(livePipe?.indeterminate)
+                        const isIndeterminatePipe = Boolean(livePipe?.indeterminate)
                         const livePct =
                           isActiveLivePipe && livePipe && !isIndeterminatePipe && livePipe.progress > 0
                             ? Math.round(Math.max(1, Math.min(99, livePipe.progress)))

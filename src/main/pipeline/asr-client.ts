@@ -3226,11 +3226,29 @@ export class AsrClient {
         }
       }
 
+      const attemptElapsedMs = Date.now() - attemptStartedAt
+      const rawServerDetail = extractApiErrorMessage(bodyText, responseStatus)
+      const cleanServerDetail = sanitizeDiagnosticDetail(rawServerDetail, responseStatus)
+      const shortServerDetail =
+        cleanServerDetail.length > 48
+          ? `${cleanServerDetail.slice(0, 48).trimEnd()}…`
+          : cleanServerDetail
+
+      // Fast-fail deterministic or slow (>= 20s) HTTP 500 internal crashes (e.g. 45s GPU VRAM
+      // timeout, CUDA OOM, model RuntimeError) so the real server diagnostic surfaces immediately
+      // instead of hanging 3 × 45s in silent retry loops.
+      const isNonTransient500 =
+        responseStatus === 500 &&
+        (attemptElapsedMs >= 20_000 ||
+          /timed out|runtimeerror|out of memory|cuda error|vram|model not found|not loaded/i.test(
+            cleanServerDetail
+          ))
+
       regularFailures++
-      if (regularFailures >= maxRetries) {
+      if (isNonTransient500 || regularFailures >= maxRetries) {
         console.warn(
           '[meeting-relay:asr]',
-          `${errorLabel} HTTP ${responseStatus} exhausted retries (${targetTag}, attempt ${regularFailures}/${maxRetries}${requestId ? `, reqId=${requestId}` : ''})`
+          `${errorLabel} HTTP ${responseStatus} ${isNonTransient500 ? 'fast-failed' : 'exhausted retries'} (${targetTag}, attempt ${regularFailures}/${maxRetries}, elapsed=${Math.round(attemptElapsedMs / 1000)}s${requestId ? `, reqId=${requestId}` : ''})${cleanServerDetail ? `: ${cleanServerDetail}` : ''}`
         )
         return {
           ok: responseOk,
@@ -3247,8 +3265,10 @@ export class AsrClient {
       )
       console.warn(
         '[meeting-relay:asr]',
-        `${errorLabel} HTTP ${responseStatus} (${targetTag}, attempt ${regularFailures}/${maxRetries}, retry in ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})`
+        `${errorLabel} HTTP ${responseStatus} (${targetTag}, attempt ${regularFailures}/${maxRetries}, retry in ${waitMs}ms${requestId ? `, reqId=${requestId}` : ''})${cleanServerDetail ? `: ${cleanServerDetail}` : ''}`
       )
+      const detailSuffixEn = shortServerDetail ? ` (${shortServerDetail})` : ''
+      const detailSuffixZh = shortServerDetail ? `：${shortServerDetail}` : ''
       onStatus?.({
         phase: 'retrying',
         statusCode: responseStatus,
@@ -3256,8 +3276,8 @@ export class AsrClient {
         maxAttempts: maxRetries,
         requestId,
         message: isEn
-          ? `Server returned HTTP ${responseStatus}, retrying (${regularFailures + 1}/${maxRetries})…`
-          : `服务端返回 HTTP ${responseStatus}，正在第 ${regularFailures + 1}/${maxRetries} 次重试…`
+          ? `Server returned HTTP ${responseStatus}${detailSuffixEn}, retrying (${regularFailures + 1}/${maxRetries})…`
+          : `服务端返回 HTTP ${responseStatus}${detailSuffixZh}，正在第 ${regularFailures + 1}/${maxRetries} 次重试…`
       })
       await sleepAbortable(waitMs, externalSignal)
     }

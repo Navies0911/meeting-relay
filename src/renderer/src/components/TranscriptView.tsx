@@ -271,20 +271,13 @@ export function TranscriptView({
 
   if (segments.length === 0) {
     if (isTranscribing) {
-      const isIndeterminate = pipelineProgress
-        ? Boolean(pipelineProgress.indeterminate || pipelineProgress.progress <= 0)
-        : true
-      const pct = Math.round(Math.max(1, Math.min(99, pipelineProgress?.progress ?? 0)))
+      const isIndeterminate = Boolean(pipelineProgress?.indeterminate)
+      const pct = Math.round(Math.max(5, Math.min(99, pipelineProgress?.progress ?? 10)))
+      const barPct = isIndeterminate ? Math.max(8, Math.min(18, pct)) : pct
       const stageHeadline =
         getUpstreamStageLabel(locale, pipelineProgress?.upstreamStage, false) ??
         ui(locale, 'pipeline.stepTranscribe')
       const statusMessage = pipelineProgress?.message?.trim() || ''
-      const statusDetail = pipelineProgress?.detail?.trim() || ''
-      const showDetail =
-        statusDetail.length > 0 &&
-        statusDetail !== stageHeadline &&
-        (!statusMessage ||
-          !statusMessage.replace(/\s+/g, '').includes(statusDetail.replace(/\s+/g, '')))
       return (
         <div className="mr-card flex flex-col items-center justify-center rounded-2xl px-6 py-14 text-center">
           <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-[#4F46E5] dark:bg-indigo-500/15 dark:text-indigo-400">
@@ -299,24 +292,18 @@ export function TranscriptView({
             )}
           </div>
           {statusMessage && (
-            <p className="mt-1.5 max-w-md break-words text-xs leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
+            <p
+              title={statusMessage}
+              className="mt-1.5 max-w-md truncate text-xs text-[#6B7280] dark:text-[#9CA3AF]"
+            >
               {statusMessage}
             </p>
           )}
-          {showDetail && (
-            <p className="mt-1 max-w-md break-words text-[11px] leading-relaxed text-[#94A3B8] dark:text-[#64748B]">
-              {statusDetail}
-            </p>
-          )}
           <div className="mt-5 h-2 w-full max-w-sm overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950/70">
-            {isIndeterminate ? (
-              <div className="mr-indeterminate-bar h-full w-2/5 rounded-full bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#7C3AED] dark:from-[#6366F1] dark:via-[#818CF8] dark:to-[#A78BFA]" />
-            ) : (
-              <div
-                style={{ transform: `translateX(-${100 - pct}%)` }}
-                className="h-full w-full rounded-full bg-gradient-to-r from-[#4F46E5] via-[#6366F1] to-[#7C3AED] transition-transform duration-300 ease-out dark:from-[#6366F1] dark:via-[#818CF8] dark:to-[#A78BFA]"
-              />
-            )}
+            <div
+              style={{ width: `${barPct}%` }}
+              className="mr-progress-bar h-full rounded-full transition-all duration-300"
+            />
           </div>
         </div>
       )

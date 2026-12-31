@@ -1447,6 +1447,18 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
     explicitTwo.onSuccess()
     expect(explicitTwo.getLimit()).toBe(1)
 
+    // Explicit configured concurrency > 1 on LAN warms up chunk #1 with 1 request first, then opens to cap
+    const explicitLanThree = createAdaptiveConcurrencyController({
+      configuredConcurrency: 3,
+      provider: 'custom',
+      baseUrl: 'http://192.168.1.18:8001/v1'
+    })
+    expect(explicitLanThree.getInitialLimit()).toBe(1)
+    expect(explicitLanThree.getMaxLimit()).toBe(3)
+    expect(explicitLanThree.getLimit()).toBe(1)
+    explicitLanThree.onSuccess()
+    expect(explicitLanThree.getLimit()).toBe(3)
+
     // Explicit configured concurrency = 1 stays strictly at 1
     const explicitOne = createAdaptiveConcurrencyController({
       configuredConcurrency: 1,
@@ -3160,7 +3172,7 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       })
       slowMgr.onProgress((evt) => {
         waitEvents.push(evt)
-        if (evt.message.includes('正在等待服务端首段响应')) {
+        if (evt.message.includes('正在等待服务端响应')) {
           resolveWaitObserved()
         }
       })
@@ -3169,12 +3181,12 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
       expect(
         waitEvents.some(
           (e) =>
-            e.indeterminate === true &&
-            e.upstreamStage === 'waiting' &&
-            e.message.includes('正在等待服务端首段响应')
+            e.indeterminate === false &&
+            e.upstreamStage === 'transcribing' &&
+            e.message.includes('正在等待服务端响应')
         )
       ).toBe(true)
-      // Once chunk 1 finishes, switches cleanly to determinate transcribing with real %
+      // Determinate sync progress advances smoothly past 18%
       expect(
         waitEvents.some(
           (e) =>
@@ -3230,10 +3242,39 @@ describe('ASR root-cause hardening & zero-config auto-adaptation', () => {
         retryEvents.some(
           (e) =>
             e.message.includes('HTTP 502') &&
+            e.message.includes('Bad Gateway') &&
             e.message.includes('2/3') &&
             e.message.includes('分段 0/1')
         )
       ).toBe(true)
+
+      // 2c. Deterministic backend HTTP 500 (e.g. VRAM timeout / RuntimeError) fast-fails on attempt 1 with full detail
+      let fatal500Attempts = 0
+      const fatal500Mgr = new PipelineManager({
+        configStore,
+        secretStore,
+        meetingRepo: repo,
+        corpusService: corpus,
+        templateService: templates,
+        db,
+        asrClient: new AsrClient({
+          fetchImpl: async () => {
+            fatal500Attempts++
+            return new Response(
+              JSON.stringify({
+                detail:
+                  "Timed out after 45s waiting for GPU compute VRAM release; still occupied by: [{'name': 'kuku-remote-app'}]"
+              }),
+              { status: 500, headers: { 'Content-Type': 'application/json' } }
+            )
+          },
+          baseRetryDelayMs: 5
+        })
+      })
+      await expect(fatal500Mgr.transcribe({ meetingId: meeting.id, force: true })).rejects.toThrow(
+        /HTTP 500.*GPU compute VRAM release/
+      )
+      expect(fatal500Attempts).toBe(1)
 
       db.close()
     } finally {
